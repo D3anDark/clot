@@ -472,7 +472,7 @@ test "words fit the places computed for them" {
         let s = scene("detailnew", .Pl)
         s.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
         let measured = false
-        let _ = r.next(mut s, |_s, mut sh| sh.window(ui.app.MAIN, "Clot", 960.0, 640.0), { _w, s, mut v =>
+        let _ = r.next(mut s, |_s, mut sh| sh.window(ui.app.MAIN, "Clot", 960.0, 640.0), { _w, _s, mut v =>
             // The first pass guesses 0.6 of the size for every letter it has not met. The second knows.
             let known = v.measure_text("i", ui.Font.sized(10.0, ONEST)) < 5.0
             if known { measured = true }

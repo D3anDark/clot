@@ -40,7 +40,7 @@ clot mod-off ID FILE
 clot mod-drop ID FILE         move one to the trash; mods/FILE or resourcepacks/FILE when two have the name
 clot mod-add ID PROJECT [VERSION]
                               install from Modrinth, with what it requires
-clot mod-file ID PATH         copy a mod of your own into an instance
+clot mod-file ID PATH         copy a mod, a resource pack or a shader pack of your own into an instance
 clot search mod|resources|shader|pack TEXT [ID]
 clot releases PROJECT [ID]    versions of a project, with ID only those that fit
 clot updates ID               newer versions of what came from Modrinth
@@ -263,7 +263,7 @@ priv fn addon(d: Dirs, id: str, file: str) -> Addon needs { std.sys.Fs } fails {
 
 /// A site before what is asked of it, as in `ftb:100`. Without one it is Modrinth.
 priv fn sited(raw: str) -> (Site, str) fails { Fault } {
-    let at = raw.find(":") catch { _ => return (.Modrinth, raw.clone()) }
+    let at = raw.find(":") catch { std.NotFound => return (.Modrinth, raw.clone()) }
     let site: Site = match raw[0..at] {
         "modrinth" => .Modrinth
         "curseforge" => .CurseForge
@@ -323,7 +323,7 @@ priv fn contents(d: Dirs, a: Vec<str>, job: Job) -> u8 needs { std.sys.Host, htt
             for line in got.files { row([line.clone()])? }
             by_hand(got.manual)?
         }
-        "mod-file" if a.len() == 3 => clot.content.add_file(d, a[1], .Mod, a[2])?
+        "mod-file" if a.len() == 3 => clot.content.add_file(d, a[1], clot.worlds.pack_kind(a[2]) ?? .Mod, a[2])?
         "search" if a.len() == 3 || a.len() == 4 => {
             let (site, kind) = sited(a[1])?
             let q = Query { site, kind: kind_word(kind)?, text: a[2].clone(), instance: if a.len() == 4 { a[3].clone() } else { "" }, from: 0 }

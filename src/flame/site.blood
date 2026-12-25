@@ -34,7 +34,7 @@ priv fn loader_number(name: str) -> u64 {
 }
 
 priv fn number(id: str) -> u64 fails { clot.Fault } {
-    let n = std.num.parse_u64(id) catch { _ => 0 }
+    let n = std.num.parse_u64(id) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
     if n == 0 { fail refused("not a number on CurseForge: ${clot.mrpack.line(id)}") }
     n
 }

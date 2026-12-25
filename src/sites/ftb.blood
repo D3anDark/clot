@@ -3,7 +3,7 @@ namespace clot.sites
 priv const FTB: str = "https://api.feed-the-beast.com/v1/modpacks/public/modpack"
 
 priv fn ftb_id(raw: str) -> u64 fails { clot.Fault } {
-    let n = std.num.parse_u64(raw) catch { _ => 0 }
+    let n = std.num.parse_u64(raw) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
     if n == 0 { fail refused("not a number of FTB: ${clot.mrpack.line(raw)}") }
     n
 }

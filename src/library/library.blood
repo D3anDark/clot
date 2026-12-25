@@ -413,7 +413,12 @@ pub fn desktop_dir(env: Vec<str>) -> str needs { std.sys.Fs } fails { clot.Fault
     let home = env_var(env, "HOME")
     if !home.starts_with("/") { fail clot.Fault { kind: .Missing, detail: "HOME" } }
     let set = env_var(env, "XDG_CONFIG_HOME")
-    let known = std.sys.Fs.read_text("${if set.starts_with("/") { set } else { "$home/.config" }}/user-dirs.dirs") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let list = "${if set.starts_with("/") { set } else { "$home/.config" }}/user-dirs.dirs"
+    let known = ""
+    if std.sys.Fs.exists(list) catch { e => fail disk(e, list) } {
+        let raw = clot.store.read(list, 65536)?
+        known = raw.to_str() catch { std.Malformed { .. } => fail clot.Fault { kind: .BadData, detail: list } }
+    }
     let path = "$home/Desktop"
     let key = "XDG_DESKTOP_DIR="
     for l in known.lines() { if l.starts_with(key) { path = l[key.len()..].clone().replace("\"", "").replace("$$HOME", home) } }

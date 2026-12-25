@@ -301,10 +301,10 @@ priv const COVER: str = "clot-cover.txt"
 /// The screenshot that stands for an instance: the chosen one while it exists, else the newest.
 pub fn cover(dirs: clot.Dirs, id: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
     let list = shots(dirs, id)?
-    let picked = try { clot.store.read("${clot.store.home(dirs, id)?}/$COVER", 4096)?.to_str()? } catch { _ => "" }
-    for x in list { if x.file == picked { return picked } }
     if list.is_empty() { fail clot.Fault { kind: .Missing, detail: "" } }
-    list[0].file.clone()
+    let newest = list[0].file.clone()
+    let picked = try { clot.store.read("${clot.store.home(dirs, id)?}/$COVER", 4096)?.to_str()? } catch { clot.Fault { .. } | std.Malformed { .. } => newest.clone() }
+    if list.any(|x| x.file == picked) { picked } else { newest }
 }
 
 pub fn set_cover(dirs: clot.Dirs, id: str, file: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {

@@ -195,15 +195,9 @@ priv fn State.env_bad(s: State) -> Option<u64> {
 /// The variables as the object the settings keep.
 priv fn env_text(list: Vec<clot.EnvVar>) -> str {
     if list.is_empty() { return "" }
-    let out = std.bytes.Bytes.new()
-    for i in 0..list.len() {
-        out.push_str(if i == 0 { "{" } else { "," })
-        std.json.push_str_with(mut out, list[i].name.trim(), std.json.PutStrOptions {})
-        out.push_str(":")
-        std.json.push_str_with(mut out, list[i].value, std.json.PutStrOptions {})
-    }
-    out.push_str("}")
-    out.to_str() catch { std.Malformed => "" }
+    let pairs: Vec<str> = []
+    for v in list { pairs.push("${std.json.encode(v.name.trim().clone())}:${std.json.encode(v.value)}") }
+    "{${std.text.join(pairs, ",")}}"
 }
 
 fn State.opt_act(mut s: State, move m: OptMsg) {
@@ -227,8 +221,7 @@ fn State.opt_act(mut s: State, move m: OptMsg) {
             if at < s.opt.env.len() { s.opt.env[at].value = text }
         }
         .EnvDrop(at) => {
-            if at < s.opt.env.len() {
-                try { let _ = s.opt.env.remove(at)? } catch { std.NotFound => () }
+            if (try s.opt.env.remove(at)) is .Ok(_) {
                 s.opt.env_due = true
                 s.opt_blur()
             }

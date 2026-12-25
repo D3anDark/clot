@@ -38,14 +38,6 @@ priv struct Found { mods: Vec<About>, fault: Option<clot.Fault> }
 @derive(Copy)
 priv struct Left { jars: u64, bytes: u64 }
 
-/// Reads a mod without running anything in it. Nothing for a jar no loader knows.
-pub fn about(path: str) -> Vec<About> needs { std.sys.Fs } fails { clot.Fault } {
-    let found = look(path)?
-    let mods = found.mods.filter(|a: About| !a.id.is_empty())
-    if mods.is_empty() && found.fault is .Some(f) { fail clot.Fault { kind: f.kind, detail: "$path: ${f.detail}" } }
-    mods
-}
-
 priv fn look(path: str) -> Found needs { std.sys.Fs } fails { clot.Fault } {
     // Without waiting, so that a pipe named like a mod cannot hold the launcher.
     let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail clot.Fault { kind: if e.kind == .NotFound { .Missing } else { .Disk }, detail: "$path: ${e.kind}" } }

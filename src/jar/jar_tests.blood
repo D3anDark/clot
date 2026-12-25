@@ -1,5 +1,12 @@
 namespace clot.jar
 
+priv fn about(path: str) -> Vec<About> needs { std.sys.Fs } fails { clot.Fault } {
+    let found = look(path)?
+    let mods = found.mods.filter(|a: About| !a.id.is_empty())
+    if mods.is_empty() && found.fault is .Some(f) { fail clot.Fault { kind: f.kind, detail: "$path: ${f.detail}" } }
+    mods
+}
+
 struct Entry { name: str, data: Vec<u8> }
 
 fn e(name: str, text: str) -> Entry { Entry { name: name.clone(), data: std.bytes.of_str(text) } }

@@ -1,5 +1,10 @@
 namespace clot.mrpack
 
+priv fn put_note(dirs: clot.Dirs, id: str, n: clot.content.Note, replaces: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let ix = clot.content.Index.new()
+    clot.content.install_in(mut ix, dirs, id, n, replaces)?
+}
+
 priv const LOADER_PATCH: str = "patches/net.fabricmc.fabric-loader.json"
 
 priv fn mode_of(dir: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -169,7 +174,7 @@ test "an update that was cut off anywhere can be given up, also when that is cut
             if swap { swapped(old, new)? } else { versions(old, new)? }
             let cuts: i64 = 0
             loop {
-                let id = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => try clot.content.install(dirs, at, n, instead) })?
+                let id = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => try put_note(dirs, at, n, instead) })?
                 let top = clot.content.root(dirs, id)?
                 if swap { swap_play(top)? } else { play_with(top)? }
                 let home = clot.store.home(dirs, id)?
@@ -177,7 +182,7 @@ test "an update that was cut off anywhere can be given up, also when that is cut
                 let before = "${shown(dirs, id)?}\n${tree("$home/mrpack")?}\n${tree("$home/patches")?}\n${std.sys.Fs.read_text("$home/mmc-pack.json")?}"
                 let _ = plan(dirs, id, new, "", V1, V2, [], job, { sums => site(sums) })?
                 Fuse.set(cuts)
-                let cut = provide { Mortal } { said(try { finish(dirs, id, false) { at, n, instead => try clot.content.install(dirs, at, n, instead) }?; "" }) }
+                let cut = provide { Mortal } { said(try { finish(dirs, id, false) { at, n, instead => try put_note(dirs, at, n, instead) }?; "" }) }
                 Fuse.set(-1)
                 if !is_there("$home/$WORK/journal.json")? { break }
                 // Cut off at another place each time, then once more to the end.
@@ -208,7 +213,7 @@ test "a damaged file of a waiting update is downloaded again, or the update is g
         let new = "${t.path()}/2.mrpack"
         versions(old, new)?
         for own in [false, true] {
-            let id = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => try clot.content.install(dirs, at, n, instead) })?
+            let id = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => try put_note(dirs, at, n, instead) })?
             let home = clot.store.home(dirs, id)?
             let before = shown(dirs, id)?
             let _ = plan(dirs, id, new, "", V1, V2, [], job, { sums => site(sums) })?
@@ -218,7 +223,7 @@ test "a damaged file of a waiting update is downloaded again, or the update is g
             assert(sum_of("$home/$WORK/new/${sum("P2")}") == sum("P2"))
             if !own {
                 // That alone is no trouble: the update has its own copy.
-                let other = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => try clot.content.install(dirs, at, n, instead) })?
+                let other = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => try put_note(dirs, at, n, instead) })?
                 let _ = plan(dirs, other, new, "", V1, V2, [], job, { sums => site(sums) })?
                 std.sys.Fs.write(kept, std.bytes.of_str("bad"))?
                 recover(dirs, other)?
@@ -249,7 +254,7 @@ test "a damaged file of a waiting update is downloaded again, or the update is g
         }
 
         // What cannot be put back is said before anything changes.
-        let id = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => try clot.content.install(dirs, at, n, instead) })?
+        let id = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => try put_note(dirs, at, n, instead) })?
         let home = clot.store.home(dirs, id)?
         let _ = plan(dirs, id, new, "", V1, V2, [], job, { sums => site(sums) })?
         std.sys.Fs.remove("${clot.content.root(dirs, id)?}/mods/gone.jar")?

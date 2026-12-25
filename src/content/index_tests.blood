@@ -1,5 +1,10 @@
 namespace clot.content
 
+priv fn install(dirs: clot.Dirs, id: str, n: Note, replaces: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let ix = Index.new()
+    install_in(mut ix, dirs, id, n, replaces)?
+}
+
 // The two entries are those of Prism's Packwiz_test.
 
 priv const MINING: str = """
@@ -650,7 +655,7 @@ test "a batch reads the index once and gives what single calls give" {
         lay("${mods_of(dirs)}/.index/late.pw.toml", "filename = \"m3.jar\"\n")?
         forget_gone_in(mut ix, dirs, "i", .Mod, "m3.jar")?
         assert std.sys.Fs.exists("${mods_of(dirs)}/.index/late.pw.toml")?
-        forget_gone(dirs, "i", .Mod, "m3.jar")?
+        forget_gone_in(mut Index.new(), dirs, "i", .Mod, "m3.jar")?
         assert !std.sys.Fs.exists("${mods_of(dirs)}/.index/late.pw.toml")?
     }
 }

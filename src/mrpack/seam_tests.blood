@@ -143,7 +143,7 @@ test "a mod of the pack the player updated is not replaced by the next pack" {
             let id = get_pack(dirs, "PACK", "V1", "", job)?
             clot.store.write("${dirs.data}/${clot.content.kept(sum("P3"))}", "P3")?
             let n = note_of(.Mod, "p3.jar", sum("P3"), Tag { name: "T-P", side: "both", url: "https://cdn.modrinth.com/data/P/versions/P3/p3.jar", size: 2, project: "P", version_id: "P3", number: "n-P3", channel: "release", loaders: ["fabric"], games: ["1.20.1"] })
-            clot.content.install(dirs, id, n, "p1.jar")?
+            put_note(dirs, id, n, "p1.jar")?
             let r = update_pack(dirs, id, next, job)?
             let got = std.text.join(clot.content.addons(dirs, id)?.map(|a| "${a.file} ${a.version_id}"), ", ")
             std.r#test.assert_msg(got == "p3.jar P3" && r.kept == ["mods/p3.jar"], "$name: $got, kept ${r.kept}")

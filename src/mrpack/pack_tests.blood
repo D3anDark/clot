@@ -18,7 +18,7 @@ priv fn site(sums: Vec<str>) -> Result<Vec<clot.modrinth.Found>, clot.Fault> {
 
 priv fn offline(_sums: Vec<str>) -> Result<Vec<clot.modrinth.Found>, clot.Fault> { .Err(clot.Fault { kind: .Offline, detail: "no site" }) }
 
-/// What `clot.content.install` promises, with an index entry of one line.
+/// What `clot.content.install_in` promises, with an index entry of one line.
 priv fn put_in(dirs: clot.Dirs, id: str, n: clot.content.Note, instead: str) -> Result<(), clot.Fault> needs { std.sys.Fs, std.sys.Random } {
     try {
         let dir = "${clot.content.root(dirs, id)?}/${clot.content.folder(n.kind)?}"

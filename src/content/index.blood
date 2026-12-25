@@ -128,12 +128,7 @@ pub fn notes(dirs: clot.Dirs, id: str) -> Vec<Note> needs { std.sys.Fs } fails {
 /// A file whose sum is not the one in its entry was changed by the player, so replacing it is refused. The new file is
 /// there before the old one goes, and the entry comes last. Stopped anywhere between, the same call finishes the
 /// work, and so does one for a later version. A file without a site gets no entry, because Prism cannot read one.
-pub fn install(dirs: clot.Dirs, id: str, n: Note, replaces: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
-    let ix = Index.new()
-    install_in(mut ix, dirs, id, n, replaces)?
-}
-
-/// `install` for many files: they share `ix`, so the index is read once.
+/// Many files share `ix`, so the index is read once.
 pub fn install_in(mut ix: Index, dirs: clot.Dirs, id: str, n: Note, replaces: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
     let _ = wanted(n.url, n.sha512, n.size)?
     if n.site != .None && n.site != .Modrinth && n.site != .CurseForge { fail no("${n.file}: no entry can name its site") }
@@ -279,12 +274,7 @@ priv fn drop_into(dirs: clot.Dirs, id: str, kind: clot.Kind, file: str, can: str
 }
 
 /// Drops the index entry of an addon whose file is gone, both on and off. The caller holds the instance.
-pub fn forget_gone(dirs: clot.Dirs, id: str, kind: clot.Kind, file: str) needs { std.sys.Fs } fails { clot.Fault } {
-    let ix = Index.new()
-    forget_gone_in(mut ix, dirs, id, kind, file)?
-}
-
-/// `forget_gone` for many files: they share `ix`, so the index is read once.
+/// Many files share `ix`, so the index is read once.
 pub fn forget_gone_in(mut ix: Index, dirs: clot.Dirs, id: str, kind: clot.Kind, file: str) needs { std.sys.Fs } fails { clot.Fault } {
     let top = root(dirs, id)?
     let is = found(checked(top, kind, file)?, file)?
