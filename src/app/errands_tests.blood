@@ -30,6 +30,9 @@ priv fn refusal(r: Result<(), clot.Fault>) -> str { match r { .Ok(_) => "", .Err
 
 test "a screenshot opens in another program, and nothing outside the instance does" {
     provide { std.sys.Host } {
+        // What the runner of the tests left open goes to every program started here, and is not Clot's.
+        let given: Vec<str> = []
+        for e in std.sys.Fs.list("/proc/self/fd")? { if (try std.sys.Fs.read_link("/proc/self/fd/${e.name}")) is .Ok(to) { given.push(" -> $to") } }
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move t)
         let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
@@ -55,7 +58,7 @@ test "a screenshot opens in another program, and nothing outside the instance do
         assert lines[2] != "${std.sys.Process.pid()}" && std.sys.Fs.exists("/proc/$pid")?
         std.sys.Process.kill(pid, 15)?
         // Only the three streams, and the script the shell itself reads.
-        for l in std.sys.Fs.read_text("$said.fds")?.lines() { assert !l.contains(" -> ") || l.ends_with("/dev/null") || l.ends_with("/opener") || l.ends_with("/said.fds") }
+        for l in std.sys.Fs.read_text("$said.fds")?.lines() { assert !l.contains(" -> ") || l.ends_with("/dev/null") || l.ends_with("/opener") || l.ends_with("/said.fds") || given.any(|g| l.ends_with(g)) }
 
         for bad in ["..", "../options.txt", "/etc/passwd", "a.desktop", "link.png"] { assert refusal(try open_shot(dirs, "mill", bad, opener)) == "Refused" }
         assert refusal(try open_shot(dirs, "mill", "gone.png", opener)) == "Missing"
@@ -72,5 +75,20 @@ test "only a plain web page goes to the desktop" {
         for bad in ["", "http://a.b/", "file:///etc/passwd", "javascript:x", "HTTPS://a.b/", " https://a.b/", "https://a.b/ c", "https://a.b/\n", "https://a.b/\u{17c}", "https://a.b/${"x".repeat(2048)}"] {
             assert refusal(try open_page(bad, "/bin/false")) == "Refused"
         }
+    }
+}
+
+test "a shortcut starts the instance through quotes, and carries its name as text" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let i = clot.Instance { id: "mill", name: "A \\ b\nExec=bad", version: "26.4.1", biome: .Forest, seed: 7, mods: [], played_s: 0, last_played_ms: 0 }
+        pin(t.path(), "/o d/100%/a\"$$`\\c", i)?
+        let got = std.sys.Fs.read_text("${t.path()}/clot-mill.desktop")?
+        assert got.contains("\nExec=\"/o d/100%%/a\\\\\"\\\\$$\\\\`\\\\\\\\c\" play \"mill\"\n")
+        assert got.lines().filter(|l| l.starts_with("Exec=")).len() == 1
+        assert got.contains("\nName=A \\\\ b")
+        let _ = std.sys.Process.run(std.sys.Command { args: ["-x", "${t.path()}/clot-mill.desktop"], ..std.sys.command("test") })?
+        assert refusal(try pin(t.path(), "/a\nb", i)) == "Refused"
     }
 }

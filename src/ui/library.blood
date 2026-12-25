@@ -154,16 +154,20 @@ priv fn cover(s: State, p: Paint, i: clot.Instance, w: f32, h: f32, round: f32, 
     at is .Some(_)
 }
 
+const SHADE_H: f32 = 270.0
+
 /// The picture of an instance with its name and what to do with it.
 fn hero(s: State, p: Paint, i: clot.Instance, w: f32, h: f32, mut v: ui.View<Msg>) {
     let mine = if s.preparing() is .Some(id) { id == i.id } else { false }
-    let room = w - 48.0 - if mine { 440.0 } else if s.screen == .Home { 320.0 } else { 240.0 }
+    let room = w - 48.0 - if mine { 440.0 } else if s.screen == .Home { 320.0 } else { 240.0 } - 54.0
     v.stack("in", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
         let pictured = cover(s, p, i, w, h, 20.0, false, mut v)
         if pictured {
             v.col("shade", ui.Box { h: .Fill, justify: .End }) { mut v =>
-                let dark = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0, 0.0), to: ui.Color.from_rgb(0, 0.8), vertical: true }), corners: .Rounded, radius: 20.0 })
-                v.col("dark", ui.Box { h: .Fixed(h * 0.65), style: dark }) { mut _v => }
+                // Colors blend in linear light, so white words over a white picture need this much black behind them.
+                // The low bar of an instance shows the lower part of the same shade.
+                let dark = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0, 0.97 * (1.0 - std.num.min(h, SHADE_H) / SHADE_H)), to: ui.Color.from_rgb(0, 0.97), vertical: true }), corners: .Rounded, radius: 20.0 })
+                v.col("dark", ui.Box { h: .Fixed(std.num.min(h, SHADE_H)), style: dark }) { mut _v => }
             }
             v.decorative()
         }
@@ -178,11 +182,12 @@ fn hero(s: State, p: Paint, i: clot.Instance, w: f32, h: f32, mut v: ui.View<Msg
         v.row("words", ui.Box { h: .Fill, align: .End, gap: 8.0, pad: pads(24.0, 0.0, 24.0, 22.0) }) { mut v =>
             v.col("names", ui.Box { w: .Fixed(room) }) { mut v =>
                 title(mut v, i.name, room, ink_of)
-                name_box(mut v, "sub", facts(s, i), ONEST, 14.0, room, 20.0, if pictured { rgb(0xe4e4e4) } else { p.dim })
+                name_box(mut v, "sub", facts(s, i), ONEST, 14.0, room, 20.0, if pictured { ink_of } else { p.dim })
             }
             v.space()
             if mine { preparing(s, q, ink_of, mut v) } else {
                 if s.screen == .Home { button(mut v, q, "mods", both(s.lang, "Add mods", "Dodaj mody"), 46.0, .Raised, .Finder(.For(i.id.clone()))) } else { sign(mut v, q, "folder", both(s.lang, "Open the folder", "Otwórz folder"), 46.0, .Raised, .Folder, .OpenFolder(i.id.clone())) }
+                menu_button(s, q, i, 46.0, .Raised, mut v)
                 play_button(s, p, i, mut v)
             }
         }
@@ -198,11 +203,14 @@ priv fn card(s: State, p: Paint, i: clot.Instance, w: f32, mut v: ui.View<Msg>) 
             v.describe(0, "${i.name}, ${facts(s, i)}")
             let _ = cover(s, p, i, w, high, 14.0, true, mut v)
             v.spacer("a", .Fill, .Fixed(8.0))
-            name_box(mut v, "name", i.name, ONEST_BOLD, 14.0, w - 48.0, 20.0, p.ink)
-            name_box(mut v, "sub", facts(s, i), ONEST, 13.0, w - 48.0, 18.0, if s.is_live(i.id) { p.on } else { p.dim })
+            name_box(mut v, "name", i.name, ONEST_BOLD, 14.0, w - 88.0, 20.0, p.ink)
+            name_box(mut v, "sub", facts(s, i), ONEST, 13.0, w - 88.0, 18.0, if s.is_live(i.id) { p.on } else { p.dim })
         }
-        ring(mut v)
-        v.row("act", ui.Box { h: .Fill, align: .End, justify: .End, pad: pads(0.0, 0.0, 0.0, 4.0) }) { mut v => row_button(s, p, i, mut v) }
+        menu_ring(mut v, i.id)
+        v.row("act", ui.Box { h: .Fill, align: .End, justify: .End, gap: 4.0, pad: pads(0.0, 0.0, 0.0, 4.0) }) { mut v =>
+            menu_button(s, p, i, 36.0, .Bare, mut v)
+            row_button(s, p, i, mut v)
+        }
     }
 }
 

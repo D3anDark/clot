@@ -364,6 +364,13 @@ test "screenshots are pictures, newest first" {
         let all = shots(m.dirs, "mill")?
         assert all.map { s => s.file.clone() } == ["a.JPG", "b.png"]
         assert all[0].size == 3 && all[0].taken_ms > all[1].taken_ms
+        assert cover(m.dirs, "mill")? == "a.JPG"
+        set_cover(m.dirs, "mill", "b.png")?
+        assert cover(m.dirs, "mill")? == "b.png"
+        assert fault_of(try set_cover(m.dirs, "mill", "../b.png")) != ""
+        // Without the chosen one the newest is back.
+        std.sys.Fs.remove("$dir/b.png")?
+        assert cover(m.dirs, "mill")? == "a.JPG"
     }
 }
 

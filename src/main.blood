@@ -7,6 +7,7 @@ clot versions                 game versions
 clot loaders LOADER VERSION   versions of fabric, quilt, forge or neoforge for a game version
 clot create NAME VERSION [LOADER [LOADERVERSION]]
                               new instance, with the recommended loader version by default
+clot play ID                  open the window and start an instance
 clot launch ID PLAYER         prepare and start an instance offline
 clot runs                     the newest run of each instance
 clot stop RUN                 end a running game
@@ -154,14 +155,15 @@ fn downloads() -> str needs { std.sys.Env, std.sys.Fs } {
     home
 }
 
-priv fn window(d: Dirs, exe: str) -> u8 needs { std.sys.Host, http.Client, clot.net.Web, std.tasks.Tasks, ui.WindowHost } {
+/// `first` is the instance to play at once, or "".
+priv fn window(d: Dirs, exe: str, first: str) -> u8 needs { std.sys.Host, http.Client, clot.net.Web, std.tasks.Tasks, ui.WindowHost } {
     let cmds = std.sync.Channel.new<Cmd>(1024)
     let job = Job.new(1024)
     let look = Job.new(64)
     let code: u8 = 0
     scope {
         let t = fork { clot.app.worker(d, exe, cmds, job, look) }
-        code = clot.screens.run(d.share, downloads(), lang(), clot.store.night(d), cmds, job, look)
+        code = clot.screens.run(d.share, downloads(), first, lang(), clot.store.night(d), cmds, job, look)
         job.cancel.store(true, .Release)
         look.cancel.store(true, .Release)
         std.sync.Channel.close(job.out)
@@ -526,7 +528,8 @@ priv fn start() -> u8 needs { std.sys.Host, http.Client, clot.net.Web, std.tasks
     let me = exe()?
     let d = dirs(me)?
     let a = std.os.args()
-    if a.is_empty() { return window(d, me) }
+    if a.is_empty() { return window(d, me, "") }
+    if a.len() == 2 && a[0] == "play" { return window(d, me, a[1]) }
     if a[0] == "supervise" && a.len() == 2 { return clot.launch.supervise(d, a[1]) }
     cli(d, me, a)
 }

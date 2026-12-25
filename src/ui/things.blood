@@ -47,6 +47,14 @@ fn State.did(mut s: State, move a: clot.Answer) {
         .Worlds { .. } | .Servers { .. } => s.places_did(a)
         .Shots { .. } => s.shots_did(a)
         .KeyKept { ring } => s.finder_key(ring)
+        .Covered { id, file } => {
+            s.shots.cover_of = id.clone()
+            s.shots.cover = file.clone()
+            let of = clot.Picture.Cover(id.clone())
+            for c in s.icons { if c.of == of && !c.image.is_none() { s.drops.push(c.image) } }
+            s.icons.retain(|c| c.of != of)
+        }
+        .Pinned(id) => { if s.menu.id == id { s.menu.pinned = true } }
         .Picture { .. } => s.take_icon(a)
         .ByHand { id, list } => s.by_hand = .Some((id.clone(), list.clone()))
     }
@@ -78,9 +86,14 @@ fn State.undid(mut s: State, what: clot.Errand, f: Option<clot.Fault>) -> bool {
         }
         .Search(_) | .GetPack { .. } | .OpenPack { .. } | .FlameKey(_) => s.finder_undid(what, f)
         .Worlds(_) | .DropWorld { .. } | .Servers(_) | .SaveServers { .. } => s.places_undid(what, f)
-        .Shots(_) | .DropShot { .. } | .OpenShot { .. } => s.shots_undid(what, f)
+        .Shots(_) | .DropShot { .. } | .OpenShot { .. } | .SetCover { .. } => s.shots_undid(what, f)
         // The strip tells it on any page.
         .OpenFolder(_) | .OpenPage(_) => false
+        .Pin(id) => {
+            // The menu would lie over the strip that tells why.
+            if s.menu.id == id { s.close_menu() }
+            false
+        }
         .Pictures { list, edge } => {
             s.icons.retain(|c| !(c.state == .Asked && c.edge == edge && list.contains(c.of)))
             true

@@ -500,6 +500,10 @@ pub enum Errand {
     DropShot { id: str, file: str }
     /// Shows a screenshot, or with "" the directory of them, in the program of the desktop.
     OpenShot { id: str, file: str }
+    /// The screenshot that stands for the instance. Without one it is the newest.
+    SetCover { id: str, file: str }
+    /// A shortcut on the desktop that opens Clot and plays the instance.
+    Pin(str)
     /// Shows the files of the instance in the program of the desktop.
     OpenFolder(str)
     /// Shows a page of a site in the browser.
@@ -533,6 +537,8 @@ pub enum Answer {
     Worlds { id: str, list: Vec<World> }
     Servers { id: str, list: Vec<Server> }
     Shots { id: str, list: Vec<Shot> }
+    Covered { id: str, file: str }
+    Pinned(str)
     /// The key is kept. `ring` is false when it lies in a file, because there is no keyring.
     KeyKept { ring: bool }
     /// RGBA, 4 bytes per pixel, straight alpha, top row first. Without pixels there is no such picture.
@@ -546,7 +552,7 @@ pub fn Errand.lasts(e: Errand) -> bool {
     match e {
         .Add { .. } | .Update { .. } | .GetPack { .. } | .OpenPack { .. } | .UpdatePack { .. } | .FinishPack(_) | .AbandonPack(_) | .SavePack { .. } => true
         .Addons(_) | .Search(_) | .Releases { .. } | .Updates(_) | .Switch { .. } | .Drop { .. } | .PackFiles(_) => false
-        .Worlds(_) | .DropWorld { .. } | .Servers(_) | .SaveServers { .. } | .Shots(_) | .DropShot { .. } | .OpenShot { .. } | .OpenFolder(_) | .OpenPage(_) | .FlameKey(_) | .Pictures { .. } => false
+        .Worlds(_) | .DropWorld { .. } | .Servers(_) | .SaveServers { .. } | .Shots(_) | .DropShot { .. } | .OpenShot { .. } | .SetCover { .. } | .Pin(_) | .OpenFolder(_) | .OpenPage(_) | .FlameKey(_) | .Pictures { .. } => false
     }
 }
 

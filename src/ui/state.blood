@@ -77,6 +77,7 @@ enum Msg {
     Frame(u32)
     /// Close the window.
     Shut
+    Menu(MenuMsg)
     Ignore
 }
 
@@ -131,6 +132,9 @@ struct State {
     tab_on: Option<Stop> = .None
     tab_back: Option<Stop> = .None
     hop: ui.Id = ui.Id.none()
+    menu: Menu = Menu {}
+    /// The instance to play once everything is read: the window was opened for it.
+    first: str = ""
     /// A form just opened and its first field waits for the focus.
     focus_due: bool = false
 
@@ -333,6 +337,12 @@ priv fn State.answer(mut s: State, move e: clot.Event) {
         .Runs(list) => {
             s.load = .Ready
             s.take_runs(list)
+            let first = std.mem.take(mut s.first)
+            if first.is_empty() { return }
+            if s.find(first) is .None { s.trouble = .Some(.Fault(clot.Fault { kind: .Missing, detail: first })) } else {
+                s.update(.Show(first.clone()))
+                s.update(.Play(first))
+            }
         }
         .Created(id) => {
             s.creating = false
@@ -617,7 +627,7 @@ priv fn State.act(mut s: State, move m: Msg) {
     match m {
         .Go(to) => s.go(to)
         .Back => {
-            if s.trouble is .Some(_) { s.calm() } else if s.screen == .Instance && s.tab == .Mods && s.mods.leaf != .List { s.mods_act(.Back) } else if s.shot_open() { s.shots_close() } else if s.screen != .Find || !s.finder_back() { s.go(match s.screen { .Account | .Settings => s.before, .Import => .New, .Find => if s.finder.instance.is_empty() { .New } else { .Instance }, _ => .Home }) }
+            if !s.menu.id.is_empty() { s.close_menu() } else if s.trouble is .Some(_) { s.calm() } else if s.screen == .Instance && s.tab == .Mods && s.mods.leaf != .List { s.mods_act(.Back) } else if s.shot_open() { s.shots_close() } else if s.screen != .Find || !s.finder_back() { s.go(match s.screen { .Account | .Settings => s.before, .Import => .New, .Find => if s.finder.instance.is_empty() { .New } else { .Instance }, _ => .Home }) }
         }
         .Show(id) => {
             s.selected = id
@@ -648,6 +658,7 @@ priv fn State.act(mut s: State, move m: Msg) {
         .Base(b) => s.base_act(b)
         .Bring(b) => s.bring_act(b)
         .Group(g) => s.group_act(g)
+        .Menu(m) => s.menu_act(m)
         .Mods(m) => s.mods_act(m)
         .Finder(m) => s.finder_act(m)
         .Places(m) => s.places_act(m)

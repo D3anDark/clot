@@ -1,0 +1,86 @@
+namespace clot.screens
+
+/// The menu of b, open at a point.
+fn with_menu() -> State {
+    let s = grouped(false)
+    s.update(.Menu(.At { id: "b", x: 40.0, y: 50.0 }))
+    s
+}
+
+test "the menu does what its rows say and closes" {
+    for d in [Deed.Play, .Folder, .Copy] {
+        let s = with_menu()
+        s.update(.Menu(.Do(d)))
+        assert s.menu.id.is_empty()
+        assert (s.want_slow.len() == 1) == (d == .Copy)
+        assert (s.want_play == .Some("b") || s.preparing() == .Some("b")) == (d == .Play)
+    }
+    let s = with_menu()
+    s.update(.Menu(.Do(.Cover)))
+    assert s.screen == .Instance && s.selected == "b" && s.tab == .Shots && s.menu.id.is_empty()
+    // Nothing goes to the trash without the page that asks.
+    s = with_menu()
+    s.update(.Menu(.Do(.Trash)))
+    assert s.menu.id == "b" && s.grouping.trashing.is_empty()
+    s.update(.Menu(.Turn(.Trash)))
+    s.update(.Menu(.Do(.Trash)))
+    assert s.menu.id.is_empty() && sent(mut s).contains("trash:b")
+    // One at a time.
+    s.update(.Menu(.At { id: "a", x: 0.0, y: 0.0 }))
+    s.update(.Menu(.Turn(.Trash)))
+    s.update(.Menu(.Do(.Trash)))
+    assert !sent(mut s).contains("trash:a")
+}
+
+test "a name and a group are saved from the menu, and a wrong name says why" {
+    let s = with_menu()
+    s.update(.Menu(.Turn(.Name)))
+    assert s.menu.text == "Beta"
+    s.update(.Menu(.Type("  ")))
+    s.update(.Menu(.Save))
+    assert s.menu.why == .Some(.NameEmpty) && s.menu.id == "b"
+    s.update(.Menu(.Type(" New ")))
+    s.update(.Menu(.Save))
+    assert s.menu.id.is_empty() && s.effects.any(|e| match e { .Send(.Change { id, change: .Rename(t) }) => id == "b" && t == "New", _ => false })
+    // The same group again changes nothing.
+    s = with_menu()
+    s.update(.Menu(.Into("Mods")))
+    assert s.menu.id.is_empty() && s.effects.is_empty()
+    s = with_menu()
+    s.update(.Menu(.Turn(.Group)))
+    s.update(.Menu(.Into("")))
+    assert s.effects.any(|e| match e { .Send(.Change { id, change: .Group(t) }) => id == "b" && t.is_empty(), _ => false })
+}
+
+test "the menu closes with Back, and when its instance is gone" {
+    let s = with_menu()
+    s.update(.Back)
+    assert s.menu.id.is_empty() && s.screen == .Home
+    s = with_menu()
+    s.apply(.Instances([an_instance("a", "Alpha", 1)]))
+    assert s.menu.id.is_empty()
+    // An answer that comes late does not mark another one.
+    s.update(.Menu(.At { id: "a", x: 0.0, y: 0.0 }))
+    s.apply(.Did(.Pinned("b")))
+    assert !s.menu.pinned
+    s.apply(.Did(.Pinned("a")))
+    assert s.menu.pinned
+}
+
+test "a window opened for an instance plays it once" {
+    let s = start(.En, 0, 1000000)
+    s.first = "a"
+    s.apply(.Names(["Steve"]))
+    s.apply(.Instances([an_instance("a", "Alpha", 5), an_instance("b", "Beta", 9)]))
+    s.effects.clear()
+    s.apply(.Runs([]))
+    assert s.screen == .Instance && s.selected == "a" && (s.want_play == .Some("a") || s.preparing() == .Some("a"))
+    s.want_play = .None
+    s.apply(.Runs([]))
+    assert s.want_play is .None
+    s = start(.En, 0, 1000000)
+    s.first = "gone"
+    s.apply(.Instances([]))
+    s.apply(.Runs([]))
+    assert s.trouble is .Some(_)
+}

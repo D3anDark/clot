@@ -3,6 +3,9 @@ namespace clot.screens
 // The Screenshots tab: a grid of small pictures, or the one that was opened.
 
 struct Shots {
+    /// The instance and the picture that became its cover last, to say so.
+    cover_of: str = ""
+    cover: str = ""
     /// The instance the rest is about.
     of: str = ""
     state: Ready = .Loading
@@ -30,6 +33,8 @@ enum ShotsMsg {
     Step(i64)
     /// Shows the open picture in the viewer of the desktop, or with false the directory.
     View(bool)
+    /// Makes the open picture the cover of the instance.
+    Cover
     Drop
 }
 
@@ -129,6 +134,10 @@ fn State.shots_act(mut s: State, move m: ShotsMsg) {
             s.shots.calm = NEVER
             s.ask(.OpenShot { id: s.shots.of.clone(), file: if file { s.shots.open.clone() } else { "" } })
         }
+        .Cover => {
+            if s.shots.open.is_empty() || s.now_ms < s.shots.calm { return }
+            s.ask(.SetCover { id: s.shots.of.clone(), file: s.shots.open.clone() })
+        }
         .Drop => {
             if s.shots.open.is_empty() || !s.shots.dropping.is_empty() || s.now_ms < s.shots.calm { return }
             // The answer may come between two presses, and the next picture must stay.
@@ -173,7 +182,7 @@ const SHOT_GAP: f32 = 12.0
 const SHOT_HEAD: f32 = 44.0
 /// The words and buttons beside a large picture. Below it they would take a third of its height in a small window.
 const SHOT_SIDE: f32 = 220.0
-const SHOT_SIDE_H: f32 = 170.0
+const SHOT_SIDE_H: f32 = 214.0
 /// The tile around its picture.
 const TILE_SIDE: f32 = 8.0
 const TILE_FOOT: f32 = 30.0
@@ -329,7 +338,7 @@ priv fn shot_large(s: State, p: Paint, x: clot.Shot, w: f32, h: f32, mut v: ui.V
 /// With an error and a task on the screen of a small window only the buttons fit, and smaller.
 priv fn shot_side(s: State, p: Paint, x: clot.Shot, room: f32, mut v: ui.View<Msg>) {
     let low = room < SHOT_SIDE_H
-    let h: f32 = if low { 28.0 } else { 36.0 }
+    let h: f32 = if low { 24.0 } else { 36.0 }
     v.col("side", ui.Box { w: .Fixed(SHOT_SIDE), h: .Hug, gap: if low { 4.0 } else { 8.0 } }) { mut v =>
         if !low { v.col("words", ui.Box { h: .Hug }) { mut v =>
             // As many lines as leave room for the buttons.
@@ -340,6 +349,8 @@ priv fn shot_side(s: State, p: Paint, x: clot.Shot, room: f32, mut v: ui.View<Ms
         } }
         button(mut v, p, "open", both(s.lang, "Open", "Otwórz"), h, .Raised, .Shots(.View(true)))
         button(mut v, p, "folder", both(s.lang, "Show the folder", "Pokaż folder"), h, .Raised, .Shots(.View(false)))
+        let is_cover = s.shots.cover_of == s.shots.of && s.shots.cover == x.file
+        button(mut v, p, "cover", if is_cover { both(s.lang, "This is the cover", "To jest okładka") } else { both(s.lang, "Set as cover", "Ustaw jako okładkę") }, h, .Raised, .Shots(.Cover))
         // While this one is on its way the button stays, and with it the focus; a second press does nothing.
         button(mut v, p, "trash", word(s.lang, .MoveToTrash), h, if s.shots.dropping.is_empty() || s.shots.dropping == x.file { .Raised } else { .Off }, .Shots(.Drop))
     }

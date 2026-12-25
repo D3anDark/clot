@@ -26,6 +26,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             v.col("frame", ui.Box { h: .Fill, style: frame }) { mut _v => }
             v.decorative()
         }
+        menu(s, p, mut v)
     }
 }
 

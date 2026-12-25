@@ -408,6 +408,19 @@ pub fn env_var(env: Vec<str>, key: str) -> str {
     ""
 }
 
+/// The directory of the desktop, which may have another name, like `~/Pulpit`.
+pub fn desktop_dir(env: Vec<str>) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    let home = env_var(env, "HOME")
+    if !home.starts_with("/") { fail clot.Fault { kind: .Missing, detail: "HOME" } }
+    let set = env_var(env, "XDG_CONFIG_HOME")
+    let known = std.sys.Fs.read_text("${if set.starts_with("/") { set } else { "$home/.config" }}/user-dirs.dirs") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let path = "$home/Desktop"
+    let key = "XDG_DESKTOP_DIR="
+    for l in known.lines() { if l.starts_with(key) { path = l[key.len()..].clone().replace("\"", "").replace("$$HOME", home) } }
+    if !path.starts_with("/") || !(std.sys.Fs.exists(path) catch { e => fail disk(e, path) }) { fail clot.Fault { kind: .Missing, detail: path } }
+    path
+}
+
 /// `$XDG_DATA_HOME`. The specification says to ignore a relative one.
 pub fn data_home(env: Vec<str>) -> str fails { clot.Fault } {
     let set = env_var(env, "XDG_DATA_HOME")

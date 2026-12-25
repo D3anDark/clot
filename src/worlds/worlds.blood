@@ -295,6 +295,23 @@ pub fn shots(dirs: clot.Dirs, id: str) -> Vec<clot.Shot> needs { std.sys.Fs } fa
     out
 }
 
+/// The name of the chosen screenshot, beside the settings of the instance.
+priv const COVER: str = "clot-cover.txt"
+
+/// The screenshot that stands for an instance: the chosen one while it exists, else the newest.
+pub fn cover(dirs: clot.Dirs, id: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    let list = shots(dirs, id)?
+    let picked = try { clot.store.read("${clot.store.home(dirs, id)?}/$COVER", 4096)?.to_str()? } catch { _ => "" }
+    for x in list { if x.file == picked { return picked } }
+    if list.is_empty() { fail clot.Fault { kind: .Missing, detail: "" } }
+    list[0].file.clone()
+}
+
+pub fn set_cover(dirs: clot.Dirs, id: str, file: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    if !shots(dirs, id)?.any(|x| x.file == file) { fail clot.Fault { kind: .Missing, detail: file.clone() } }
+    clot.store.write("${clot.store.home(dirs, id)?}/$COVER", file)?
+}
+
 /// Moves a world or a screenshot to the trash. Both hold the instance.
 pub fn drop_world(dirs: clot.Dirs, id: str, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { clot.Fault } { drop_item(dirs, id, "saves", dir, .None)? }
 

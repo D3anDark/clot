@@ -218,8 +218,8 @@ test "beside the large picture there is always room for the buttons" {
     // An error with every line of detail that is shown.
     s.apply(.Failed { cmd: .Do(.OpenShot { id: "b", file: "0.png" }), fault: clot.Fault { kind: .Disk, detail: std.text.join(["a long word or two" for _i in 0..40u64], " ") } })
     assert s.task_h() == TASK_H
-    // Three buttons 28 high and the gaps.
-    assert s.large().h >= 92.0
+    // Four buttons 24 high and the gaps.
+    assert s.large().h >= 108.0
 }
 
 /// The second press of a double click comes no later than this.

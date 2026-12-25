@@ -731,3 +731,17 @@ test "files of the kernel are read although they claim to be empty" {
         assert file_at("/proc/self/cwd") is .Some(_)
     }
 }
+
+test "the desktop has the name that the system gave it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let env: Vec<str> = ["HOME=${t.path()}"]
+        assert (desktop_dir(env) catch { clot.Fault { .. } => "none" }) == "none"
+        std.sys.Fs.make_dir_all("${t.path()}/Desktop")?
+        std.sys.Fs.make_dir_all("${t.path()}/Pulpit")?
+        assert desktop_dir(env)? == "${t.path()}/Desktop"
+        put_file("${t.path()}/.config/user-dirs.dirs", "XDG_DESKTOP_DIR=\"$$HOME/Pulpit\"\n")?
+        assert desktop_dir(env)? == "${t.path()}/Pulpit"
+    }
+}

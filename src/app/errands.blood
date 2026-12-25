@@ -17,7 +17,7 @@ priv fn errand_lane(what: clot.Errand) -> Lane {
     }
 }
 
-priv fn errand(dirs: clot.Dirs, what: clot.Errand, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+priv fn errand(dirs: clot.Dirs, exe: str, what: clot.Errand, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
     match what {
         .Addons(id) => addons(dirs, id, job)?
         .Search(q) => {
@@ -87,6 +87,14 @@ priv fn errand(dirs: clot.Dirs, what: clot.Errand, job: clot.Job) needs { std.sy
             did(job, .Shots { id: id.clone(), list: clot.worlds.shots(dirs, id)? })
         }
         .OpenShot { id, file } => open_shot(dirs, id, file, "xdg-open")?
+        .SetCover { id, file } => {
+            clot.worlds.set_cover(dirs, id, file)?
+            did(job, .Covered { id: id.clone(), file: file.clone() })
+        }
+        .Pin(id) => {
+            pin(clot.library.desktop_dir(clot.library.environ()?)?, exe, clot.store.instance(dirs, id)?)?
+            did(job, .Pinned(id.clone()))
+        }
         .OpenFolder(id) => {
             let root = clot.content.root(dirs, id)?
             clot.content.own_dir(root)?
@@ -140,6 +148,33 @@ priv fn open_page(url: str, opener: str) needs { std.sys.Process } fails { clot.
     open_with(opener, url)?
 }
 
+/// Writes the shortcut of an instance into `desktop`. KDE starts one only when it may be executed.
+priv fn pin(desktop: str, exe: str, i: clot.Instance) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let path = "$desktop/clot-${i.id}.desktop"
+    let name = clot.mrpack.line(i.name).replace("\\", "\\\\")
+    let run = "${exec_word(exe)?} play ${exec_word(i.id)?}"
+    clot.store.write(path, "[Desktop Entry]\nType=Application\nName=$name\nExec=$run\nIcon=clot\nCategories=Game;\n")?
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o755)?
+    } catch { e => fail clot.Fault { kind: .Disk, detail: "$path: ${e.kind}" } }
+}
+
+/// One quoted argument of `Exec`. The file format undoes one layer of backslashes and the quotes another,
+/// so each backslash of the quoting is written twice.
+priv fn exec_word(w: str) -> str fails { clot.Fault } {
+    let out = "\""
+    for c in w.chars() {
+        if c < 32 || c == 127 { fail clot.Fault { kind: .Refused, detail: "a shortcut cannot hold this name: $w" } }
+        if c == '"' || c == '`' || c == '$' || c == '\\' { out.push("\\\\") }
+        if c == '\\' { out.push("\\") }
+        if c == '%' { out.push("%") }
+        out.push_scalar(c)
+    }
+    "$out\""
+}
+
 priv fn open_with(opener: str, what: str) needs { std.sys.Process } fails { clot.Fault } {
     // setsid ends well even when the program is missing, so that is found out first.
     run_quiet(opener, ["--version"])?
@@ -181,9 +216,7 @@ priv fn load(dirs: clot.Dirs, of: clot.Picture, job: clot.Job) -> Vec<u8> needs 
         .Icon(url) => clot.net.bytes(url, ICON_BYTES, job)?
         .World { id, dir } => clot.store.read("${clot.content.root(dirs, id)?}/saves/${clot.content.plain(dir)?}/icon.png", ICON_BYTES)?
         .Cover(id) => {
-            let list = clot.worlds.shots(dirs, id)?
-            if list.is_empty() { fail clot.Fault { kind: .Missing, detail: "" } }
-            clot.store.read("${clot.content.root(dirs, id)?}/screenshots/${clot.content.plain(list[0].file)?}", SHOT_BYTES)?
+            clot.store.read("${clot.content.root(dirs, id)?}/screenshots/${clot.content.plain(clot.worlds.cover(dirs, id)?)?}", SHOT_BYTES)?
         }
         .Shot { id, file } => clot.store.read("${clot.content.root(dirs, id)?}/screenshots/${clot.content.plain(file)?}", SHOT_BYTES)?
     }

@@ -16,7 +16,7 @@ MultiMC, https://github.com/MultiMC/Launcher
 Bundled with it:
 
 Blood packages in pkg/, https://github.com/anomalyco/blood. MIT, see pkg/LICENSE.
-  Clot changed pkg/ui: a window frame drawn by the application on Wayland.
+  Clot changed pkg/ui: a window frame drawn by the application on Wayland, and the right mouse button on Linux.
 wgpu-native, https://github.com/gfx-rs/wgpu-native. MIT or Apache-2.0.
 zlib 1.4, https://github.com/madler/zlib. Zlib license, (C) 1995-2026 Jean-loup Gailly and Mark Adler.
 Jersey 10, https://github.com/scfried/soft-type-jersey. OFL-1.1, see assets/fonts/Jersey10-OFL.txt.

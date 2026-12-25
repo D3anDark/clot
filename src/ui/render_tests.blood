@@ -763,7 +763,7 @@ test "the version of an instance changes from the keyboard and the wheel" {
 }
 
 /// Presses Tab until `id` has the keyboard.
-priv fn tab_to(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, id: ui.Id) needs { ui.WindowHost } {
+fn tab_to(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, id: ui.Id) needs { ui.WindowHost } {
     for _i in 0..60u64 {
         if s.focus == id { return }
         poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)

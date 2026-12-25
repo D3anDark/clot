@@ -2,7 +2,7 @@ namespace clot.screens
 
 /// Opens the window and runs until it closes. Talks to the disk and the network only through
 /// `cmds` and `job`: it reads `job.out` and may set `job.cancel`. `downloads` is where saved files go by default.
-pub fn run(share: str, downloads: str, lang: clot.Lang, night: bool, cmds: std.sync.Channel<clot.Cmd>, job: clot.Job, look: clot.Job) -> u8 needs { ui.WindowHost, std.sys.Clock } {
+pub fn run(share: str, downloads: str, first: str, lang: clot.Lang, night: bool, cmds: std.sync.Channel<clot.Cmd>, job: clot.Job, look: clot.Job) -> u8 needs { ui.WindowHost, std.sys.Clock } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.set_fonts(fonts(share))
@@ -10,6 +10,7 @@ pub fn run(share: str, downloads: str, lang: clot.Lang, night: bool, cmds: std.s
     let s = start(lang, now_ms(), unix_ms())
     s.night = night
     s.downloads = downloads.clone()
+    s.first = first.clone()
     let inbox: Vec<clot.Event> = []
     let minute = s.unix_ms / 60000
     let asked = false
@@ -113,8 +114,13 @@ fn follow_focus(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, drawn: Scr
         let _ = r.send(mut s, ui.app.MAIN, .Ignore, |mut s, move _m, mut c| c.focus(std.mem.replace(mut s.hop, ui.Id.none())))
     }
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let hung = false
     let slot = r.take_slot(ix)
     if move slot is .Some(lw) {
+        if !s.menu.id.is_empty() && !s.menu.placed {
+            s.place_menu(lw.session.scene.rect_of(s.menu.from))
+            hung = true
+        }
         let real = lw.session.scene.focused()
         let at = if lw.session.scene.focus_visible() { real } else { ui.Id.none() }
         let page = if s.scrolls() && drawn == s.screen { place(lw.session.scene, s.page_id(), real) } else { Option<Place>.None }
@@ -134,7 +140,7 @@ fn follow_focus(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, drawn: Scr
             s.at = real
             s.opt_blur()
         }
-        if at != s.focus || was != (s.page, s.page_end, s.tab_on, s.tab_back) {
+        if hung || at != s.focus || was != (s.page, s.page_end, s.tab_on, s.tab_back) {
             s.focus = at
             r.invalidate(ui.app.MAIN)
         }

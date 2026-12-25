@@ -1,0 +1,107 @@
+namespace clot.screens
+
+priv fn menu_scene(page: MenuPage, lang: clot.Lang) -> State {
+    let s = scene("home", lang)
+    let id = s.instances[1].id.clone()
+    // Far beyond the corner of the window.
+    s.menu = Menu { id, x: 5000.0, y: 5000.0, placed: true, pinned: true }
+    s.update(.Menu(.Turn(page)))
+    if page == .Name { s.update(.Menu(.Type(""))) }
+    if page == .Name { s.update(.Menu(.Save)) }
+    s
+}
+
+test "the menu draws in both themes, languages and sizes" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for page in [MenuPage.List, .Name, .Group, .Trash] {
+            assert shoot_state("menu$page", menu_scene(page, .Pl), true, 1280.0, 800.0, false)
+            assert shoot_state("menu$page", menu_scene(page, .En), false, 960.0, 640.0, false)
+        }
+    }
+}
+
+test "the menu opens under its button and at the right button of the mouse, and gives the keyboard back" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = scene("home", .En)
+        s.update(.Window(ui.WindowInfo { w: 1280.0, h: 800.0, scale: 1.0, focused: true }))
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        let card = s.page_id().child("clip").child("all").child("body").child("line2").child("i-b")
+        let more = card.child("act").child("more")
+        // The keyboard brings the card into view.
+        tab_to(mut r, mut s, more)
+        click_on(mut r, mut s, more)
+        assert s.menu.id == "b" && s.screen == .Home
+        let panel = ui.Id.root().child("root").child("menu").child("line").child("panel")
+        let (at, under) = (rect_in(mut r, panel), rect_in(mut r, more))
+        assert at.h == MENU_ROW * 10.0 + 21.0
+        assert at.x == std.num.max(under.x + under.w - MENU_W, MENU_EDGE) && at.y + at.h <= 800.0 - MENU_EDGE
+        // Beside the menu a press only closes it.
+        let far = card.child("open")
+        poke(mut r, mut s, ui.engine.EV_MOVE, 600 * 16, 300 * 16)
+        poke(mut r, mut s, ui.engine.EV_DOWN, 600 * 16, 300 * 16)
+        poke(mut r, mut s, ui.engine.EV_UP, 600 * 16, 300 * 16)
+        assert s.menu.id.is_empty() && s.screen == .Home
+
+        let spot = rect_in(mut r, far)
+        let (x, y) = ((spot.x + 30.0).to_i32(), (spot.y + 20.0).to_i32())
+        poke(mut r, mut s, ui.engine.EV_MOVE, x * 16, y * 16)
+        let right = 1u32 << ui.engine.BUTTON_SHIFT
+        for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+            let _ = r.with_window(ui.app.MAIN) { mut w => assert w.post_event(kind, right, x * 16, y * 16) }
+            poke(mut r, mut s, 0, 0, 0)
+        }
+        assert s.menu.id == "b" && s.menu.x == x.to_f32() && s.menu.y == y.to_f32() && s.screen == .Home
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE, 0)
+        assert s.menu.id.is_empty() && s.screen == .Home
+
+        tab_to(mut r, mut s, more)
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.menu.id == "b" && s.focus == panel.child("mods")
+        // Tab stays in the menu.
+        for _i in 0..12u64 {
+            poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
+            assert ["play", "mods", "name", "cover", "group", "copy", "folder", "pin", "export", "trash"].any(|k| s.focus == panel.child(k))
+        }
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE, 0)
+        assert s.menu.id.is_empty() && s.focus == more
+
+        // A name can be typed at once.
+        s.update(.Menu(.At { id: "b", x: 300.0, y: 300.0 }))
+        s.update(.Menu(.Turn(.Name)))
+        r.invalidate(ui.app.MAIN)
+        for _i in 0..2u64 { poke(mut r, mut s, 0, 0, 0) }
+        letter(mut r, mut s)
+        assert s.menu.text.contains("q")
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.menu.id.is_empty() && s.effects.any(|e| e is .Send(.Change { id: "b", .. }))
+    }
+}
+
+test "the keyboard reaches what each page of the menu shows" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        for page in [MenuPage.List, .Name, .Group, .Trash] {
+            let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+            defer r.close()
+            r.set_fonts(fonts("share/clot"))
+            r.set_quit_policy(.Explicit)
+            r.set_idle_wait_ms(0)
+            let s = scene("groupsnone", .En)
+            s.update(.Menu(.At { id: s.instances[0].id.clone(), x: 100.0, y: 100.0 }))
+            s.update(.Menu(.Turn(page)))
+            for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+            let all = s.menu_stops()
+            assert all.len() >= 2
+            for id in all { let _ = rect_in(mut r, id) }
+            for _i in 0..all.len() {
+                poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
+                assert all.contains(s.at)
+            }
+        }
+    }
+}

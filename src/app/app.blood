@@ -96,7 +96,7 @@ priv fn handle(dirs: clot.Dirs, exe: str, cmd: clot.Cmd, job: clot.Job) needs { 
             relist(dirs, job)
             say(job, .Imported(made))
         }
-        .Do(what) => errand(dirs, what, job)?
+        .Do(what) => errand(dirs, exe, what, job)?
     }
 }
 
