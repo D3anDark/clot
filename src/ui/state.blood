@@ -1,0 +1,1106 @@
+namespace clot.screens
+
+/// Log bounds. A trim goes down to the second number, so a busy log does not shift on every line.
+const LOG_LINES: u64 = 20000
+const LOG_LINES_KEPT: u64 = 18000
+const LOG_BYTES: u64 = 8388608
+const LOG_BYTES_KEPT: u64 = 7340032
+const NEVER: u64 = 18446744073709551615
+/// Pause after a failure, so a broken disk does not cause a stream of the same error.
+const BACKOFF_MS: u64 = 5000
+/// A command without an answer for this long is taken as lost.
+const LOST_MS: u64 = 10000
+/// Without a supervisor only a second stop, 10 seconds after the first, kills a game that hangs.
+const STOP_AGAIN_MS: u64 = 11000
+const NAME_LIMIT: u64 = 64
+
+@derive(Copy, Eq, Show) enum Screen { Home, Instance, New, Import, Find, Account, Settings }
+/// The pages of an open instance.
+@derive(Copy, Eq, Show) enum Tab { Mods, Worlds, Servers, Shots, Log, Version, Options }
+@derive(Copy, Eq, Show) enum Ready { Loading, Ready, Failed }
+@derive(Copy, Eq, Show) enum Kind { Release, Snapshot, Old }
+
+/// Commands that share one slow worker thread and one cancel flag.
+@derive(Eq, Show) enum Slow { Play(str), Versions, Loaders, Copy(str), Import, Work(clot.Errand) }
+
+/// Everything the player can do.
+enum Msg {
+    Go(Screen)
+    Back
+    /// Opens an instance.
+    Show(str)
+    Play(str)
+    /// Play without the commands that wait for approval.
+    PlayWithout(str)
+    /// Plays straight into a world or a server.
+    Join { id: str, to: clot.Join }
+    /// Approves the commands on the screen, then plays.
+    Approve
+    Stop(str)
+    Cancel
+    Tab(Tab)
+    /// Asks for the settings again.
+    Reopen
+    Opt(OptMsg)
+    Base(BaseMsg)
+    Bring(BringMsg)
+    Group(GroupMsg)
+    Mods(ModsMsg)
+    Finder(FinderMsg)
+    Places(PlacesMsg)
+    Shots(ShotsMsg)
+    Retry
+    ReloadVersions
+    Dismiss
+    Theme
+    PlayerName(str)
+    UseName
+    Name(str)
+    Search(str)
+    Filter(Kind)
+    PickVersion(str)
+    /// Wheel movement in points over the list of the open screen.
+    Wheel(f32)
+    /// Tab in a long page: the control after the one with the focus, or before it.
+    Hop(Stop)
+    MoveVersion(i64)
+    Create
+    ScrollLog(i64)
+    LogSide(i64)
+    LogEnd
+    /// Shows the files of an instance on the desktop.
+    OpenFolder(str)
+    Window(ui.WindowInfo)
+    /// What the system says about the window frame: see `ui.WindowHost.frame_state`.
+    Framed(u64)
+    /// A frame action: move, minimize, maximize or restore.
+    Frame(u32)
+    /// Close the window.
+    Shut
+    Ignore
+}
+
+/// What `run` does after an update, in this order.
+enum Effect { Send(clot.Cmd), SetCancel(bool), Frame(u32), Quit }
+
+enum Trouble { Fault(clot.Fault), Crash { name: str, code: i64 }, Lost(str), Full, Told(str) }
+
+/// The settings and components of the open instance, or the common settings.
+struct Sheet { own: Vec<clot.EnvVar>, common: Vec<clot.EnvVar>, parts: Vec<clot.Part>, asks: Vec<clot.Ask> }
+
+/// What "Try again" repeats.
+@derive(Eq, Show) enum Again { Nothing, Load, Play(str) }
+
+@derive(Copy)
+struct Progress { step: clot.Step, done: u64, total: u64 }
+
+@derive(Copy, Eq, Show) enum PictureState { Asked, Received, Ready, Failed }
+
+/// A run the player stopped. Until `until` Stop waits for the game; after that it can be pressed again.
+struct Halt { run: str, until: u64 }
+
+struct State {
+    lang: clot.Lang
+    night: bool = true
+    screen: Screen = .Home
+    tab: Tab = .Log
+    /// Where Account and Settings return to.
+    before: Screen = .Home
+    w: f32 = 1280.0
+    h: f32 = 800.0
+    scale: f32 = 1.0
+    /// The system leaves the frame and the window buttons to this window.
+    framed: bool = false
+    /// Maximized or fullscreen.
+    filled: bool = false
+    /// Another window has the keyboard.
+    away: bool = false
+    /// Monotonic, for pauses.
+    now_ms: u64 = 0
+    /// Wall clock, for "2 hours ago".
+    unix_ms: u64 = 0
+    effects: Vec<Effect> = []
+    /// The control with the keyboard frame.
+    focus: ui.Id = ui.Id.none()
+    /// The control with the focus, framed or not. A field that loses it saves.
+    at: ui.Id = ui.Id.none()
+    /// Points of the open page above its view, and how many there can be.
+    page: f32 = 0.0
+    page_end: f32 = 0.0
+    /// Where Tab goes from the open page. The toolkit skips controls that are cut off entirely.
+    tab_on: Option<Stop> = .None
+    tab_back: Option<Stop> = .None
+    hop: ui.Id = ui.Id.none()
+    /// A form just opened and its first field waits for the focus.
+    focus_due: bool = false
+
+    load: Ready = .Loading
+    names: Vec<str> = []
+    /// In the order of Home: never played first, then the last played.
+    instances: Vec<clot.Instance> = []
+    /// The newest run of each instance.
+    runs: Vec<clot.Run> = []
+    /// Runs the player stopped: their exit code is not a crash.
+    stopping: Vec<Halt> = []
+    /// Run started after the last `Runs` answer was asked for; that answer may lack it.
+    fresh: str = ""
+    runs_due: u64 = 18446744073709551615
+    selected: str = ""
+    /// Where the player finds what a program saves. "" when nobody knows.
+    downloads: str = ""
+    /// Where Home was scrolled when the player left it.
+    home_page: f32 = 0.0
+
+    /// Sent to the slow thread and not answered yet, oldest first.
+    slow: Vec<Slow> = []
+    canceled: bool = false
+    want_play: Option<str> = .None
+    /// The wanted game starts without the commands that wait.
+    without: bool = false
+    /// Where the wanted game goes.
+    join: clot.Join = .Settings
+    /// The instance that `join` was chosen for.
+    join_of: str = ""
+    want_versions: bool = false
+    /// Loader lists, copies and imports for the slow thread. At most one of each kind.
+    want_slow: Vec<clot.Cmd> = []
+    progress: Option<Progress> = .None
+    /// Play this once the player has a name.
+    after_name: Option<str> = .None
+
+    trouble: Option<Trouble> = .None
+    again: Again = .Nothing
+
+    player: str = ""
+    /// The name being saved. Play waits for it, because the game takes its name from the disk.
+    naming: Option<str> = .None
+
+    name: str = ""
+    search: str = ""
+    kind: Kind = .Release
+    versions: Vec<clot.Version> = []
+    versions_state: Ready = .Loading
+    version: str = ""
+    versions_top: u64 = 0
+    biome: clot.Biome = .Forest
+    creating: bool = false
+
+    /// Whose settings `sheet` holds: an instance, or "" for the common ones.
+    sheet_of: str = ""
+    sheet_state: Ready = .Loading
+    sheet: Sheet = Sheet { own: [], common: [], parts: [], asks: [] }
+    /// Answers with settings still under way, for any instance.
+    sheets_due: u64 = 0
+    /// The instance whose game did not start because its commands wait.
+    held: str = ""
+    /// The commands the player approved. The game starts once the sheet comes back without them.
+    approved: Vec<clot.Ask> = []
+
+    groups: Vec<clot.Group> = []
+    /// The lines of Home, made of `instances` and `groups`: see `regroup`.
+    rows: Vec<Row> = []
+    opt: Opt = Opt {}
+    base: Base = Base {}
+    bring: Bring = Bring {}
+    grouping: Grouping = Grouping {}
+    mods: Mods = Mods {}
+    finder: Finder = Finder {}
+    /// Files the player has to get from their pages, and the instance they are for.
+    by_hand: Option<(str, Vec<clot.Manual>)> = .None
+    places: Places = Places {}
+    shots: Shots = Shots {}
+
+    log: Vec<str> = []
+    log_bytes: u64 = 0
+    log_of: str = ""
+    log_next: u64 = 0
+    log_due: u64 = 18446744073709551615
+    /// Log requests without an answer. Answers come in order, so the first `log_stale` of them
+    /// belong to a log that is no longer open.
+    log_asked: u64 = 0
+    log_stale: u64 = 0
+    log_read: bool = false
+    log_top: u64 = 0
+    log_left: u64 = 0
+    log_stuck: bool = true
+    /// Wheel movement that did not fill a row yet.
+    wheel: f32 = 0.0
+
+    icons: Vec<Icon> = []
+    /// Pictures to release.
+    drops: Vec<ui.ImageId> = []
+}
+
+fn start(lang: clot.Lang, now_ms: u64, unix_ms: u64) -> State {
+    let s = State { lang, now_ms, unix_ms }
+    s.effects.push(.Send(.Load))
+    s
+}
+
+// Reading the state.
+
+fn State.find(s: State, id: str) -> Option<u64> { s.instances.find_index(|i| i.id == id) }
+
+fn State.run_of(s: State, id: str) -> Option<u64> { s.runs.find_index(|r| r.instance == id) }
+
+fn live(p: clot.Phase) -> bool { p == .Starting || p == .Running }
+
+fn State.is_live(s: State, id: str) -> bool { s.runs.any(|r| r.instance == id && live(r.phase)) }
+
+fn State.is_stopping(s: State, id: str) -> bool {
+    s.runs.any(|r| r.instance == id && live(r.phase) && s.stopping.any(|h| h.run == r.run && s.now_ms < h.until))
+}
+
+/// The instance whose game is being prepared.
+fn State.preparing(s: State) -> Option<str> {
+    if s.want_play is .Some(id) { return .Some(id.clone()) }
+    for job in s.slow { if job is .Play(id) { return .Some(id.clone()) } }
+    .None
+}
+
+fn State.count_live(s: State) -> u64 { s.runs.count(|r| live(r.phase)) }
+
+fn kind_of(v: clot.Version) -> Kind {
+    if v.kind == "release" { .Release } else if v.kind == "snapshot" { .Snapshot } else { .Old }
+}
+
+/// Indexes of the versions that match the filter and the search.
+fn State.shown(s: State) -> Vec<u64> {
+    let want = std.text.lower(s.search.trim())
+    let out: Vec<u64> = []
+    for i in 0..s.versions.len() {
+        if kind_of(s.versions[i]) == s.kind && std.text.lower(s.versions[i].id).contains(want) { out.push(i) }
+    }
+    out
+}
+
+/// The name a new instance gets.
+fn State.new_name(s: State) -> str {
+    let n = s.name.trim()
+    if n.is_empty() { "Minecraft ${s.version}" } else { n }
+}
+
+/// Why the new instance cannot be made yet.
+fn State.create_problem(s: State) -> Option<Word> {
+    if name_problem(s.name) is .Some(w) { return .Some(w) }
+    if s.version.is_empty() { return .Some(.PickVersion) }
+    s.build_problem()
+}
+
+fn name_problem(name: str) -> Option<Word> {
+    let n = name.trim()
+    if std.text.char_count(n) > NAME_LIMIT { return .Some(.NameTooLong) }
+    for c in std.text.chars(n) { if c < 32 || (c >= 127 && c < 160) { return .Some(.NameControl) } }
+    .None
+}
+
+/// The next pause of the window loop. Only something under way needs quick answers.
+fn State.pause_ms(s: State) -> u64 {
+    if s.focus_due || !s.hop.is_none() { return 0 }
+    let reading = s.screen == .Instance && (s.log_asked > s.log_stale || (s.log_due != NEVER && s.log_due <= s.now_ms + 100))
+    if s.load == .Loading || !s.slow.is_empty() || s.want_play is .Some(_) || s.want_versions
+        || s.naming is .Some(_) || s.creating || !s.want_slow.is_empty() || s.waits() || s.bring_waits() || s.group_waits() || s.things_wait() || reading { return 100 }
+    if s.count_live() > 0 { 500 } else { 1000 }
+}
+
+// Answers from the worker.
+
+fn State.apply(mut s: State, move e: clot.Event) {
+    s.answer(e)
+}
+
+priv fn State.answer(mut s: State, move e: clot.Event) {
+    match e {
+        .Names(names) => {
+            s.names = names
+            if s.player.is_empty() && !s.names.is_empty() { s.player = s.names[0].clone() }
+            // A reload may answer with the old names while the new one is being saved.
+            let saved = if s.naming is .Some(n) { !s.names.is_empty() && s.names[0] == n } else { false }
+            if saved {
+                s.naming = .None
+                let next = std.mem.replace(mut s.after_name, .None)
+                if s.screen == .Account { let back = s.before; s.go(back) }
+                if move next is .Some(id) { s.play_on(id) }
+            }
+        }
+        .Instances(list) => {
+            s.instances = list
+            s.instances.sort_by(|a, b| above(a, b))
+            s.regroup()
+            if s.find(s.selected) is .None { s.lost_choice() }
+            s.finder_lost()
+        }
+        .Runs(list) => {
+            s.load = .Ready
+            s.take_runs(list)
+        }
+        .Created(id) => {
+            s.creating = false
+            s.name = ""
+            // An open log stays with its instance.
+            if !s.holds_instance() {
+                let made = s.screen == .New || s.screen == .Find
+                s.selected = id
+                if made {
+                    s.go(.Home)
+                    s.go(.Instance)
+                }
+            }
+        }
+        .Copied { from, id } => {
+            s.end_slow(.Copy(from.clone()))
+            s.progress = .None
+            s.copied(from, id)
+        }
+        .Trashed(id) => s.trashed(id)
+        .Groups(list) => s.take_groups(list)
+        .Sheet { id, own, common, parts, asks } => {
+            s.sheets_due -= if s.sheets_due > 0 { 1 } else { 0 }
+            if id != s.sheet_of { return }
+            s.sheet_state = .Ready
+            s.sheet = Sheet { own, common, parts, asks }
+            s.opt_sheet()
+            s.base_sheet()
+            s.group_sheet()
+            s.go_on()
+        }
+        .Held(id) => {
+            s.end_slow(.Play(id.clone()))
+            s.progress = .None
+            if s.find(id) is .None { return }
+            s.held = id.clone()
+            s.tab = .Log
+            s.page = 0.0
+            s.selected = id
+            if s.screen != .Instance { s.go(.Instance) } else if s.log_of != s.selected { s.open_log() }
+            // The pressed button gives way to the question.
+            s.focus_due = !s.focus.is_none()
+            s.open_sheet()
+        }
+        .Sharing(what) => s.bring_sharing(what)
+        .Loaders { loader, version, list } => {
+            s.end_slow(.Loaders)
+            s.progress = .None
+            s.base_loaders(loader, version, .Some(list))
+        }
+        .Homes(list) => s.bring_homes(list)
+        .Shelf { home, list } => s.bring_shelf(home, list)
+        .Imported(ids) => {
+            s.end_slow(.Import)
+            s.progress = .None
+            s.bring_done(ids)
+        }
+        .Versions(list) => {
+            s.end_slow(.Versions)
+            s.versions = list
+            s.versions_state = .Ready
+            s.progress = .None
+            if s.screen == .New { s.show_version() } else { s.aim() }
+        }
+        .Progress { step, done, total } => {
+            s.progress = .Some(Progress { step, done, total })
+        }
+        .Started(run) => {
+            s.end_slow(.Play(run.instance.clone()))
+            s.progress = .None
+            s.fresh = run.run.clone()
+            if s.held == run.instance { s.held = "" }
+            if s.log_of == run.instance { s.log_due = s.now_ms }
+            s.runs.retain(|r| r.instance != run.instance)
+            s.runs.push(run)
+            s.runs_due = s.now_ms + 2000
+        }
+        .Log { instance, chunk } => {
+            if s.log_answered() && instance == s.log_of { s.take_log(chunk) }
+        }
+        .Did(a) => s.did(a)
+        .Failed { cmd, fault } => s.failed(cmd, fault)
+    }
+}
+
+fn State.end_slow(mut s: State, move job: Slow) {
+    if s.slow.find_index(|j| j == job) is .Some(i) { let _ = s.slow.remove(i) catch { std.NotFound => return } }
+}
+
+/// Undoes the waiting for `cmd` alone: everything else is still under way.
+priv fn State.failed(mut s: State, move cmd: clot.Cmd, move f: clot.Fault) {
+    let kind = f.kind
+    let told = s.group_refused(cmd, f)
+    match cmd {
+        .Load => {
+            if s.load == .Loading { s.load = .Failed }
+            if s.again == .Nothing { s.again = .Load }
+        }
+        .Versions => {
+            s.end_slow(.Versions)
+            s.progress = .None
+            if kind == .Canceled { s.want_versions = true }
+            s.versions_state = if !s.versions.is_empty() { .Ready } else if kind == .Canceled { .Loading } else { .Failed }
+        }
+        .Loaders { .. } if kind == .Canceled => {
+            s.end_slow(.Loaders)
+            s.progress = .None
+        }
+        .Play { id, .. } => {
+            s.end_slow(.Play(id.clone()))
+            s.progress = .None
+            // A game runs that this window does not know about.
+            if kind == .Busy { s.effects.push(.Send(.Load)) } else if kind != .Canceled { s.again = .Play(id) }
+        }
+        .PickName(_) => s.unnamed()
+        .KeepNight(_) => {}
+        .Create { .. } => s.creating = false
+        .Stop(run) => s.stopping.retain(|h| h.run != run)
+        .Tail { instance, .. } => { if s.log_answered() && instance == s.log_of { s.log_due = s.now_ms + BACKOFF_MS } }
+        .Runs => s.runs_due = s.now_ms + BACKOFF_MS
+        .Change { id, change: .Set { key, .. } } => {
+            // A refused value is told beside its field.
+            if kind == .Refused && s.opt_refused(id, key, f.detail) { return }
+        }
+        .Do(what) => { if s.undid(what, .Some(f.clone())) { return } }
+        other => {
+            s.undo(other)
+            if s.bring_failed(other, f) { return }
+        }
+    }
+    if kind != .Canceled && !told { s.trouble = .Some(.Fault(f)) }
+}
+
+/// The new name was not saved, so a game waiting for it does not start under the old one.
+priv fn State.unnamed(mut s: State) {
+    s.naming = .None
+    s.after_name = .None
+    s.want_play = .None
+}
+
+/// Counts one answer to a log request. False when it belongs to a log that is no longer open.
+priv fn State.log_answered(mut s: State) -> bool {
+    if s.log_asked > 0 { s.log_asked -= 1 }
+    if s.log_stale == 0 { return true }
+    s.log_stale -= 1
+    false
+}
+
+priv fn State.take_runs(mut s: State, move list: Vec<clot.Run>) {
+    let ended = false
+    let kept: Vec<clot.Run> = []
+    for old in move std.mem.take(mut s.runs) {
+        if !live(old.phase) { continue }
+        let now = list.find_index(|r| r.run == old.run)
+        if now is .Some(i) {
+            let phase = list[i].phase
+            if live(phase) { continue }
+            ended = true
+            if s.log_of == old.instance { s.log_due = s.now_ms }
+            let asked = s.stopping.any(|h| h.run == old.run)
+            s.stopping.retain(|h| h.run != old.run)
+            if asked { continue }
+            let name = if s.find(old.instance) is .Some(at) { s.instances[at].name.clone() } else { old.instance.clone() }
+            match phase {
+                .Lost => s.trouble = .Some(.Lost(name)),
+                // 143 is SIGTERM: `clot stop` or the end of the session asked, the game did not crash.
+                .Exited { code } if code != 0 && code != 143 => s.trouble = .Some(.Crash { name, code }),
+                _ => {}
+            }
+        } else if old.run == s.fresh {
+            kept.push(old.clone())
+        }
+    }
+    s.fresh = ""
+    for r in kept { list.retain(|x| x.instance != r.instance) }
+    list.append_move(move kept)
+    s.runs = list
+    // Play time is written when a game ends.
+    if ended { s.effects.push(.Send(.Load)) }
+    s.runs_due = if s.count_live() > 0 { s.now_ms + 2000 } else { NEVER }
+}
+
+priv fn State.take_log(mut s: State, move c: clot.LogChunk) {
+    if c.reset { s.clear_lines() }
+    let more = !c.lines.is_empty()
+    for l in c.lines { s.log_bytes += l.len() }
+    s.log.append_move(move c.lines)
+    s.log_next = c.next
+    s.log_read = true
+    if s.log.len() > LOG_LINES || s.log_bytes > LOG_BYTES {
+        let drop: u64 = 0
+        while drop < s.log.len() && (s.log.len() - drop > LOG_LINES_KEPT || s.log_bytes > LOG_BYTES_KEPT) {
+            s.log_bytes -= s.log[drop].len()
+            drop += 1
+        }
+        s.log.drop_front(drop)
+        s.log_top = if s.log_top > drop { s.log_top - drop } else { 0 }
+    }
+    // A game that ended while this answer was on its way has more to read.
+    if s.log_due > s.now_ms { s.log_due = if more { s.now_ms } else if s.is_live(s.log_of) { s.now_ms + 500 } else { NEVER } }
+}
+
+priv fn State.clear_lines(mut s: State) {
+    s.log.clear()
+    s.log_bytes = 0
+    s.log_top = 0
+    s.log_stuck = true
+}
+
+/// Undoes the waiting for a command the full queue did not take.
+fn State.unsent(mut s: State, cmd: clot.Cmd) {
+    match cmd {
+        .Tail { .. } => {
+            s.log_asked -= 1
+            s.log_due = s.now_ms + BACKOFF_MS
+            return
+        }
+        .Runs => { s.runs_due = s.now_ms + BACKOFF_MS; return }
+        .Do(what) => { if s.undid(what, .None) { return } }
+        .Load => { if s.load == .Loading { s.load = .Failed } }
+        .Versions => {
+            s.end_slow(.Versions)
+            s.versions_state = if s.versions.is_empty() { .Failed } else { .Ready }
+        }
+        .Play { id, .. } => s.end_slow(.Play(id.clone()))
+        .Stop(run) => s.stopping.retain(|h| h.run != run)
+        .PickName(_) => s.unnamed()
+        .KeepNight(_) => {}
+        .Create { .. } => s.creating = false
+        other => {
+            // Nobody will answer it, not even with the settings as they are.
+            if other is .Change { .. } && s.sheets_due > 0 { s.sheets_due -= 1 }
+            s.undo(other)
+        }
+    }
+    s.trouble = .Some(.Full)
+}
+
+/// Ends the waiting for a command of the instance pages, the common settings and the import.
+priv fn State.undo(mut s: State, cmd: clot.Cmd) {
+    s.group_undone(cmd)
+    match cmd {
+        .Open(id) => {
+            s.sheets_due -= if s.sheets_due > 0 { 1 } else { 0 }
+            if id == s.sheet_of && s.sheet_state == .Loading { s.sheet_state = .Failed }
+        }
+        .Change { id, change } => {
+            if change is .Approve { .. } && id == s.sheet_of { s.approved.clear() }
+        }
+        .Loaders { loader, version } => {
+            s.end_slow(.Loaders)
+            s.progress = .None
+            s.base_loaders(loader, version, .None)
+        }
+        .Copy { id, .. } => {
+            s.end_slow(.Copy(id.clone()))
+            s.progress = .None
+        }
+        .Import { .. } => {
+            s.end_slow(.Import)
+            s.progress = .None
+        }
+        .Trash(_) | .HideGroup { .. } | .RenameGroup { .. } => {}
+        .Sharing | .Share { .. } | .Homes | .Shelf(_) => s.bring_undone(cmd)
+        .Load | .Versions | .PickName(_) | .KeepNight(_) | .Create { .. } | .Play { .. } | .Stop(_) | .Tail { .. } | .Runs | .Do(_) => {}
+    }
+}
+
+/// The error strip closes, and what it offered to repeat goes with it.
+fn State.calm(mut s: State) {
+    s.trouble = .None
+    s.again = .Nothing
+}
+
+// What the player does.
+
+fn State.update(mut s: State, move m: Msg) {
+    s.act(m)
+}
+
+priv fn State.act(mut s: State, move m: Msg) {
+    match m {
+        .Go(to) => s.go(to)
+        .Back => {
+            if s.trouble is .Some(_) { s.calm() } else if s.screen == .Instance && s.tab == .Mods && s.mods.leaf != .List { s.mods_act(.Back) } else if s.shot_open() { s.shots_close() } else if s.screen != .Find || !s.finder_back() { s.go(match s.screen { .Account | .Settings => s.before, .Import => .New, .Find => if s.finder.instance.is_empty() { .New } else { .Instance }, _ => .Home }) }
+        }
+        .Show(id) => {
+            s.selected = id
+            if s.screen != .Instance { s.go(.Instance) } else if s.log_of != s.selected {
+                s.open_log()
+                if s.tab != .Log { s.open_sheet() }
+                s.enter_tab()
+            }
+        }
+        .Tab(t) => {
+            if t != s.tab { s.open_tab(t) }
+        }
+        .OpenFolder(id) => s.ask(.OpenFolder(id))
+        .Join { id, to } => {
+            s.play_to(id, to)
+        }
+        .PlayWithout(id) => {
+            s.play_on(id)
+            s.without = s.want_play == .Some(id)
+        }
+        .Approve => {
+            if s.sheet.asks.is_empty() || s.sheet_of.is_empty() || !s.asks_fit() || s.play_problem(s.sheet_of) is .Some(_) { return }
+            s.approved = s.sheet.asks.clone()
+            s.change(.Approve { seen: s.approved.clone() })
+        }
+        .Reopen => s.selected_sheet(s.sheet_of.clone())
+        .Opt(o) => s.opt_act(o)
+        .Base(b) => s.base_act(b)
+        .Bring(b) => s.bring_act(b)
+        .Group(g) => s.group_act(g)
+        .Mods(m) => s.mods_act(m)
+        .Finder(m) => s.finder_act(m)
+        .Places(m) => s.places_act(m)
+        .Shots(m) => s.shots_act(m)
+        .Play(id) => s.play(id)
+        .Stop(id) => {
+            if s.run_of(id) is .Some(i) {
+                let run = s.runs[i].run.clone()
+                if live(s.runs[i].phase) && !s.is_stopping(id) {
+                    s.effects.push(.Send(.Stop(run.clone())))
+                    s.stopping.retain(|h| h.run != run)
+                    s.stopping.push(Halt { run, until: s.now_ms + STOP_AGAIN_MS })
+                }
+            }
+        }
+        .Cancel => {
+            s.want_play = .None
+            s.want_slow.retain(|c| !(c is .Import { .. } || c is .Copy { .. } || c is .Do(_)))
+            if s.slow.any(|j| j is .Play(_) || j is .Copy(_) || j == .Import || j is .Work(_)) && !s.canceled {
+                s.canceled = true
+                s.effects.push(.SetCancel(true))
+            }
+        }
+        .Retry => {
+            let what = std.mem.replace(mut s.again, .Nothing)
+            s.trouble = .None
+            if s.load == .Failed || what == .Load {
+                if s.load == .Failed { s.load = .Loading }
+                s.effects.push(.Send(.Load))
+            } else if move what is .Play(id) { s.play_on(id) }
+        }
+        .ReloadVersions => {
+            s.versions_state = .Loading
+            s.want_versions = !s.slow.contains(.Versions)
+        }
+        .Dismiss => s.calm()
+        .Theme => {
+            s.night = !s.night
+            s.effects.push(.Send(.KeepNight(s.night)))
+        }
+        .PlayerName(t) => s.player = t
+        .UseName => {
+            let name = s.player.trim()
+            if s.naming is .None && clot.auth.name_error(name) is .None {
+                s.naming = .Some(name.clone())
+                s.calm()
+                s.effects.push(.Send(.PickName(name)))
+            }
+        }
+        .Name(t) => s.name = t
+        .Search(t) => {
+            s.search = t
+            s.show_version()
+        }
+        .Filter(k) => {
+            s.kind = k
+            s.show_version()
+        }
+        .PickVersion(id) => s.choose(id)
+        .Wheel(dy) => {
+            if s.scrolls() {
+                s.page = std.num.clamp(s.page + dy, 0.0, s.page_end)
+                return
+            }
+            let row = if s.screen == .New { VERSION_H } else { LINE_H }
+            s.wheel += dy
+            let by = (s.wheel / row).to_i64()
+            s.wheel -= by.to_f32() * row
+            if s.screen == .New { s.scroll_pick(by) } else { s.act(.ScrollLog(by)) }
+        }
+        .Hop(to) => {
+            s.page = std.num.clamp(s.page + to.by, 0.0, s.page_end)
+            s.hop = to.id
+        }
+        .MoveVersion(by) => {
+            let list = s.shown()
+            if list.is_empty() { return }
+            let at = list.find_index(|i| s.versions[i].id == s.chosen())
+            let to = if at is .Some(i) { moved(i, by, list.len() - 1) } else { 0 }
+            s.choose(s.versions[list[to]].id.clone())
+            s.show_version()
+        }
+        .Create => {
+            if !s.creating && s.create_problem() is .None {
+                s.creating = true
+                s.calm()
+                s.effects.push(.Send(.Create { name: s.new_name(), version: s.version.clone(), biome: s.biome, loader: s.loader(), loader_version: s.build() }))
+            }
+        }
+        .ScrollLog(by) => {
+            let end = last_top(s.log.len(), s.log_rows())
+            s.log_top = moved(if s.log_stuck { end } else { s.log_top }, by, end)
+            s.log_stuck = s.log_top == end
+        }
+        .LogSide(by) => {
+            let longest: u64 = 0
+            for l in s.log { longest = std.num.max(longest, l.len()) }
+            s.log_left = moved(s.log_left, by, last_top(longest, 1))
+        }
+        .LogEnd => {
+            s.log_stuck = true
+            s.log_left = 0
+        }
+        .Window(i) => {
+            // Back from the game, perhaps with new screenshots.
+            if i.focused && s.away && s.screen == .Instance && s.tab == .Shots && !s.shots.asked { s.ask_shots() }
+            s.away = !i.focused
+            s.w = i.w
+            s.h = i.h
+            s.scale = i.scale
+            s.versions_top = moved(s.versions_top, 0, last_top(s.shown().len(), s.version_rows()))
+        }
+        .Framed(bits) => {
+            s.framed = bits & 1 != 0
+            s.filled = bits & 2 != 0
+        }
+        .Frame(action) => s.effects.push(.Frame(action))
+        .Shut => {
+            s.opt_blur()
+            s.effects.push(.Quit)
+        }
+        .Ignore => {}
+    }
+}
+
+/// Never played instances come first, then the last played. The sort keeps the order of equal ones.
+priv fn above(a: clot.Instance, b: clot.Instance) -> Ordering {
+    let (new_a, new_b) = (a.last_played_ms == 0, b.last_played_ms == 0)
+    if new_a != new_b { return if new_a { .Less } else { .Greater } }
+    b.last_played_ms.cmp(a.last_played_ms)
+}
+
+/// Reads the log of the chosen instance from its start. Answers still on their way are dropped.
+fn State.open_log(mut s: State) {
+    s.log_of = s.selected.clone()
+    s.clear_lines()
+    s.log_next = 0
+    s.log_left = 0
+    s.log_read = false
+    s.log_stale = s.log_asked
+    s.log_due = s.now_ms
+    s.wheel = 0.0
+}
+
+/// No log is open. Answers still on their way are dropped.
+fn State.open_no_log(mut s: State) {
+    s.log_of = ""
+    s.clear_lines()
+    s.log_next = 0
+    s.log_read = false
+    s.log_stale = s.log_asked
+    s.log_due = NEVER
+}
+
+/// The view of the long page on the screen.
+fn State.page_id(s: State) -> ui.Id {
+    let body = ui.Id.root().child("root").child("page").child("body")
+    if s.screen != .Instance { return body.child("place").child("chamber").child("in").child("view") }
+    body.child("place").child("chamber").child("open").child("view")
+}
+
+/// The screen is one long page.
+fn State.scrolls(s: State) -> bool { s.screen == .Home || s.screen == .Settings || s.screen == .Import || s.screen == .Find || (s.screen == .Instance && s.tab != .Log) || s.asking() }
+
+/// An instance is open, or lies under the account or the settings.
+fn State.holds_instance(s: State) -> bool { s.screen == .Instance || s.finds_for_instance() || (s.before == .Instance && (s.screen == .Account || s.screen == .Settings)) }
+
+fn State.go(mut s: State, to: Screen) {
+    if to == s.screen { return }
+    s.opt_blur()
+    s.grouping.sure = ""
+    if s.screen == .Home { s.home_page = s.page }
+    s.page = if to == .Home { s.home_page } else if to == .Find && s.finder.open is .None { s.finder.kept } else { 0.0 }
+    if (to == .Account || to == .Settings) && s.screen != .Account && s.screen != .Settings { s.before = s.screen }
+    if to != .Account { s.after_name = .None }
+    if to == .New {
+        if !s.slow.contains(.Versions) { s.want_versions = true }
+        if s.versions.is_empty() { s.versions_state = .Loading }
+    }
+    if to == .Instance {
+        // An empty selection has no log to show.
+        if s.find(s.selected) is .None { return }
+        s.open_log()
+        if s.screen == .Home || s.log_of != s.sheet_of { s.tab = if s.held == s.selected { .Log } else { .Mods } }
+        s.enter_tab()
+    }
+    if to == .Settings {
+        s.selected_sheet("")
+        s.sharing_enter()
+    }
+    if to == .Import { s.bring_enter() }
+    if s.screen == .Instance && to != .Account { s.log_due = NEVER }
+    s.screen = to
+    s.focus_due = to == .New || to == .Account || to == .Find || (to == .Instance && !s.focus.is_none())
+    s.wheel = 0.0
+    if to == .New { s.open_picker() }
+    if to == .Instance && s.tab != .Log && s.sheet_of != s.selected { s.open_sheet() }
+}
+
+/// Asks for the settings of the chosen instance.
+fn State.open_tab(mut s: State, t: Tab) {
+    s.opt_blur()
+    s.grouping.sure = ""
+    s.tab = t
+    s.page = 0.0
+    if t != .Log && s.sheet_of != s.selected { s.open_sheet() }
+    if t == .Version { s.open_picker() }
+    s.enter_tab()
+}
+
+fn State.open_sheet(mut s: State) { s.selected_sheet(s.selected) }
+
+priv fn State.selected_sheet(mut s: State, id: str) {
+    s.opt_blur()
+    if s.sheet_of != id { s.page = 0.0 }
+    if s.sheet_of != id || s.screen != .Instance { s.close_sheet() }
+    s.sheet_of = id.clone()
+    s.sheets_due += 1
+    s.effects.push(.Send(.Open(id.clone())))
+}
+
+/// Changes what the open settings belong to. The settings come back as they are on the disk.
+fn State.change(mut s: State, move c: clot.Change) {
+    s.sheets_due += 1
+    s.effects.push(.Send(.Change { id: s.sheet_of.clone(), change: move c }))
+}
+
+fn State.close_sheet(mut s: State) {
+    s.sheet_of = ""
+    s.sheet_state = .Loading
+    s.sheet = Sheet { own: [], common: [], parts: [], asks: [] }
+    s.approved.clear()
+    s.opt = Opt {}
+    s.grouping.drafts.clear()
+    s.grouping.sure = ""
+}
+
+/// Plays once nothing waits any more. A list that changed is on the screen to be read again.
+priv fn State.go_on(mut s: State) {
+    if s.sheet.asks.is_empty() && s.held == s.sheet_of { s.held = "" }
+    if s.approved.is_empty() || s.sheet.asks == s.approved { return }
+    s.approved.clear()
+    if s.sheet.asks.is_empty() { s.play_on(s.sheet_of.clone()) }
+}
+
+/// Whether an answer about the open settings is still under way.
+fn State.waits(s: State) -> bool {
+    let open = (s.screen == .Instance && s.tab != .Log) || s.asking() || s.screen == .Settings || !s.approved.is_empty()
+    open && (s.sheet_state == .Loading || s.sheets_due > 0)
+}
+
+fn State.play(mut s: State, id: str) { s.play_to(id, .Settings) }
+
+/// Goes on with a start that stopped for a name, an approval or a failure.
+priv fn State.play_on(mut s: State, id: str) { s.play_to(id, if s.join_of == id { s.join.clone() } else { .Settings }) }
+
+priv fn State.play_to(mut s: State, id: str, move to: clot.Join) {
+    if s.find(id) is .None || s.play_problem(id) is .Some(_) || s.is_live(id) { return }
+    s.calm()
+    s.opt_blur()
+    s.join = to
+    s.join_of = id.clone()
+    if s.names.is_empty() {
+        s.go(.Account)
+        s.after_name = .Some(id.clone())
+        return
+    }
+    s.without = false
+    s.want_play = .Some(id.clone())
+}
+
+/// `at + by`, held between 0 and `last`.
+fn moved(at: u64, by: i64, last: u64) -> u64 {
+    let to = at.to_i64() + by
+    if to < 0 { 0 } else if to.to_u64() > last { last } else { to.to_u64() }
+}
+
+/// Scrolls to the chosen version. One that the filter hides gives way to the first one shown, so
+/// the version on the screen is the one a new instance gets.
+fn State.show_version(mut s: State) {
+    let list = s.shown()
+    let at = list.find_index(|i| s.versions[i].id == s.chosen()) ?? 0
+    if s.screen == .New { s.version = if list.is_empty() { "" } else { s.versions[list[at]].id.clone() } }
+    let rows = s.version_rows()
+    s.versions_top = moved(s.versions_top, 0, last_top(list.len(), rows))
+    if at < s.versions_top { s.versions_top = at }
+    if at >= s.versions_top + rows { s.versions_top = at + 1 - rows }
+}
+
+fn last_top(rows: u64, room: u64) -> u64 { if rows > room { rows - room } else { 0 } }
+
+// Time.
+
+/// Sends what is due. Runs once per turn of the window loop.
+fn State.tick(mut s: State, now_ms: u64, unix_ms: u64) {
+    s.now_ms = now_ms
+    s.unix_ms = unix_ms
+    s.ask_builds()
+    s.send_slow()
+    if s.runs_due <= now_ms && s.count_live() > 0 {
+        s.runs_due = now_ms + LOST_MS
+        s.effects.push(.Send(.Runs))
+    }
+    if s.screen == .Instance && s.log_due <= now_ms && s.log_asked == s.log_stale {
+        s.log_due = NEVER
+        s.log_asked += 1
+        s.effects.push(.Send(.Tail { instance: s.log_of.clone(), from: s.log_next }))
+    }
+    s.finder_tick()
+    s.places_tick()
+    s.shots_tick()
+    s.ask_icons()
+}
+
+priv fn State.send_slow(mut s: State) {
+    if s.canceled {
+        // The flag still stops the old command. Clearing it now would let that one run on.
+        if !s.slow.is_empty() { return }
+        s.canceled = false
+    }
+    if s.want_versions {
+        s.want_versions = false
+        s.push_slow(.Versions, .Versions)
+    }
+    // A copy and a game must find the new name and the changed settings on the disk.
+    for c in move std.mem.take(mut s.want_slow) {
+        if c is .Copy { id, .. } {
+            if s.sheets_due > 0 {
+                s.want_slow.push(c)
+            } else if s.find(id) is .Some(i) { s.push_slow(.Copy(id.clone()), .Copy { id: id.clone(), name: s.copy_name(s.instances[i].name) }) }
+        } else if slow_of(c) is .Some(job) { s.push_slow(job, c) }
+    }
+    if s.naming is .Some(_) || s.sheets_due > 0 { return }
+    // The game reads its servers once and rewrites the whole list.
+    if s.want_play is .Some(p) && s.places_writes(p) { return }
+    let id = std.mem.replace(mut s.want_play, .None)
+    if move id is .Some(p) { s.push_slow(.Play(p.clone()), .Play { id: p, without: s.without, join: s.join.clone() }) }
+}
+
+priv fn slow_of(c: clot.Cmd) -> Option<Slow> {
+    match c {
+        .Loaders { .. } => .Some(.Loaders)
+        .Import { .. } => .Some(.Import)
+        .Do(what) => .Some(.Work(what.clone()))
+        _ => .None
+    }
+}
+
+priv fn State.push_slow(mut s: State, move job: Slow, move cmd: clot.Cmd) {
+    if s.slow.is_empty() { s.effects.push(.SetCancel(false)) }
+    s.slow.push(job)
+    s.effects.push(.Send(cmd))
+}
+
+@derive(Copy) struct Size { w: f32, h: f32 }
+// Places that both the state and the drawing need.
+
+const TASK_H: f32 = 48.0
+const TROUBLE_H: f32 = 72.0
+const DETAIL_H: f32 = 18.0
+const LINE_H: f32 = 20.0
+const VERSION_H: f32 = 36.0
+
+/// Height between the top bar and the bars at the bottom.
+fn State.body_h(s: State) -> f32 { std.num.max(s.h - TOP_H - s.trouble_h() - s.task_h(), 0.0) }
+
+/// The bar about a game being prepared shows where its instance does not. One about a copy or an
+/// import always shows.
+fn State.task_h(s: State) -> f32 {
+    if s.carried() is .Some(_) { return TASK_H }
+    let .Some(id) = s.preparing() else { return if s.copying() is .Some(_) { TASK_H } else { 0.0 } }
+    let hero = s.screen == .Home && s.page < HERO_H / 2.0 && s.hero() is .Some(n) && s.instances[n].id == id
+    if hero || (s.screen == .Instance && s.selected == id) { 0.0 } else { TASK_H }
+}
+
+/// The place of a page when `h` points are left for it.
+fn State.dug(s: State, h: f32) -> Size { Size { w: s.w - NAV_W - 8.0, h: std.num.max(h, 0.0) } }
+
+/// Width of the fields in the left half of the New form.
+fn State.form_w(s: State) -> f32 { s.dug(0.0).w / 2.0 - 48.0 }
+
+/// The headline when no instance is chosen.
+fn State.head(s: State) -> Word { match s.load { .Loading => .Loading, .Failed => .LoadFailed, .Ready => .WelcomeTitle } }
+
+fn State.played(s: State) -> u64 {
+    let all: u64 = 0
+    for i in s.instances { all += i.played_s }
+    all
+}
+
+fn State.words_w(s: State) -> f32 { std.num.max(s.w - NAV_W - 380.0, 120.0) }
+
+/// The strip grows with the lines of the detail.
+fn State.trouble_h(s: State) -> f32 {
+    match s.trouble {
+        .None => 0.0,
+        .Some(.Fault(f)) => TROUBLE_H + last_top(detail_lines(f.detail, s.words_w()).len(), 1).to_f32() * DETAIL_H,
+        .Some(_) => TROUBLE_H,
+    }
+}
+
+/// Widths of the characters from space to ~ in the text font, in hundredths of its size.
+const WIDTHS: [u8; 95] = [
+    27, 28, 36, 66, 66, 81, 68, 23, 31, 31, 42, 55, 26, 46, 26, 48, 67, 37, 57, 60, 64, 62, 63, 51
+    63, 62, 26, 26, 55, 55, 55, 52, 99, 67, 66, 71, 72, 61, 60, 72, 73, 26, 56, 63, 58, 86, 74, 76
+    63, 76, 66, 66, 57, 73, 69, 99, 60, 62, 60, 32, 48, 32, 55, 47, 56, 56, 61, 56, 61, 58, 37, 61
+    59, 22, 26, 52, 22, 82, 59, 60, 61, 61, 38, 51, 37, 58, 54, 85, 52, 60, 52, 39, 26, 39, 55
+]
+
+/// The detail of an error in lines no wider than `w` in the 13 px font. It breaks after a space or a
+/// sign of a path, and inside a word only when the word alone is too wide. A detail beyond 300
+/// characters loses its middle, never the end of a path.
+fn detail_lines(detail: str, w: f32) -> Vec<str> {
+    let chars = [c for c in std.text.chars(detail)]
+    // Letters of the system font are wider.
+    let wide: f32 = if text_face(detail, ONEST) == CJK { 0.169 } else { 0.13 }
+    let out: Vec<str> = []
+    let line = ""
+    let used: f32 = 0.0
+    // The last place to break: bytes and width up to it.
+    let at: u64 = 0
+    let left: f32 = 0.0
+    for i in 0..chars.len() {
+        let cut = chars.len() > 300 && i >= 150 && i < chars.len() - 145
+        if cut && i > 154 { continue }
+        let c: u32 = if cut { if i == 150 || i == 154 { 32 } else { 46 } } else if chars[i] < 32 { 32 } else { chars[i] }
+        let one = if c > 126 { 14.7 } else { WIDTHS[(c - 32).to_u64()].to_f32() * wide }
+        if used + one > w {
+            let rest = if at > 0 { line[at..line.len()].clone() } else { "" }
+            out.push(if at > 0 { line[0..at].clone() } else { line })
+            used = if at > 0 { used - left } else { 0.0 }
+            line = rest
+            at = 0
+        }
+        line.push_scalar(c)
+        used += one
+        if c == 32 || c == 47 || c == 58 || c == 45 {
+            at = line.len()
+            left = used
+        }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+fn State.log_rows(s: State) -> u64 { rows(s.dug(s.body_h()).h - UNDER_TABS - 20.0, LINE_H) }
+
+fn State.version_rows(s: State) -> u64 { if s.screen == .New { rows(s.dug(s.body_h()).h - 194.0, VERSION_H) } else { TAB_ROWS } }
+
+priv fn rows(h: f32, one: f32) -> u64 { if h < one { 1 } else { (h / one).to_u64() } }
+
+/// First log line on the screen.
+fn State.log_first(s: State) -> u64 {
+    let end = last_top(s.log.len(), s.log_rows())
+    if s.log_stuck || s.log_top > end { end } else { s.log_top }
+}

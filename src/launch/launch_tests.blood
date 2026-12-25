@@ -1,0 +1,596 @@
+namespace clot.launch
+
+priv fn a_spec(token: str) -> Spec {
+    Spec {
+        instance: "one", name: "My world", started_ms: 1_700_000_000_123, java: "/j", player: "Tnze", uuid: "0123", token: token.clone()
+        version: "26.4.1", kind: "release", main_class: "Main", classpath: ["libraries/a.jar", "libraries/b.jar"], natives: []
+        jvm_args: ["-Dv=$${version_name}", "-Dt=$${auth_access_token}$${auth_session}"]
+        game_args: ["--name", "$${auth_player_name}", "--dir=$${game_directory}/$${nope}x", "$${auth_access_token}", "$${open", "$${user_properties}"]
+        asset_index: "30", traits: ["FirstThreadOnMacOS"], server: "", world: ""
+    }
+}
+
+priv fn some_places() -> Places { Places { data: "/d", jar: "/s/NewLaunch.jar", natives: "/d/runs/r/natives", game: "/d/instances/one/minecraft" } }
+
+priv fn plain() -> clot.Settings { clot.Settings { jvm_args: [], env: [] } }
+
+priv fn kind_of(r: Result<str, clot.Fault>) -> Option<clot.FaultKind> {
+    match r { .Ok(_) => .None, .Err(f) => .Some(f.kind) }
+}
+
+test "java command holds no account data" {
+    let args = java_args(a_spec("secret-token-123"), plain(), some_places(), 32000, true)?
+    let want: Vec<str> = [
+        "-Duser.language=en", "-Dv=26.4.1", "-Dt=", "-Xms512m", "-Xmx4096m", "-Djava.library.path=/d/runs/r/natives", "-cp"
+        "/s/NewLaunch.jar:/d/libraries/a.jar:/d/libraries/b.jar", "org.prismlauncher.EntryPoint"
+    ]
+    assert args == want
+    assert java_args(a_spec("x"), plain(), some_places(), 3000, true)?.any(|a| a == "-Xmx2000m")
+}
+
+test "LWJGL 2 without xrandr gets its switch" {
+    let s = a_spec("0")
+    s.classpath.push("libraries/org/lwjgl/lwjgl/lwjgl/2.9.4/lwjgl-2.9.4.jar")
+    assert java_args(s, plain(), some_places(), 8000, false)?.any(|a| a == "-DLWJGL_DISABLE_XRANDR=true")
+    assert !java_args(s, plain(), some_places(), 8000, true)?.any(|a| a == "-DLWJGL_DISABLE_XRANDR=true")
+    assert !java_args(a_spec("0"), plain(), some_places(), 8000, false)?.any(|a| a == "-DLWJGL_DISABLE_XRANDR=true")
+}
+
+test "a colon in a path is refused" {
+    let p = some_places()
+    p.data = "/d:e"
+    let bad = false
+    try { let _ = java_args(a_spec("0"), plain(), p, 8000, true)? } catch { clot.Fault { kind, .. } => bad = kind == .Refused }
+    assert bad
+}
+
+test "wrapper script" {
+    let want = """
+mainClass Main
+param --name
+param Tnze
+param --dir=/d/instances/one/minecraft/x
+param secret-token-123
+param $${open
+param {}
+windowTitle Clot: My world
+windowParams 854x480
+launcherBrand Clot
+launcherVersion 0.1
+instanceName My world
+instanceIconKey My world
+instanceIconPath icon.png
+userName Tnze
+sessionId token:secret-token-123:0123
+traits FirstThreadOnMacOS
+launcher standard
+launch
+
+"""
+    assert script(a_spec("secret-token-123"), plain(), some_places())?.trim() == want.trim()
+    for name in ["a\nlaunch", "a\rlaunch"] {
+        let s = a_spec("0")
+        s.name = name.clone()
+        assert kind_of(try script(s, plain(), some_places())) == .Some(.Refused)
+    }
+    let old = a_spec("0")
+    old.traits = ["legacyLaunch"]
+    assert kind_of(try script(old, plain(), some_places())) == .Some(.Refused)
+}
+
+test "java version output" {
+    let eight = "Property settings:\n    java.specification.version = 1.8\n    os.arch = amd64\n"
+    assert parse_java(eight) == .Some(8)
+    assert parse_java(eight.replace("1.8", "25")) == .Some(25)
+    assert parse_java(eight.replace("amd64", "x86")) == .None
+    assert parse_java("Error: could not find libjvm.so") == .None
+}
+
+test "variables that change Java are dropped" {
+    let env: Vec<str> = ["PATH=/bin", "JAVA_TOOL_OPTIONS=-javaagent:x", "JAVA_HOME=/j", "CLASSPATH=", "JAVA_HOMES=1", "XMODIFIERS=@im=ibus", "GTK_IM_MODULE=ibus"]
+    let want: Vec<str> = ["PATH=/bin", "JAVA_HOMES=1", "XMODIFIERS=", "GTK_IM_MODULE=ibus"]
+    assert java_env(env) == want
+    let vars: Vec<str> = ["A=1"]
+    preload(mut vars, "/s/libz.so.1")
+    assert vars == ["A=1", "LD_PRELOAD=/s/libz.so.1"]
+    vars = ["LD_PRELOAD=/o.so /p.so", "A=1"]
+    preload(mut vars, "/s/libz.so.1")
+    assert vars == ["A=1", "LD_PRELOAD=/s/libz.so.1:/o.so /p.so"]
+    assert env_var(env, "JAVA_HOME") == "/j"
+}
+
+test "process start time" {
+    let rest = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 20"
+    assert parse_ticks("42 (a) b (c) $rest\n") == .Some(777)
+    assert parse_ticks("42 (x) ${rest.replace("S 1", "Z 1")}") == .None
+    assert parse_ticks("") == .None
+}
+
+test "run names" {
+    let run = run_name(1_700_000_000_123, "Zażółć ../x")
+    assert is_run(run)
+    for bad in ["", "..", "1-", "1-../../../../../aaa", "a-0123456789abcdef", "1-0123456789abcdef-2"] { assert !is_run(bad) }
+}
+
+test "supervisor answers" {
+    answer("ok")?
+    for (text, kind) in [("${clot.FaultKind.Busy} one", clot.FaultKind.Busy), ("${clot.FaultKind.Refused} a b", .Refused), ("", .Disk), ("Nonsense x", .Disk)] {
+        let got: Option<clot.FaultKind> = .None
+        try { answer(text)? } catch { clot.Fault { kind, .. } => got = .Some(kind) }
+        assert got == .Some(kind)
+    }
+}
+
+test "log keeps whole lines and hides the token" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let log = Log { dir: tmp.path().clone(), secret: "abcdefgh12345678", gen: 1, size: 0, pending: std.bytes.Bytes.new(), lost: 0 }
+        feed(mut log, "one\ntwo abcdef", false)
+        assert std.sys.Fs.read_text("${tmp.path()}/1.log")? == "one\n"
+        feed(mut log, "gh12345678 end\r\nabcdefgh1234", false)
+        feed(mut log, "", true)
+        assert std.sys.Fs.read_text("${tmp.path()}/1.log")? == "one\ntwo <token> end\r\nabcdefgh1234\n"
+
+        // Without a line break, and with the token across the place where the line is cut.
+        let long = std.bytes.Bytes.new()
+        for _ in 0..LINE_MAX - 5 { long.push_byte('x') }
+        long.push_str("abcdefgh")
+        log.gen = 2
+        log.size = 0
+        feed(mut log, long, false)
+        feed(mut log, "12345678", false)
+        for _ in 0..3 { feed(mut log, long.view_range(0, 1000), false) }
+        feed(mut log, "", true)
+        let text = std.sys.Fs.read_text("${tmp.path()}/2.log")?
+        assert !text.contains("abcdef") && !text.contains("345678")
+        for l in text.lines() { assert l.len() <= LINE_MAX }
+        assert text.len() > LINE_MAX
+    }
+}
+
+priv fn fake_run(dirs: clot.Dirs, started_ms: u64, instance: str, s: State) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    let run = run_name(started_ms, instance)
+    try { std.sys.Fs.make_dir_all("${dirs.data}/runs/$run")? } catch { e => fail io(e, run) }
+    write_state("${dirs.data}/runs/$run", s)?
+    run
+}
+
+test "states of runs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = clot.Dirs { data: tmp.path().clone(), share: "/none" }
+        assert runs(dirs)?.is_empty()
+        let pid = std.sys.Process.pid().to_u64()
+        let ticks = ticks_of(pid) ?? 0
+        assert ticks > 0
+        let live = fake_run(dirs, 5, "live", State { instance: "live", started_ms: 5, pid, ticks, phase: "running", code: 0 })?
+        // The same number, but a process that started at another time.
+        let reused = fake_run(dirs, 6, "reused", State { instance: "reused", started_ms: 6, pid, ticks: ticks + 1, phase: "running", code: 0 })?
+        let _ = fake_run(dirs, 7, "ended", State { instance: "ended", started_ms: 7, pid, ticks, phase: "running", code: 0 })?
+        let ended = fake_run(dirs, 8, "ended", State { instance: "ended", started_ms: 8, pid: 1, ticks: 0, phase: "exited", code: 3 })?
+        std.sys.Fs.make_dir_all("${dirs.data}/runs/junk")?
+        let all = runs(dirs)?
+        assert all.len() == 3
+        for r in all {
+            match r.instance {
+                "live" => assert r.phase == .Running
+                "reused" => assert r.phase == .Lost
+                _ => assert r.phase == clot.Phase.Exited { code: 3 } && r.run == ended
+            }
+        }
+        stop(dirs, live)?
+        assert std.sys.Fs.exists("${dirs.data}/runs/$live/stop")?
+        stop(dirs, ended)?
+        for (run, want) in [(reused, clot.FaultKind.Missing), ("../x", .Refused), (run_name(9, "none"), .Missing)] {
+            let got: Option<clot.FaultKind> = .None
+            try { stop(dirs, run)? } catch { clot.Fault { kind, .. } => got = .Some(kind) }
+            assert got == .Some(want)
+        }
+    }
+}
+
+test "following a log that rotates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = clot.Dirs { data: tmp.path().clone(), share: "/none" }
+        assert tail(dirs, "one", 0, 1000)? == clot.LogChunk { lines: [], next: 0, reset: false }
+        let run = fake_run(dirs, 5, "one", State { instance: "one", started_ms: 5, pid: 1, ticks: 0, phase: "exited", code: 0 })?
+        let dir = "${dirs.data}/runs/$run"
+        assert tail(dirs, "one", 0, 1000)?.lines.is_empty()
+        let log = Log { dir: dir.clone(), secret: "0", gen: 1, size: 0, pending: std.bytes.Bytes.new(), lost: 0 }
+        append(mut log, "a\r\nb0\nhalf")
+        let first = tail(dirs, "one", 0, 1000)?
+        let want: Vec<str> = ["a", "b0"]
+        assert first.lines == want && first.reset
+        let idle = tail(dirs, "one", first.next, 1000)?
+        assert idle.lines.is_empty() && idle.next == first.next && !idle.reset
+        append(mut log, " line\n")
+        log.size = LOG_MAX
+        append(mut log, "second file\n")
+        assert log.gen == 2 && log.size == 12
+        let more = tail(dirs, "one", first.next, 1000)?
+        assert more.lines.len() == 1 && more.lines[0] == "half line" && !more.reset
+        let next = tail(dirs, "one", more.next, 1000)?
+        assert next.lines.len() == 1 && next.lines[0] == "second file" && !next.reset
+        // Four more files push out the first one, and with it the reader's place.
+        for _ in 0..4 { log.size = LOG_MAX; append(mut log, "x\n") }
+        assert !std.sys.Fs.exists("$dir/1.log")? && std.sys.Fs.exists("$dir/2.log")?
+        let late = tail(dirs, "one", more.next, 1000)?
+        assert late.reset && late.lines.len() == 1
+        // A new run of the instance starts the reader over.
+        let _ = fake_run(dirs, 6, "one", State { instance: "one", started_ms: 6, pid: 1, ticks: 0, phase: "exited", code: 0 })?
+        assert tail(dirs, "one", late.next, 1000)?.reset
+    }
+}
+
+test "an old log opens at its end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = clot.Dirs { data: tmp.path().clone(), share: "/none" }
+        let run = fake_run(dirs, 5, "one", State { instance: "one", started_ms: 5, pid: 1, ticks: 0, phase: "exited", code: 0 })?
+        let block = std.bytes.Bytes.new()
+        for _ in 0..65536 { block.push_str("0123456789abcde\n") }
+        let log = Log { dir: "${dirs.data}/runs/$run", secret: "0", gen: 1, size: 0, pending: std.bytes.Bytes.new(), lost: 0 }
+        for _ in 0..20 { append(mut log, block) }
+        assert log.gen == 2
+        let from = 0u64
+        let lines = 0u64
+        for _ in 0..12 {
+            let c = tail(dirs, "one", from, 1u64 << 20)?
+            assert c.reset == (from == 0)
+            for l in c.lines { assert l == "0123456789abcde" }
+            lines += c.lines.len()
+            from = c.next
+        }
+        // The first line may be cut by the window, so it is dropped.
+        assert lines >= BACKLOG / 16 - 1 && lines <= BACKLOG / 16
+    }
+}
+
+/// A clock that is a minute ahead.
+layer Later: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + 60_000_000_000 } }
+    ..
+}
+
+test "a game outlives its killed supervisor" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = clot.Dirs { data: tmp.path().clone(), share: "/none" }
+        // It ignores the first request, as a game that hangs does.
+        let cmd = std.sys.Command { args: ["-c", "trap 'echo asked' TERM; echo up; while :; do sleep 0.05; done"], ..std.sys.command("sh") }
+        let game = std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group: true, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
+        defer std.sys.IoChild.abort(move game)
+        let said = std.bytes.Bytes.new()
+        let _ = game.read_stdout_within(mut said, 5_000_000_000)?
+        let game_pid = game.pid().to_u64()
+        let game_ticks = ticks_of(game_pid) ?? 0
+        let gone = State { instance: "one", started_ms: 5, pid: 1, ticks: 0, phase: "running", code: 0, game_pid, game_ticks }
+        let run = fake_run(dirs, 5, "one", gone)?
+        assert runs(dirs)?[0].phase == .Running
+        assert playing(dirs, "one")? && !playing(dirs, "two")?
+        let dead = fake_run(dirs, 4, "one", State { instance: "one", started_ms: 4, pid: 1, ticks: 0, phase: "running", code: 0, game_pid, game_ticks: game_ticks + 1 })?
+        forget_older(dirs, run_name(6, "one"), "one")
+        assert std.sys.Fs.exists("${dirs.data}/runs/$run")? && !std.sys.Fs.exists("${dirs.data}/runs/$dead")?
+
+        stop(dirs, run)?
+        while !said.to_str()?.contains("asked") { assert game.read_stdout_within(mut said, 5_000_000_000)? > 0 }
+        stop(dirs, run)?
+        assert game.wait_within(200_000_000)? is .None
+        provide { Later } { stop(dirs, run)? }
+        assert game.wait_within(5_000_000_000)? is .Some(.Signal { number: 9 })
+        assert runs(dirs)?[0].phase == .Lost && !playing(dirs, "one")?
+    }
+}
+
+test "a state without the game's process still reads" {
+    let old = std.json.decode<State>("{\"instance\":\"one\",\"started_ms\":5,\"pid\":1,\"ticks\":2,\"phase\":\"running\",\"code\":0}")?
+    assert old.game_pid == 0
+    provide { std.sys.Host } { assert !game_lives(old) }
+}
+
+/// A disk without room for another file.
+layer Full: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(28, "") }
+    ..
+}
+
+test "a full disk keeps the end of a run" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let s = State { instance: "one", started_ms: 5, pid: 4_000_000, ticks: 123_456_789, phase: "running", code: 0, game_pid: 4_000_001, game_ticks: 123_456_789 }
+        write_state(tmp.path(), s)?
+        s.phase = "exited"
+        s.code = 3
+        s.game_pid = 0
+        s.game_ticks = 0
+        provide { Full } {
+            let why = try { write_state(tmp.path(), s)?; "" } catch { f => f.detail }
+            assert why == "${tmp.path()}/state.json: No space left on device"
+            write_last(tmp.path(), s)?
+        }
+        let back = read_state(tmp.path())?
+        assert back.phase == "exited" && back.code == 3
+    }
+}
+
+test "places the game cannot start from" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let here = tmp.path().clone()
+        for (data, share, want) in [("/a:b", here.clone(), clot.FaultKind.Refused), ("/a", "/b:c", .Refused), ("/a", here.clone(), .Missing)] {
+            let got: Option<clot.FaultKind> = try { ready(clot.Dirs { data: data.clone(), share: share.clone() })?; .None } catch { f => .Some(f.kind) }
+            assert got == .Some(want)
+        }
+        std.sys.write_text("$here/NewLaunch.jar", "")?
+        ready(clot.Dirs { data: "/a", share: here })?
+    }
+}
+
+priv fn program(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o700)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\n$body\n"))?
+}
+
+test "a Java that hangs holds up nothing for long" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let stuck: Vec<str> = []
+        for i in 0..20 {
+            stuck.push("${tmp.path()}/stuck$i")
+            program(stuck[i], "sleep 60")?
+        }
+        let good = "${tmp.path()}/good"
+        program(good, "echo '    java.specification.version = 21' >&2; echo '    os.arch = amd64' >&2")?
+        let env: Vec<str> = ["PATH=/usr/bin:/bin"]
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        assert first_java([stuck[0].clone(), good], env, [21], 200_000_000, 20_000_000_000, job)?.major == 21
+
+        let began = std.sys.Clock.now()
+        let none: Option<clot.FaultKind> = try { let _ = first_java(stuck, env, [21], 200_000_000, 500_000_000, job)?; .None } catch { f => .Some(f.kind) }
+        assert none == .Some(.NoJava)
+        job.cancel.store(true, .Release)
+        let ended: Option<clot.FaultKind> = try { let _ = first_java(stuck, env, [21], 60_000_000_000, 60_000_000_000, job)?; .None } catch { f => .Some(f.kind) }
+        assert ended == .Some(.Canceled)
+        assert std.sys.Clock.now() - began < 3_000_000_000
+    }
+}
+
+test "settings reach the command line" {
+    let set = plain()
+    set.jvm_args = ["-Da=$${version_name}", "-Xmx1g"]
+    set.max_mib = 3000
+    set.glfw = "/usr/lib/libglfw.so"
+    let args = java_args(a_spec("0"), set, some_places(), 32000, true)?
+    let want: Vec<str> = ["-Duser.language=en", "-Da=$${version_name}", "-Xmx1g", "-Dv=26.4.1", "-Dt=", "-Xms512m", "-Xmx3000m", "-Dorg.lwjgl.glfw.libname=/usr/lib/libglfw.so"]
+    assert args[0..8].to_vec() == want
+    for (min, max, ram, low, high) in [(0u64, 0u64, 32000u64, 512u64, 4096u64), (0, 256, 32000, 256, 256), (4096, 1024, 32000, 1024, 4096), (5000, 0, 32000, 4096, 5000), (0, 0, 600, 400, 400)] {
+        set.min_mib = min
+        set.max_mib = max
+        assert memory(set, ram) == (low, high)
+    }
+}
+
+test "settings reach the script" {
+    let set = plain()
+    set.width = 1280
+    set.height = 720
+    set.world = "My world"
+    let said = script(a_spec("0"), set, some_places())?
+    assert said.contains("\nwindowParams 1280x720\n") && said.contains("\nworldName My world\n") && !said.contains("serverAddress")
+    set.server = "play.example:25570"
+    said = script(a_spec("0"), set, some_places())?
+    assert said.contains("\nserverAddress play.example\nserverPort 25570\n") && !said.contains("worldName")
+    set.server = "a\nlaunch"
+    assert kind_of(try script(a_spec("0"), set, some_places())) == .Some(.Refused)
+}
+
+test "server addresses as the game reads them" {
+    for (text, host, port) in [
+        ("a.example", "a.example", 25565u64), ("a.example:1", "a.example", 1), ("a.example:x", "a.example", 25565), ("a.example:70000", "a.example", 25565)
+        ("[::1]:5", "::1", 5), ("[::1]", "::1", 25565), ("::1", "::1", 25565), ("[]:5", "[]", 5), ("[", "[", 25565), ("ż]:", "ż]", 25565)
+    ] { assert target(text) == (host.clone(), port) }
+}
+
+test "variables in commands" {
+    let env: Vec<str> = ["A=1 2", "B_2=$$A", "EMPTY="]
+    let want: Vec<str> = ["1 2", "x1 2y", "$$A", "$$EMPTY", "$$", "$${A", "$${}$$NONE", "ż1 2"]
+    assert words("$$A x$${A}y $$B_2 $$EMPTY $$ $${A $${}$$NONE \"ż$$A\"", env) == want
+}
+
+test "variables of the game" {
+    let set = plain()
+    set.discrete_gpu = true
+    set.zink = true
+    set.env = [clot.EnvVar { name: "GALLIUM_DRIVER", value: "mine" }, clot.EnvVar { name: "A", value: "2" }]
+    let env = game_env(["A=1", "AB=1"], set)
+    let want: Vec<str> = [
+        "AB=1", "DRI_PRIME=1", "__NV_PRIME_RENDER_OFFLOAD=1", "__VK_LAYER_NV_optimus=NVIDIA_only", "__GLX_VENDOR_LIBRARY_NAME=mesa"
+        "MESA_LOADER_DRIVER_OVERRIDE=zink", "LIBGL_KOPPER_DRI2=1", "GALLIUM_DRIVER=mine", "A=2"
+    ]
+    assert env == want
+    put(mut env, "A", "x\0y")
+    assert env_var(env, "A") == "xy"
+}
+
+test "the size of the smallest screen in use" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let drm = tmp.path().clone()
+        assert screen(drm) == .None && screen("$drm/none") == .None
+        for (name, on, modes) in [("card0-A", "disabled", "100x100\n"), ("card0-B", "enabled", "2560x1440\n640x480\n"), ("card0-C", "enabled", "1920x1080i\n"), ("card0-D", "enabled", ""), ("card0-E", "enabled", "0x5\n")] {
+            clot.store.write("$drm/$name/enabled", "$on\n")?
+            clot.store.write("$drm/$name/modes", modes)?
+        }
+        assert screen(drm) == .Some((1920, 1080))
+    }
+}
+
+test "the Java the player chose" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let java = "${tmp.path()}/java"
+        program(java, "echo '    java.specification.version = 17' >&2; echo '    os.arch = amd64' >&2")?
+        let broken = "${tmp.path()}/broken"
+        program(broken, "exit 1")?
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        assert chosen_java(java, false, [17], job)? == clot.Java { path: java.clone(), major: 17 }
+        assert chosen_java(java, true, [21], job)?.major == 17
+        assert chosen_java(broken, true, [21], job)?.major == 0
+        for (path, want) in [(java.clone(), clot.FaultKind.NoJava), (broken.clone(), .NoJava), ("${tmp.path()}/none", .Missing), ("bin/java", .Missing), ("no-such-java", .Missing)] {
+            let got: Option<clot.FaultKind> = try { let _ = chosen_java(path, false, [21], job)?; .None } catch { f => .Some(f.kind) }
+            assert got == .Some(want)
+        }
+    }
+}
+
+/// One start of instance `one` with a shell script as its Java. Answers the end state and the log,
+/// and checks that the launcher heard exactly one answer.
+priv fn supervised(dirs: clot.Dirs, started_ms: u64) -> (State, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals } fails { clot.Fault, std.Malformed, std.sys.IoError } {
+    let s = a_spec("secret-token-123")
+    s.started_ms = started_ms
+    s.java = "${dirs.data}/java"
+    s.name = "One \0x"
+    s.traits = ["legacyServices"]
+    let run = run_name(started_ms, "one")
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(std.json.encode(s))
+        assert own(dirs, run)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "ok\n"
+    }
+    (read_state("${dirs.data}/runs/$run")?, std.sys.Fs.read_text("${dirs.data}/runs/$run/1.log")?)
+}
+
+test "commands around the game" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = clot.Dirs { data: tmp.path().clone(), share: "/none" }
+        let home = "${dirs.data}/instances/one"
+        clot.store.write("$home/instance.cfg", "[General]\nConfigVersion=1.3\nname=One\n")?
+        program("${dirs.data}/java", "echo \"java $$MARK $$INST_ID\"; while read -r l; do [ \"$$l\" = launch ] && echo launched; done; exit 5")?
+        program("${dirs.data}/wrap", "echo \"wrapped $$1\"; shift; exec \"$$@\"")?
+
+        // Commands that came with the instance do not run.
+        clot.store.write("$home/instance.cfg", "[General]\nConfigVersion=1.3\nOverrideCommands=true\nPreLaunchCommand=\"touch bad\\nforged\"\nOnlineFixes=true\nOverrideLegacySettings=true\n")?
+        let (state, log) = supervised(dirs, 1000)?
+        assert state.phase == "exited" && state.code == 5
+        assert log.contains("not run, because you have not approved it: touch bad forged\n") && log.contains("online fixes are not available") && log.contains("launched")
+        assert !std.sys.Fs.exists("$home/minecraft/bad")?
+
+        // Approved ones run in order, with the variables, whose values stay out of the log.
+        clot.config.set(dirs, "one", "Env", "{\"MARK\":\"m1\",\"HIDDEN\":\"hush-hush\"}")?
+        clot.config.set(dirs, "one", "PreLaunchCommand", "sh -c 'echo \"before $$0 $$MARK $$INST_NAME $$INST_JAVA_ARGS\"; pwd; test -n \"$$HIDDEN\"' $$INST_ID $$HIDDEN")?
+        clot.config.set(dirs, "one", "WrapperCommand", "${dirs.data}/wrap \"$$MARK x\"")?
+        clot.config.set(dirs, "one", "PostExitCommand", "sh -c 'echo after; exit 4'")?
+        let (state, log) = supervised(dirs, 2000)?
+        assert state.phase == "exited" && state.code == 5
+        let at = 0u64
+        for want in ["before one m1 One x -Duser.language=en", "$home/minecraft\n", "wrapped m1 x\n", "java m1 one\n", "launched\n", "after\n", "the post-exit command ended with 4\n"] {
+            at = log.find_from(want, at)?
+        }
+        assert !log.contains("hush") && !log.contains("secret-token")
+
+        // One that fails stops the start, and what follows the game does not run either.
+        clot.config.set(dirs, "one", "PreLaunchCommand", "sh -c 'exit 3'")?
+        let (state, log) = supervised(dirs, 3000)?
+        assert state.phase == "exited" && state.code == 3 && log.contains("ended with 3") && !log.contains("java") && !log.contains("after")
+        clot.config.set(dirs, "one", "PreLaunchCommand", "no-such-program")?
+        let (state, log) = supervised(dirs, 4000)?
+        assert state.phase == "exited" && state.code == 127 && !log.contains("launched")
+
+        // Stopped while it runs, and it hides that it was.
+        clot.config.set(dirs, "one", "PreLaunchCommand", "sh -c 'trap \"exit 0\" TERM; : > ../../../runs/${run_name(5000, "one")}/stop; while :; do sleep 0.05; done'")?
+        let (state, log) = supervised(dirs, 5000)?
+        assert state.phase == "exited" && state.code == 143 && log.contains("was stopped") && !log.contains("launched")
+
+        // A game that was stopped is followed by its command all the same.
+        clot.config.set(dirs, "one", "OverrideCommands", "false")?
+        clot.config.set(dirs, "", "PostExitCommand", "sh -c 'sleep 0.5; echo after'")?
+        program("${dirs.data}/java", ": > \"$$INST_DIR/../../runs/${run_name(6000, "one")}/stop\"; exec sleep 60")?
+        let (state, log) = supervised(dirs, 6000)?
+        assert state.phase == "exited" && state.code == 143 && log.contains("after\n")
+        assert !std.sys.Fs.exists("${dirs.data}/runs/${run_name(6000, "one")}/stop")?
+
+        // Before the answer a Java that is gone is the launcher's news, after it the end of the run.
+        std.sys.Fs.remove("${dirs.data}/java")?
+        let told: Option<clot.FaultKind> = try { let _ = supervised(dirs, 6500)?; .None } catch { clot.Fault { kind, .. } => .Some(kind), _ => ? }
+        assert told == .Some(.Missing) && !std.sys.Fs.exists("${dirs.data}/runs/${run_name(6500, "one")}")?
+        clot.config.set(dirs, "", "PreLaunchCommand", "true")?
+        let (state, log) = supervised(dirs, 7000)?
+        assert state.phase == "exited" && state.code == -1 && !log.contains("after\n")
+    }
+}
+
+test "variables that came with an instance hold back every command" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = clot.Dirs { data: tmp.path().clone(), share: "/none" }
+        let home = "${dirs.data}/instances/one"
+        clot.store.write("$home/instance.cfg", "[General]\nConfigVersion=1.3\nOverrideEnv=true\nEnv=\"{\\\"PATH\\\":\\\"bin:/usr/bin:/bin\\\"}\"\n")?
+        std.sys.Fs.make_dir_all("$home/minecraft/bin")?
+        program("$home/minecraft/bin/true", "echo planted")?
+        program("${dirs.data}/java", "echo ran")?
+        clot.config.set(dirs, "", "PreLaunchCommand", "true")?
+        let (_, log) = supervised(dirs, 1000)?
+        assert log.contains("not approved it: true\n") && log.contains("ran\n") && !log.contains("planted") && !log.contains("bin:")
+        assert clot.config.approve(dirs, "one", clot.config.asks(dirs, "one")?)?
+        let (_, log) = supervised(dirs, 2000)?
+        assert log.contains("planted\n")
+    }
+}
+
+test "a program named by a variable stays out of the errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = clot.Dirs { data: tmp.path().clone(), share: "/none" }
+        clot.store.write("${dirs.data}/instances/one/instance.cfg", "[General]\nConfigVersion=1.3\n")?
+        program("${dirs.data}/java", "echo ran")?
+        clot.config.set(dirs, "one", "Env", "{\"HIDDEN\":\"hush-hush\"}")?
+        clot.config.set(dirs, "one", "PreLaunchCommand", "$$HIDDEN")?
+        let (state, log) = supervised(dirs, 1000)?
+        assert state.code == 127 && log.contains("no such program\n") && !log.contains("hush")
+        clot.config.set(dirs, "one", "PreLaunchCommand", "true")?
+        clot.config.set(dirs, "one", "WrapperCommand", "$$HIDDEN")?
+        let (state, log) = supervised(dirs, 2000)?
+        assert state.code == -1 && log.contains("$$HIDDEN: ") && !log.contains("hush")
+        clot.config.set(dirs, "one", "PreLaunchCommand", "")?
+        let told = try { let _ = supervised(dirs, 3000)?; "" } catch { clot.Fault { detail, .. } => detail, _ => ? }
+        assert told.starts_with("$$HIDDEN: ")
+    }
+}
+
+test "a command that hangs is ended" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = clot.Dirs { data: tmp.path().clone(), share: "/none" }
+        let state = State { instance: "one", started_ms: 5, pid: 1, ticks: 0, phase: "running", code: 0 }
+        let run = fake_run(dirs, 5, "one", state)?
+        let dir = "${dirs.data}/runs/$run"
+        let log = Log { dir: dir.clone(), secret: "0", gen: 1, size: 0, pending: std.bytes.Bytes.new(), lost: 0 }
+        let signals = std.sys.Signals.open([.Hup])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let began = std.sys.Clock.now()
+        let cmd = gated(["sleep", "60"], tmp.path(), ["PATH=/usr/bin:/bin"])
+        assert play(dirs, run, cmd, false, "\n", 300_000_000, signals, mut state, mut log)? == (143i64, true)
+        assert std.sys.Clock.now() - began < 5_000_000_000
+        // The state names it, so a killed supervisor leaves a command that can be found.
+        assert read_state(dir)?.game_pid == state.game_pid && state.game_pid > 1
+    }
+}

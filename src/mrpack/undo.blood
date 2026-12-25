@@ -1,0 +1,98 @@
+namespace clot.mrpack
+
+/// What leads back from a planned update, inside `WORK`: a journal of its own, the lists of the old version and,
+/// when the game or the loader changes, the components. Once that journal has taken the place of the one of the
+/// update, `finish` works backward.
+priv const UNDO: str = "undo"
+
+/// Everything `clot.library.rebase_held` may change or remove.
+priv const COMPONENTS: [str; 6] = ["mmc-pack.json", "patches/net.minecraft.json", "patches/net.fabricmc.fabric-loader.json", "patches/org.quiltmc.quilt-loader.json", "patches/net.minecraftforge.json", "patches/net.neoforged.json"]
+
+/// Copies those of the files that are there.
+priv fn copy_all(from: str, to: str, names: [str]) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    for name in names {
+        let raw = clot.store.read("$from/$name", clot.store.TEXT_MAX) catch { f => if f.kind == .Missing { continue } else { fail f } }
+        clot.store.write("$to/$name", raw)?
+    }
+}
+
+/// Written before the journal of the update, while the instance is still as it was.
+priv fn save_undo(home: str, work: str, j: Journal, disk: Vec<There>, old: Vec<Want>, at: std.SecureMap<str, clot.modrinth.Found>, own: clot.content.Own, cfg: [u8]) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let want = table<Want>()?
+    for w in old { want.insert(w.path.clone(), w.clone()) }
+    let off = table<bool>()?
+    for d in disk { off.insert(d.path.clone(), d.off) }
+    let steps: Vec<Step> = []
+    for s in j.steps {
+        let tag: Option<Tag> = .None
+        if want.get_cloned_str(s.from) is .Some(w) { tag = tag_of(w, at) }
+        steps.push(Step { path: s.from.clone(), sha512: s.was.clone(), off: off.get_cloned_str(s.from) ?? false, from: s.path.clone(), was: s.sha512.clone(), tag })
+    }
+    let lines = j.cfg.map(|l| Line { key: l.key.clone(), value: clot.ini.value_of(clot.ini.ini_of(cfg), cfg, l.key) ?? "" })
+    if j.rebase { copy_all(home, "$work/$UNDO", COMPONENTS)? }
+    copy_all("$home/mrpack", "$work/$UNDO/mrpack", LISTS)?
+    clot.store.write("$work/$UNDO/journal.json", std.json.encode(Journal { steps, own: own.clone(), rebase: j.rebase, game: "", loader: "", loader_version: "", cfg: lines }))?
+}
+
+/// A file with the bytes a step brings back, wherever the update has left it.
+priv fn original(dirs: clot.Dirs, home: str, top: str, s: Step) -> Option<str> needs { std.sys.Fs } {
+    let places: Vec<str> = []
+    for dir in [top.clone(), "$home/$WORK/old", "$home/$REPLACED"] {
+        places.push("$dir/${s.path}")
+        places.push("$dir/${s.path}.disabled")
+    }
+    places.push("${dirs.data}/${clot.content.kept(s.sha512)}")
+    for p in places { if sum_of(p) == s.sha512 { return .Some(p.clone()) } }
+    .None
+}
+
+/// Gives up an update that waits to be finished and puts back what it has replaced or removed. What the player
+/// has put in a place since then stays. Holds the instance.
+///
+/// Refuses, with nothing changed, when a file of the old version is gone. Cut off, it is finished by the next start.
+pub fn abandon(dirs: clot.Dirs, id: str, job: clot.Job) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let busy = clot.library.hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move busy)
+    let home = clot.store.home(dirs, id)?
+    let top = clot.content.root(dirs, id)?
+    let work = "$home/$WORK"
+    clot.content.own_dir(work)?
+    if !is_there("$work/journal.json")? { fail refused("no update of $id is waiting") }
+    let back = "$work/$UNDO/journal.json"
+    let begun = !is_there(back)?
+    if begun && !is_there("$work/$UNDO")? { fail refused("the update of $id was begun by an older Clot and cannot be given up") }
+    let j = journal_at(if begun { "$work/journal.json" } else { back })?
+    own_ways(home, top, j.steps)?
+    for s in j.steps {
+        if s.path.is_empty() || sum_of("$work/new/${s.sha512}") == s.sha512 { continue }
+        job.check()?
+        if original(dirs, home, top, s) is .Some(from) {
+            copy(from, "$work/new/${s.sha512}")?
+            continue
+        }
+        let here = if spot(top, s.path)? is .Some(at) { sum_of("$top/$at") } else { s.was.clone() }
+        if here == s.was { fail clot.Fault { kind: .Missing, detail: "${s.path} of the old version, so the update cannot be given up" } }
+    }
+    settle_disk("$work/new", job)?
+    if !begun { std.sys.Fs.rename(back, "$work/journal.json") catch { e => fail disk(e, back) } }
+    let ix = clot.content.Index.new()
+    finish(dirs, id, false) { at, n, instead => try clot.content.install_in(mut ix, dirs, at, n, instead) }?
+}
+
+/// Downloads what has been damaged since the update was planned. The files a pack holds itself have no address.
+priv fn refetch(dirs: clot.Dirs, id: str, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    let work = "${clot.store.home(dirs, id)?}/$WORK"
+    clot.content.own_dir(work)?
+    clot.content.own_dir("$work/new")?
+    if !is_there("$work/journal.json")? { return }
+    let top = clot.content.root(dirs, id)?
+    for s in journal_at("$work/journal.json")?.steps {
+        let .Some(tag) = s.tag else { continue }
+        job.check()?
+        if tag.url.is_empty() || sum_of("$work/new/${s.sha512}") == s.sha512 { continue }
+        if spot(top, s.path)? is .Some(at) && sum_of("$top/$at") == s.sha512 { continue }
+        let d = clot.content.wanted(tag.url, s.sha512, tag.size)?
+        clot.net.fetch(dirs, [d.clone()], .Mods, job)?
+        copy("${dirs.data}/${d.path}", "$work/new/${s.sha512}")?
+    }
+}

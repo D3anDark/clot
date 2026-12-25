@@ -1,0 +1,7 @@
+.blood/
+/build/
+*.log
+/share/
+
+# Mockup with third-party pictures from Modrinth: local only
+design/v3/

@@ -1,0 +1,70 @@
+namespace clot.mrpack
+
+priv const SUM_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+/// JSON is written with single quotes here.
+priv fn js(s: str) -> str { s.replace("'", "\"") }
+
+/// An index with these entries in `files`.
+priv fn index_with(files: str) -> str {
+    js("{'formatVersion':1,'game':'minecraft','versionId':'1.0','name':'Mill','dependencies':{'minecraft':'1.20.1','fabric-loader':'0.15.0'},'files':[$files]}")
+}
+
+priv fn entry(path: str, rest: str) -> str {
+    js("{'path':'$path','hashes':{'sha1':'x','sha512':'$SUM_A'},'downloads':['https://cdn.modrinth.com/data/AAAA/versions/BBBB/a.jar'],'fileSize':3$rest}")
+}
+
+/// The kind of the failure, or the paths that come out.
+priv fn read_as(text: str) -> str {
+    try { std.text.join(index_of(std.bytes.of_str(text))?.files.map(|w| if w.off { "${w.path}-" } else { w.path.clone() }), " ") } catch { e => std.text.replace("${e.kind}", "FaultKind.", "") }
+}
+
+test "a pack index is read and hostile ones are refused" {
+    let i = index_of(std.bytes.of_str(index_with("${entry("mods/a.jar", "")},${entry("config\\\\b.txt", ",'env':{'client':'required'}")}")))?
+    assert(i.name == "Mill" && i.version == "1.0" && i.game == "1.20.1" && i.loader == .Some(.Fabric) && i.loader_version == "0.15.0")
+    assert(i.files.map(|w| w.path.clone()) == ["mods/a.jar", "config/b.txt"])
+
+    let env = "${entry("mods/s.jar", ",'env':{'client':'unsupported','server':'required'}")},${entry("mods/o.jar", ",'env':{'client':'optional','server':'optional'}")},${entry("config/o.txt", ",'env':{'client':'optional'}")},${entry("mods/n.jar", ",'env':{}")},${entry("mods/m.jar", ",'env':[]")},${entry("mods/v.jar", ",'env':{'server':'required'}")}"
+    std.r#test.assert_msg(read_as(index_with(env)) == "mods/o.jar- mods/n.jar mods/m.jar", read_as(index_with(env)))
+    assert(index_of(std.bytes.of_str(index_with(env)))?.optional == ["mods/o.jar", "config/o.txt"])
+
+    for path in ["../a.jar", "mods/../../a.jar", "/etc/passwd", "\\\\srv\\\\a", "..\\\\a", "C:/a", "c:a", "", "mods/.index/a.pw.toml", "mods/.INDEX/x", "instance.cfg", "Clot-Content.json", "a\\u0000b", "a\\nb"] {
+        std.r#test.assert_msg(read_as(index_with(entry(path, ""))) == "Refused", path)
+    }
+    let long = ""
+    for _ in 0..201 { long.push("a") }
+    assert(read_as(index_with(entry("config/$long", ""))) == "Refused")
+
+    let one = entry("mods/a.jar", "")
+    assert(read_as(index_with(one.replace("\"fileSize\":3", "\"fileSize\":5000000000"))) == "Refused")
+    assert(read_as(index_with(one.replace(",\"fileSize\":3", ""))) == "BadData")
+    assert(read_as(index_with(one.replace("\"sha512\":\"a", "\"sha512\":\"g"))) == "BadData")
+    assert(read_as(index_with(one.replace("sha512", "sha256"))) == "BadData")
+    for host in ["http://cdn.modrinth.com/", "https://evil.example/", "https://cdn.modrinth.com.evil.example/", "https://cdn.modrinth.com@evil.example/", "https://cdn.modrinth.com:8443/", "https://api.modrinth.com/"] {
+        std.r#test.assert_msg(read_as(index_with(one.replace("https://cdn.modrinth.com/", host))) == "Refused", host)
+    }
+
+    let whole = index_with(one)
+    assert(read_as(whole.replace("\"formatVersion\":1", "\"formatVersion\":2")) == "BadData")
+    assert(read_as(whole.replace("fabric-loader", "liteloader")) == "Refused")
+    assert(read_as(whole.replace("\"fabric-loader\":\"0.15.0\"", "\"fabric-loader\":\"0.15.0\",\"forge\":\"1\"")) == "Refused")
+    assert(read_as(whole.replace("\"minecraft\":\"1.20.1\",", "")) == "BadData")
+    assert(read_as(whole.replace("0.15.0", "../x")) == "BadData")
+    assert(read_as("[") == "BadData")
+
+    let many = std.bytes.Bytes.new()
+    for n in 0..FILES + 1 {
+        if n > 0 { many.push_str(",") }
+        many.push_str(entry("mods/$n.jar", ""))
+    }
+    assert(read_as(index_with(many.to_str()?)) == "Refused")
+}
+
+priv fn clashes(paths: Vec<str>) -> bool { try { no_clash(paths)?; false } catch { clot.Fault { .. } => true } }
+
+test "one name for two files is found in any case and below a file" {
+    assert(clashes(["config/a", "mods/x", "config/a"]))
+    assert(clashes(["config/a", "Config/A"]))
+    assert(clashes(["config/a", "config/a-b", "config/a/b"]))
+    assert(!clashes(["config/a", "config/a-b", "config/b/a"]))
+}

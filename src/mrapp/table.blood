@@ -1,0 +1,181 @@
+/// Reads whole tables of an SQLite database that lies in memory, with the page and log decoders of
+/// `bsqlite`. Its SQL engine would add 5 MB to the binary, and opening the file there takes locks.
+namespace clot.mrapp
+
+/// Most rows of one table.
+const ROWS: u64 = 65_536
+
+/// As SQLite itself allows.
+const COLUMNS: u64 = 2000
+
+priv enum Cell {
+    Null
+    Int(i64)
+    Text(Vec<u8>)
+    Blob(Vec<u8>)
+    /// More than `JSON_MAX` bytes, not kept.
+    Long
+}
+
+priv struct Table {
+    name: str
+    root: u32
+    sql: str
+}
+
+priv struct Db {
+    main: Vec<u8>
+    wal: Vec<u8>
+    /// The newest committed frame of each page in the log.
+    frames: std.SecureMap<u32, u64>
+    size: u64
+    usable: u64
+    pages: u64
+    tables: Vec<Table>
+}
+
+priv fn damaged() -> clot.Fault { bad("app.db is damaged or of an unknown version") }
+
+priv fn db_of(move main: Vec<u8>, move wal: Vec<u8>, key: std.crypto.SipKey) -> Db fails { clot.Fault } {
+    let head = bsqlite.internal.parse_header(main) catch { _ => fail damaged() }
+    let frames = std.SecureMap.with_key<u32, u64>(key)
+    let info = bsqlite.WalInfo { page_size: head.page_size, frames: 0, last_db_size: 0, valid: false }
+    // A database that does not use a log may have an old one beside it.
+    if head.read_version == 2 && !wal.is_empty() {
+        let _ = bsqlite.internal.build_index(wal, head.page_size, mut frames, mut info) catch { _ => fail damaged() }
+    }
+    let pages = if info.valid { info.last_db_size } else { main.len() / head.page_size }
+    let db = Db { main, wal, frames, size: head.page_size, usable: bsqlite.internal.usable_size(head), pages, tables: [] }
+    let tables: Vec<Table> = []
+    for row in scan(db, 1, [0, 1, 3, 4])? {
+        if cell_text(row[0]) != "table" { continue }
+        let root = if row[2] is .Int(n) && n > 0 && n <= pages.to_i64() { n.to_u32() } else { 0 }
+        tables.push(Table { name: cell_text(row[1]), root, sql: cell_text(row[3]) })
+    }
+    db.tables = tables
+    db
+}
+
+priv fn has(db: Db, name: str) -> bool { db.tables.any(|t| t.name == name) }
+
+/// The named columns of every row.
+priv fn columns(db: Db, table: str, names: Vec<str>) -> Vec<Vec<Cell>> fails { clot.Fault } {
+    for t in db.tables {
+        if t.name != table { continue }
+        if t.sql.len() > VALUE_MAX { fail damaged() }
+        let known = bsqlite.internal.parse_create_table(t.sql)
+        let want: Vec<u64> = []
+        for name in names {
+            for c in known { if c.name == name && c.slot >= 0 { want.push(c.slot.to_u64()) } }
+        }
+        if want.len() != names.len() { fail damaged() }
+        return scan(db, t.root, want)?
+    }
+    fail damaged()
+}
+
+priv fn page(db: Db, n: u32) -> [u8] fails { clot.Fault } {
+    if n == 0 || n.to_u64() > db.pages { fail damaged() }
+    if db.frames.get_cloned(n) is .Some(frame) {
+        let at = 32 + (frame - 1) * (24 + db.size) + 24
+        return db.wal[at..at + db.size]
+    }
+    let at = (n.to_u64() - 1) * db.size
+    if at + db.size > db.main.len() { fail damaged() }
+    db.main[at..at + db.size]
+}
+
+/// The wanted columns of the table at `root`. No page belongs to two rows, so a tree that yields more
+/// than the database holds runs in a circle.
+priv fn scan(db: Db, root: u32, want: Vec<u64>) -> Vec<Vec<Cell>> fails { clot.Fault } {
+    let out: Vec<Vec<Cell>> = []
+    // Not from `pages`: that is only a number in the log.
+    let left = 2 * (db.main.len() + db.wal.len())
+    let todo: Vec<u32> = [root]
+    while !todo.is_empty() {
+        let n = todo.pop() catch { NotFound => break }
+        let raw = page(db, n)?
+        if left < db.size { fail damaged() }
+        left -= db.size
+        let head: u64 = if n == 1 { 100 } else { 0 }
+        let count = bsqlite.internal.page_ncells(raw, head) catch { _ => fail damaged() }
+        if raw[head] == 5 {
+            todo.push(std.bytes.load_u32_be(raw, head + 8))
+            for i in 0..count {
+                let at = std.bytes.load_u16_be(raw, head + 12 + 2 * i).to_u64()
+                if at + 4 > raw.len() { fail damaged() }
+                todo.push(std.bytes.load_u32_be(raw, at))
+            }
+            // Each page still to come costs one from `left`.
+            if todo.len() > left / db.size { fail damaged() }
+            continue
+        }
+        // Not a table with row numbers.
+        if raw[head] != 13 { fail damaged() }
+        for i in 0..count {
+            let at = std.bytes.load_u16_be(raw, head + 8 + 2 * i).to_u64()
+            let cell = bsqlite.internal.table_leaf_cell(raw, at, db.usable) catch { _ => fail damaged() }
+            if cell.total > left { fail damaged() }
+            left -= cell.total
+            if out.len() == ROWS { fail refused("app.db has a table of more than $ROWS rows") }
+            out.push(record(payload(db, raw, cell)?, want)?)
+        }
+    }
+    out
+}
+
+/// The bytes of a row, with those on the pages it continues on.
+priv fn payload(db: Db, raw: [u8], cell: bsqlite.TableCell) -> Vec<u8> fails { clot.Fault } {
+    let end = cell.payload_off + cell.local
+    if end > db.usable || (cell.local < cell.total && end + 4 > db.usable) { fail damaged() }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(raw[cell.payload_off..end])
+    let next = if cell.local < cell.total { std.bytes.load_u32_be(raw, end) } else { 0 }
+    while out.len() < cell.total {
+        let more = page(db, next)?
+        out.push_bytes(more[4..4 + std.num.min(cell.total - out.len(), db.usable - 4)])
+        next = std.bytes.load_u32_be(more, 0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A column the row does not have was added to the table later.
+priv fn record(raw: Vec<u8>, want: Vec<u64>) -> Vec<Cell> fails { clot.Fault } {
+    let (head, at) = bsqlite.internal.varint(raw, 0) catch { _ => fail damaged() }
+    if head > raw.len() { fail damaged() }
+    let types: Vec<u64> = []
+    let starts: Vec<u64> = []
+    let body = head
+    while at < head {
+        let (kind, next) = bsqlite.internal.varint(raw[0..head], at) catch { _ => fail damaged() }
+        let len = if kind >= 12 { (kind - 12) / 2 } else { [0u64, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0][kind] }
+        if len > raw.len() - body || types.len() == COLUMNS { fail damaged() }
+        types.push(kind)
+        starts.push(body)
+        body += len
+        at = next
+    }
+    let out: Vec<Cell> = []
+    for i in want {
+        if i >= types.len() { out.push(.Null); continue }
+        let kind = types[i]
+        let from = starts[i]
+        let len = if i + 1 < starts.len() { starts[i + 1] - from } else { body - from }
+        if len > JSON_MAX { out.push(.Long); continue }
+        out.push(match kind {
+            _ if kind >= 1 && kind <= 6 => .Int(number(raw[from..from + len]))
+            8 | 9 => .Int((kind - 8).to_i64())
+            _ if kind >= 12 && kind % 2 == 0 => .Blob(raw[from..from + len].to_vec())
+            _ if kind >= 13 => .Text(raw[from..from + len].to_vec())
+            _ => .Null
+        })
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn number(raw: [u8]) -> i64 {
+    let n: i64 = if raw[0] >= 128 { -1 } else { 0 }
+    for b in raw { n = (n << 8) | b.to_i64() }
+    n
+}

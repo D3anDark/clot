@@ -1,0 +1,418 @@
+namespace clot.library
+
+priv const GAME: str = "net.minecraft"
+
+priv const ID_BYTES: u64 = 200
+
+priv const TRIES: u64 = 9000
+
+/// A world is a few thousand files and the largest packs a few hundred thousand.
+priv const ENTRIES: u64 = 2_000_000
+
+priv fn refused(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }
+
+priv fn bad(detail: str) -> clot.Fault { clot.Fault { kind: .BadData, detail: detail.clone() } }
+
+priv fn missing(detail: str) -> clot.Fault { clot.Fault { kind: .Missing, detail: detail.clone() } }
+
+priv fn disk(e: std.sys.IoError, path: str) -> clot.Fault {
+    let detail = "${e.with_path(path).path}: ${e.kind}"
+    clot.Fault { kind: if e.kind == .NotFound { .Missing } else { .Disk }, detail }
+}
+
+/// Whether `name` is one plain file name.
+pub fn plain(name: str) -> bool { !(name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\0")) }
+
+priv fn home(dirs: clot.Dirs, id: str) -> str fails { clot.Fault } {
+    if !plain(id) { fail refused("not an instance id: $id") }
+    "${dirs.data}/instances/$id"
+}
+
+/// The rule `clot.store.create` has for the names of instances, here for groups too.
+priv fn title(raw: str) -> str fails { clot.Fault } {
+    let name = raw.trim()
+    let n = name.char_count()
+    if n == 0 || n > 64 { fail refused("a name has 1 to 64 characters") }
+    for c: u32 in name.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { fail refused("a name has no control characters") }
+    }
+    name.clone()
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { clot.Fault } {
+    std.enc.hex_str(std.sys.Random.bytes(n) catch { e => fail clot.Fault { kind: .Disk, detail: "no random name: ${e.code}" } })
+}
+
+/// Changes the name the player sees. The directory keeps its own.
+pub fn rename(dirs: clot.Dirs, id: str, name: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let path = "${home(dirs, id)?}/instance.cfg"
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let raw = clot.store.read(path, clot.store.TEXT_MAX)?
+    let now = named(raw, title(name)?, path)?
+    if now != raw { clot.store.write(path, now)? }
+}
+
+priv fn named(raw: Vec<u8>, name: str, path: str) -> Vec<u8> fails { clot.Fault } {
+    if clot.ini.value_of(clot.ini.ini_of(raw), raw, "name") is .Some(old) && old == name { return raw.clone() }
+    let now = with_text(raw, "name", name)
+    // An unclosed quote swallows whatever is added after it.
+    if !(clot.ini.value_of(clot.ini.ini_of(now), now, "name") is .Some(back) && back == name) { fail bad("$path is malformed") }
+    now
+}
+
+/// `clot.ini.with_text`, and the same for a file from before `ConfigVersion`. There quotes are part
+/// of the text unless it has one of `;=,`, a backslash escapes, and `#` starts a comment.
+pub fn with_text(raw: Vec<u8>, key: str, text: str) -> Vec<u8> {
+    let ini = clot.ini.ini_of(raw)
+    if !ini.version.is_empty() { return clot.ini.with_text(raw, key, text) }
+    let value = text.replace("\\", "\\\\").replace("#", "\\#")
+    if text.contains(";") || text.contains("=") || text.contains(",") { value = "\"$value\"" }
+    let out = raw.clone()
+    let from = raw.len()
+    let to = from
+    for s in ini.slots { if s.key == key { from = s.from; to = s.to } }
+    if from == raw.len() && to == from { value = "\n$key=$value\n" }
+    out.clear()
+    out.push_bytes(raw[..from])
+    out.push_bytes(std.bytes.of_str(value))
+    out.push_bytes(raw[to..])
+    out
+}
+
+/// Keeps the instance from starting, and fails with `.Busy` when it already runs. The supervisor
+/// holds the same lock, but a game outlives a supervisor that was killed.
+/// Keeps an instance from being started, copied or changed meanwhile. `.Busy` while its game runs.
+pub fn hold(dirs: clot.Dirs, id: str) -> std.os.Fd needs { std.sys.Fs } fails { clot.Fault } {
+    let dir = home(dirs, id)?
+    let lock = std.sys.Fs.open(dir, .Read) catch { e => fail disk(e, dir) }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        e => fail if e.kind == .WouldBlock { clot.Fault { kind: .Busy, detail: id.clone() } } else { disk(e, dir) }
+    }
+    if clot.launch.runs(dirs)?.any(|r| r.instance == id && (r.phase is .Starting || r.phase is .Running)) { fail clot.Fault { kind: .Busy, detail: id.clone() } }
+    lock
+}
+
+/// One directory to copy, and what is written in place of its `instance.cfg`.
+pub struct Source {
+    pub dir: str
+    pub cfg: Vec<u8>
+    pub base: str
+    pub group: str
+    /// The `mmc-pack.json` for a directory that is only the game's. Empty for a whole instance.
+    pub pack: str
+}
+
+/// Copies an instance under a new name and returns its id. The copy starts with no play time and in
+/// the same group. A failure or a cancel leaves nothing behind.
+pub fn copy(dirs: clot.Dirs, id: str, name: str, job: clot.Job) -> str needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let wanted = title(name)?
+    let dir = home(dirs, id)?
+    let lock = hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = "$dir/instance.cfg"
+    let cfg = named(clot.store.read(path, clot.store.TEXT_MAX)?, wanted, path)?
+    let ini = clot.ini.ini_of(cfg)
+    let old_uuid = clot.ini.value_of(ini, cfg, "uuid") ?? ""
+    for key in ["totalTimePlayed", "lastTimePlayed", "lastLaunchTime"] {
+        if clot.ini.value_of(ini, cfg, key) is .Some(_) { cfg = clot.ini.with_number(cfg, key, 0) }
+        ini = clot.ini.ini_of(cfg)
+    }
+    // Prism tells instances apart by it.
+    if !old_uuid.is_empty() { cfg = with_text(cfg, "uuid", random_hex(16)?) }
+    let from = Source { dir, cfg, base: base_id(wanted), group: group_of(groups(dirs)?, id), pack: "" }
+    let made = place(dirs, [move from], job)?
+    made[0].clone()
+}
+
+/// Copies every source, or none.
+pub fn place(dirs: clot.Dirs, sources: Vec<Source>, job: clot.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let made: Vec<str> = []
+    place_all(dirs, sources, job, mut made) catch {
+        f => {
+            // The first fault is the one to report.
+            for path in made { std.sys.Fs.remove_tree(path) ?? () }
+            fail f
+        }
+    }
+}
+
+priv fn place_all(dirs: clot.Dirs, sources: Vec<Source>, job: clot.Job, mut made: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let root = "${dirs.data}/instances"
+    std.sys.Fs.make_dir_all(root) catch { e => fail disk(e, root) }
+    let real_root = std.sys.Fs.resolve(root) catch { e => fail disk(e, root) }
+    let temps: Vec<str> = []
+    let trees: Vec<Vec<Folder>> = []
+    for s in sources {
+        let from = std.sys.Fs.resolve(s.dir) catch { e => fail disk(e, s.dir) }
+        if "$real_root/".starts_with("$from/") { fail refused("$from holds the directory it would be copied to") }
+        let temp = "$root/.clot-${random_hex(8)?}"
+        made.push(temp.clone())
+        if s.pack.is_empty() { trees.push(tree(from, temp, true, job)?) } else {
+            std.sys.Fs.create_dir_mode(temp, 0o700) catch { e => fail disk(e, temp) }
+            trees.push(tree(from, "$temp/minecraft", false, job)?)
+            clot.store.write("$temp/mmc-pack.json", s.pack)?
+        }
+        temps.push(temp)
+    }
+    let ids: Vec<str> = []
+    let joins: Vec<(str, str)> = []
+    for i in 0..sources.len() {
+        job.check()?
+        let s = sources[i]
+        let id = claim(root, s.base)?
+        let dir = "$root/$id"
+        made.push(dir.clone())
+        // As late as possible, because a directory with it is an instance.
+        clot.store.write("${temps[i]}/instance.cfg", s.cfg)?
+        let cfg = "${temps[i]}/instance.cfg"
+        set_mode(cfg, if s.pack.is_empty() { mode_of("${s.dir}/instance.cfg")? } else { 0o600 })?
+        finish(if s.pack.is_empty() { temps[i].clone() } else { "${temps[i]}/minecraft" }, trees[i])?
+        // Over the empty directory that keeps the name.
+        std.sys.Fs.rename(temps[i], dir) catch { e => fail disk(e, dir) }
+        if !s.group.is_empty() { joins.push((id.clone(), s.group.clone())) }
+        ids.push(id)
+    }
+    join(dirs, joins)?
+    ids
+}
+
+/// Settings can hold secrets, so a file only its owner may read stays one.
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { clot.Fault } {
+    let st = std.sys.Fs.stat(path) catch { e => fail disk(e, path) }
+    (st.mode & 0o777).to_u32()
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { clot.Fault } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, mode)?
+    } catch { e => fail disk(e, path) }
+}
+
+/// Creates the first free directory out of `base`, `base(1)`, `base(2)` and so on, as Prism does.
+priv fn claim(root: str, base: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    let taken: Set<str> = Set.new()
+    for entry in std.sys.Fs.list(root) catch { e => fail disk(e, root) } { taken.insert(entry.name.lower()) }
+    for n in 0..TRIES {
+        let id = if n == 0 { base.clone() } else { "$base($n)" }
+        if taken.contains(id.lower()) { continue }
+        let mine = try { std.sys.Fs.create_dir("$root/$id")?; true } catch {
+            e => match e.kind {
+                .Exists => false
+                _ => fail disk(e, root)
+            }
+        }
+        if mine { return id }
+    }
+    fail refused("too many instances named $base")
+}
+
+/// The directory name `clot.store.create` would pick, without its rules for Windows devices.
+pub fn base_id(name: str) -> str {
+    let out = ""
+    for c: u32 in name.chars() {
+        let odd = c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
+        out.push_scalar(if odd || (c < 0x80 && "<>:\"|?*!\\/".contains(std.text.from_scalar(c))) { 0x2d } else { c })
+    }
+    if out.starts_with(".") { out = "-${out[1..]}" }
+    out = out[0..out.floor_char_boundary(ID_BYTES)].trim()
+    if out.ends_with(".") { out = "${out[0..out.len() - 1]}-" }
+    if out.is_empty() { out = "-" }
+    out
+}
+
+/// A copied directory, `rel` below the root (empty or with a leading slash).
+priv struct Folder {
+    rel: str
+    depth: u64
+    mode: u32
+    modified: std.time.Timestamp
+}
+
+/// Copies what `from` holds, for a whole instance all but its `instance.cfg`, into the new directory
+/// `to`. Links stay links and are never followed; sockets, FIFOs and devices are left out.
+// ponytail: a cancel waits for the current file. The copy shares blocks where the file system can;
+// elsewhere a file of many gigabytes takes a while, then copy in chunks here.
+priv fn tree(from: str, to: str, whole: bool, job: clot.Job) -> Vec<Folder> needs { std.sys.Fs } fails { clot.Fault } {
+    let folders: Vec<Folder> = [folder(from, "", 0)?]
+    std.sys.Fs.create_dir_mode(to, 0o700) catch { e => fail disk(e, to) }
+    let seen = 0u64
+    let at = 0u64
+    while at < folders.len() {
+        let rel = folders[at].rel.clone()
+        let depth = folders[at].depth
+        at += 1
+        let dir = "$from$rel"
+        let found = std.sys.Fs.list_lossless(dir) catch { e => fail disk(e, dir) }
+        // ponytail: std copies files by text names only. Refusing beats a copy that lacks files.
+        if found.invalid.len() > 0 { fail bad("$dir holds a file whose name is not UTF-8") }
+        seen += found.entries.len()
+        if seen > ENTRIES { fail refused("$from holds more than $ENTRIES files") }
+        for e in found.entries {
+            job.check()?
+            let name = "$rel/${e.name}"
+            if whole && name == "/instance.cfg" { continue }
+            entry(from, to, name, depth, mut folders)?
+        }
+    }
+    folders
+}
+
+priv fn folder(from: str, rel: str, depth: u64) -> Folder needs { std.sys.Fs } fails { clot.Fault } {
+    let st = std.sys.Fs.lstat("$from$rel") catch { e => fail disk(e, "$from$rel") }
+    // The owner's bits, or the copy could not be filled, moved or deleted.
+    Folder { rel: rel.clone(), depth, mode: (st.mode & 0o777).to_u32() | 0o700, modified: st.modified }
+}
+
+priv fn entry(from: str, to: str, name: str, depth: u64, mut folders: Vec<Folder>) needs { std.sys.Fs } fails { clot.Fault } {
+    let old = "$from$name"
+    let new = "$to$name"
+    let st = std.sys.Fs.lstat(old) catch { e => fail disk(e, old) }
+    try {
+        match st.kind {
+            .Other => return
+            .Dir => {
+                std.sys.Fs.create_dir_mode(new, 0o700)?
+                folders.push(folder(from, name, depth + 1)?)
+                return
+            }
+            .File => {
+                // Read-only only because instances share it (`clot.content.place`). The copy is on its own.
+                let shared = st.nlink > 1 && (st.mode & 0o777) == 0o444
+                let _ = std.sys.Fs.copy_file_with(old, new, std.sys.CopyOptions { overwrite: .FailIfExists, mode: if shared { .Default } else { .Preserve } })?
+            }
+            .Symlink => {
+                let target = std.sys.Fs.read_link(old)?
+                std.sys.Fs.symlink(if leaves(depth, target) { "${std.path.parent(old) ?? from}/$target" } else { target }, new)?
+            }
+        }
+        std.sys.Fs.set_times_nofollow(new, .Omit, .At { value: st.modified })?
+    } catch {
+        std.sys.IoError { kind, path } => fail disk(std.sys.IoError { kind, path }, old)
+        clot.Fault { kind, detail } => fail clot.Fault { kind, detail }
+    }
+}
+
+/// Whether a relative link in a directory `depth` levels below the root points above that root.
+priv fn leaves(depth: u64, target: str) -> bool {
+    if target.starts_with("/") { return false }
+    let level = depth
+    for part in target.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part != ".." {
+            level += 1
+            continue
+        }
+        if level == 0 { return true }
+        level -= 1
+    }
+    false
+}
+
+/// Modes and times of directories, once nothing is written to them anymore.
+priv fn finish(to: str, folders: Vec<Folder>) needs { std.sys.Fs } fails { clot.Fault } {
+    for i in 0..folders.len() {
+        let f = folders[folders.len() - 1 - i]
+        let path = "$to${f.rel}"
+        try {
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, f.mode)?
+            std.sys.Fs.set_times_fd(fd, .Omit, .At { value: f.modified })?
+        } catch { e => fail disk(e, path) }
+    }
+}
+
+/// Moves an instance to the desktop's trash, from where the player can bring it back.
+pub fn trash(dirs: clot.Dirs, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { clot.Fault } { discard(dirs, id, "${data_home(environ()?)?}/Trash")? }
+
+/// The trash of the freedesktop.org specification at `can`.
+priv fn discard(dirs: clot.Dirs, id: str, can: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { clot.Fault } {
+    let dir = home(dirs, id)?
+    let lock = hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    to_trash(dir, can)?
+    // The instance is gone already, and an id without an instance shows nowhere.
+    set_group(dirs, id, "") ?? ()
+}
+
+/// Moves one file or directory inside an instance to the desktop's trash. The caller holds the
+/// instance and built `path` from checked names.
+pub fn trash_path(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { clot.Fault } { to_trash(path, trash_dir()?)? }
+
+/// The desktop's trash.
+pub fn trash_dir() -> str needs { std.sys.Fs } fails { clot.Fault } { "${data_home(environ()?)?}/Trash" }
+
+/// `trash_path` into the trash `can`, so that a test never reaches the real one.
+pub fn to_trash(path: str, can: str) needs { std.sys.Fs, std.sys.Clock } fails { clot.Fault } {
+    let root = std.sys.Fs.resolve(std.path.parent(path) ?? ".") catch { e => fail disk(e, path) }
+    let id = std.path.file_name(path) catch { _ => fail refused("unsafe path: $path") }
+    let now = std.time.local(std.sys.Clock.wall()) catch { e => fail disk(e, "local time") }
+    let info = "[Trash Info]\nPath="
+    std.enc.push_percent(mut info, "$root/$id", .Path)
+    info.push("\nDeletionDate=${std.time.format_civil(now, "%FT%T")}\n")
+    std.sys.Fs.make_dir_all(std.path.parent(can) ?? "/") catch { e => fail disk(e, can) }
+    for part in ["", "/files", "/info"] {
+        std.sys.Fs.create_dir_mode("$can$part", 0o700) catch { e => if e.kind != .Exists { fail disk(e, "$can$part") } }
+    }
+    // Room for the number and `.trashinfo`.
+    let base = id[0..id.floor_char_boundary(ID_BYTES)]
+    for n in 0..TRIES {
+        let name = "$base${if n == 0 { "" } else { ".$n" }}"
+        let target = "$can/files/$name"
+        let note = "$can/info/$name.trashinfo"
+        // Another program may have left a file without its note.
+        if there(target)? { continue }
+        let fd = std.sys.Fs.open(note, .CreateNew) catch { e => { if e.kind == .Exists { continue }; fail disk(e, note) } }
+        errdefer { std.sys.Fs.remove(note) ?? () }
+        try {
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, info)?
+            std.sys.Fs.sync(fd, .Stable)?
+        } catch { e => fail disk(e, note) }
+        std.sys.Fs.rename(path, target) catch {
+            e => fail if e.kind is .Other { code: 18 } { refused("$can is on another file system than $path, nothing was moved") } else { disk(e, path) }
+        }
+        return
+    }
+    fail refused("the trash holds too many files named $base")
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } fails { clot.Fault } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch {
+        e => {
+            if e.kind != .NotFound { fail disk(e, path) }
+            false
+        }
+    }
+}
+
+/// `std.sys.Env` does not work in worker threads.
+pub fn environ() -> Vec<str> needs { std.sys.Fs } fails { clot.Fault } {
+    let raw = std.sys.Fs.read("/proc/self/environ") catch { e => fail disk(e, "/proc/self/environ") }
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 0)
+        if (try std.bytes.to_str(raw[at..end])) is .Ok(s) { out.push(s) }
+        at = end + 1
+    }
+    out
+}
+
+pub fn env_var(env: Vec<str>, key: str) -> str {
+    for e in env { if e.starts_with("$key=") { return e[key.len() + 1..].clone() } }
+    ""
+}
+
+/// `$XDG_DATA_HOME`. The specification says to ignore a relative one.
+pub fn data_home(env: Vec<str>) -> str fails { clot.Fault } {
+    let set = env_var(env, "XDG_DATA_HOME")
+    if set.starts_with("/") { return set }
+    let user = env_var(env, "HOME")
+    if !user.starts_with("/") { fail missing("HOME") }
+    "$user/.local/share"
+}

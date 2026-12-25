@@ -1,0 +1,21 @@
+namespace clot.flame
+
+priv const KEY: str = "curseforge-key"
+
+/// Keeps the player's key for the API of CurseForge. False when it lies in a file because there is no keyring.
+pub fn save_key(dirs: clot.Dirs, key: str) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { clot.Fault } { clot.auth.save_secret(dirs, KEY, checked(key)?)? }
+
+/// The saved key, empty when there is none.
+pub fn read_key(dirs: clot.Dirs) -> str needs { std.sys.Fs, std.sys.Process } fails { clot.Fault } { clot.auth.read_secret(dirs, KEY)? ?? "" }
+
+pub fn forget_key(dirs: clot.Dirs) needs { std.sys.Fs, std.sys.Process } fails { clot.Fault } { clot.auth.forget_secret(dirs, KEY)? }
+
+/// The key without the blanks of a careless copy. It becomes a line of a request, so nothing else may be in it.
+priv fn checked(raw: str) -> str fails { clot.Fault } {
+    let key = raw.trim().clone()
+    if key.is_empty() { fail refused("CurseForge needs a key of your own: get one at console.curseforge.com and enter it with `clot flame-key`") }
+    let clean = key.len() <= 200
+    for c in std.bytes.of_str(key) { if c <= ' ' || c >= 0x7f { clean = false } }
+    if !clean { fail refused("this is not a CurseForge key") }
+    key
+}

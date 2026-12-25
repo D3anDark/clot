@@ -1,0 +1,205 @@
+namespace clot.share
+
+/// Where the server for codes runs. `CLOT_SHARE_SERVER` replaces it in tests.
+priv const SERVER: str = ""
+
+/// The digits and letters without I, L, O and U.
+priv const LETTERS: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/// Most codes kept, each with the only key that can withdraw it.
+priv const KEPT: u64 = 200
+
+/// How long the server may still not see a code it has just made.
+priv const SETTLES_MS: u64 = 300_000
+
+priv const INSTEAD: str = "You can still save the pack to a file"
+
+pub struct Sent { pub code: str, pub expires_ms: u64 }
+
+/// A code the player made. `name` is the name of its pack.
+@derive(Eq, Show)
+pub struct Mine { pub code: str, pub name: str, pub expires_ms: u64 }
+
+@derive(Eq, std.Json)
+priv struct Kept { code: str, key: str, name: str, made_ms: u64, expires_ms: u64 }
+
+@derive(std.Json)
+priv struct Made { code: str, key: str, expires: str }
+
+/// A pack that was fetched and checked, but not installed.
+@derive(Eq, Show)
+pub struct Received {
+    pub path: str
+    pub sha512: str
+    pub name: str
+    pub game: str
+    pub files: Vec<clot.mrpack.Held>
+    pub manual: Vec<Manual>
+    /// Paths of `files` that a mod runs as programs.
+    pub scripts: Vec<str>
+    /// Nothing in a pack that Clot did not make.
+    pub look: Option<(clot.Biome, u64)>
+}
+
+/// The code as the server knows it: upper case, no dash or space, O read as 0, I and L as 1.
+pub fn normalize(code: str) -> str fails { clot.Fault } {
+    let c = std.text.ascii_upper_str(code).replace("-", "").replace(" ", "").replace("O", "0").replace("I", "1").replace("L", "1").trim().clone()
+    let good = c.len() == 6
+    for b in std.bytes.of_str(c) { if !std.bytes.of_str(LETTERS).contains(b) { good = false } }
+    if !good { fail refused("a code has 6 letters and digits, like AS2-6BF") }
+    c
+}
+
+/// A code the way people read it out.
+pub fn shown(code: str) -> str {
+    let c = normalize(code) catch { clot.Fault { .. } => return code.clone() }
+    "${c[0..3]}-${c[3..6]}"
+}
+
+/// The address of the server for codes, without a slash at the end.
+pub fn server() -> str needs { std.sys.Env } fails { clot.Fault } {
+    let set = std.sys.Env.var("CLOT_SHARE_SERVER") ?? SERVER
+    if set.is_empty() { fail clot.Fault { kind: .Missing, detail: "no server for codes is set up yet. $INSTEAD" } }
+    let at = if set.ends_with("/") { set[0..set.len() - 1].clone() } else { set }
+    if clot.net.origin(at)? != at { fail refused("the server for codes needs an address without a path: $set") }
+    at
+}
+
+/// One question to the server. Anything but the `wanted` status becomes words for the player.
+priv fn ask(q: clot.net.Ask, wanted: u16, job: clot.Job) -> clot.net.Answer needs { clot.net.Web } fails { clot.Fault } {
+    let a = clot.net.call(q, job) catch { f => fail if f.kind == .Offline { clot.Fault { kind: .Offline, detail: "the server for codes does not answer. Try again later. $INSTEAD (${f.detail})" } } else { f } }
+    if a.status == wanted { return a }
+    fail match a.status {
+        404 => clot.Fault { kind: .Missing, detail: "no pack behind this code: it may be mistyped, expired or deleted. A new code can take a minute to work, so try once more" }
+        400 => refused("the server for codes does not accept this")
+        403 => refused("the server for codes does not accept the key of this code")
+        413 => refused("the pack is larger than 1 MB")
+        429 => clot.Fault { kind: .Offline, detail: "too many tries. Wait a minute and try again" }
+        503 => clot.Fault { kind: .Offline, detail: "the server for codes is full for today. $INSTEAD" }
+        s => clot.Fault { kind: .Offline, detail: "the server for codes has a problem ($s). Try again later. $INSTEAD" }
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
+
+priv fn list_at(dirs: clot.Dirs) -> str { "${dirs.data}/share/codes.json" }
+
+/// The codes that still work. An unreadable file fails, because writing over it would lose its keys.
+priv fn kept(dirs: clot.Dirs) -> Vec<Kept> needs { std.sys.Fs, std.sys.Clock } fails { clot.Fault } {
+    let path = list_at(dirs)
+    let raw = clot.store.read(path, clot.store.TEXT_MAX) catch { f => if f.kind == .Missing { [] } else { fail f } }
+    // A crash between making the file and filling it.
+    if raw.is_empty() { return [] }
+    let all = try { std.json.decode<Vec<Kept>>(std.text.from_utf8(raw)?)? } catch { _ => fail bad("$path cannot be read") }
+    let now = now_ms()
+    all.filter(|k| k.expires_ms > now)
+}
+
+/// Replaces the list. Only its owner may read the file, from its first moment on. Call it with the lock held.
+priv fn keep(dirs: clot.Dirs, all: Vec<Kept>) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let path = list_at(dirs)
+    try {
+        std.sys.Fs.make_dir_all("${dirs.data}/share")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o600)?
+    } catch { e => fail disk(e, path) }
+    // This keeps the mode.
+    clot.store.write(path, std.bytes.of_str(std.json.encode(all)))?
+}
+
+/// The codes the player made that have not expired, oldest first.
+pub fn mine(dirs: clot.Dirs) -> Vec<Mine> needs { std.sys.Fs, std.sys.Clock } fails { clot.Fault } {
+    kept(dirs)?.map(|k| Mine { code: k.code.clone(), name: k.name.clone(), expires_ms: k.expires_ms })
+}
+
+/// Sends what `prepare` made and the player has seen. A cancel or a broken connection may still leave a pack on the
+/// server, without a code anybody knows, until it expires.
+pub fn send(dirs: clot.Dirs, server: str, bundle: Bundle, job: clot.Job) -> Sent needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    if bundle.path.is_empty() || bundle.size > PACK_MAX { fail refused("the pack is larger than 1 MB. Leave out some of its files. $INSTEAD") }
+    let work = stage(dirs)?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let file = same(bundle.path, bundle.sha512, work)?
+    // Before anything is out there: the key has to find a place afterwards.
+    {
+        let held = clot.store.lock(dirs)?
+        defer std.sys.Fs.close_quiet(move held)
+        let all = kept(dirs)?
+        if all.len() >= KEPT { fail refused("you have $KEPT codes. Delete one first, or wait until one expires") }
+        keep(dirs, all)?
+    }
+    let a = ask(clot.net.Ask { url: "$server/v1/packs", max: 4096, pack: file }, 201, job)?
+    let strange = bad("the server for codes gave an answer Clot does not understand")
+    let m = try { std.json.decode<Made>(std.text.from_utf8(a.body)?)? } catch { _ => fail strange }
+    let ns = (std.time.parse_rfc3339(m.expires) catch { _ => fail strange }).ns
+    if ns <= 0 || (normalize(m.code) ?? "") != m.code || !is_key(m.key) { fail strange }
+    let sent = Sent { code: m.code.clone(), expires_ms: (ns / 1_000_000).to_u64() }
+    try {
+        let held = clot.store.lock(dirs)?
+        defer std.sys.Fs.close_quiet(move held)
+        let all = kept(dirs)?
+        all.push(Kept { code: m.code.clone(), key: m.key.clone(), name: bundle.name.clone(), made_ms: now_ms(), expires_ms: sent.expires_ms })
+        keep(dirs, all)?
+    } catch { f => fail clot.Fault { kind: f.kind, detail: "the pack has the code ${shown(m.code)} until ${m.expires}, but Clot could not note it and cannot delete it early: ${f.detail}" } }
+    sent
+}
+
+priv fn is_key(key: str) -> bool { key.len() == 64 && std.enc.is_lower_hex(key) }
+
+/// A copy in `work` of the file at `path`, whose bytes are still those the player was shown.
+priv fn same(path: str, sha512: str, work: str) -> str needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let raw = clot.store.read(path, PACK_MAX)?
+    if hash(raw) != sha512 { fail refused("the pack changed after it was shown. Start again") }
+    clot.store.write("$work/pack.mrpack", raw)?
+    "$work/pack.mrpack"
+}
+
+/// Deletes a pack of the player from the server, so its code stops working within about a minute.
+pub fn withdraw(dirs: clot.Dirs, server: str, code: str, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let c = normalize(code)?
+    let found = kept(dirs)?.filter(|k| k.code == c)
+    if found.is_empty() { fail clot.Fault { kind: .Missing, detail: "${shown(c)} is not a code of yours, or it has expired" } }
+    if !is_key(found[0].key) { fail bad("${list_at(dirs)} has no usable key for ${shown(c)}") }
+    let _ = ask(clot.net.Ask { url: "$server/v1/packs/$c", max: 4096, bearer: found[0].key.clone() }, 204, job) catch {
+        f => {
+            if f.kind != .Missing { fail f }
+            // The server may not see its own new code yet, and without the key nobody could delete it any more.
+            if now_ms() < found[0].made_ms + SETTLES_MS { fail clot.Fault { kind: .Offline, detail: "the server does not see this new code yet. Try again in a minute" } }
+            clot.net.Answer { status: 404 }
+        }
+    }
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    keep(dirs, kept(dirs)?.filter(|k| k.code != c))?
+}
+
+/// Gets and checks the pack behind a code, and installs nothing. There is one such file at a time, and the
+/// next call that works replaces it.
+pub fn fetch(dirs: clot.Dirs, server: str, code: str, job: clot.Job) -> Received needs { std.sys.Fs, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let c = normalize(code)?
+    let raw = ask(clot.net.Ask { url: "$server/v1/packs/$c", max: PACK_MAX }, 200, job)?.body
+    let extra = inspect(raw, job)?
+    let work = stage(dirs)?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    clot.store.write("$work/pack.mrpack", raw)?
+    let x = clot.mrpack.contents(dirs, "$work/pack.mrpack", job)?
+    paths_ok(x.files)?
+    let path = "${dirs.data}/share/in.mrpack"
+    clot.store.write(path, raw)?
+    Received { path, sha512: hash(raw), name: x.name.clone(), game: x.game.clone(), files: x.files.clone(), manual: extra.manual.clone(), scripts: scripts_of(x.files), look: if extra.biome.is_empty() { .None } else { .Some((clot.store.biome_of(extra.biome), extra.seed)) } }
+}
+
+/// Installs what `fetch` got and the player has seen. An empty `name` takes that of the pack. Returns the id of the new
+/// instance; a failure or cancel leaves none.
+/// The fetched file stays, because by now it may be that of another window.
+pub fn accept(dirs: clot.Dirs, r: Received, name: str, job: clot.Job) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let work = stage(dirs)?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let file = same(r.path, r.sha512, work)?
+    let id = clot.mrpack.install_pack(dirs, file, name, clot.Pack { name: "", version: "", project: "", version_id: "" }, job)?
+    if r.look is .Some(l) {
+        errdefer { std.sys.Fs.remove_tree("${dirs.data}/instances/$id") ?? () }
+        clot.mrpack.put_lines(dirs, id, [clot.mrpack.Line { key: "ClotBiome", value: clot.store.biome_name(l.0) }, clot.mrpack.Line { key: "ClotSeed", value: "${l.1}" }])?
+    }
+    id
+}

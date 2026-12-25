@@ -1,0 +1,153 @@
+{
+ "conflicts": [
+  {
+   "uid": "org.lwjgl"
+  }
+ ],
+ "formatVersion": 1,
+ "libraries": [
+  {
+   "downloads": {
+    "artifact": {
+     "sha1": "28cef22431ab22292e5551b9adb2d06f2303c3cc",
+     "size": 139879,
+     "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang-natives-linux.jar"
+    }
+   },
+   "name": "org.lwjgl:lwjgl-natives-linux:3.4.3-mojang",
+   "rules": [
+    {
+     "action": "allow",
+     "os": {
+      "name": "linux"
+     }
+    }
+   ]
+  },
+  {
+   "downloads": {
+    "artifact": {
+     "sha1": "6c8480f04cc916913bee8527a884cd21859d72b2",
+     "size": 54880,
+     "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang-natives-macos-arm64.jar"
+    }
+   },
+   "name": "org.lwjgl:lwjgl-natives-macos-arm64:3.4.3-mojang",
+   "rules": [
+    {
+     "action": "allow",
+     "os": {
+      "name": "osx-arm64"
+     }
+    }
+   ]
+  },
+  {
+   "downloads": {
+    "artifact": {
+     "sha1": "1ec8a97f9906904078ea5328002db06f33e86a6c",
+     "size": 85219,
+     "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang-natives-macos.jar"
+    }
+   },
+   "name": "org.lwjgl:lwjgl-natives-macos:3.4.3-mojang",
+   "rules": [
+    {
+     "action": "allow",
+     "os": {
+      "name": "osx"
+     }
+    }
+   ]
+  },
+  {
+   "downloads": {
+    "artifact": {
+     "sha1": "63b86c070e9fc7b00d68fa8cc43e80d03822f70c",
+     "size": 162713,
+     "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang-natives-windows-arm64.jar"
+    }
+   },
+   "name": "org.lwjgl:lwjgl-natives-windows-arm64:3.4.3-mojang",
+   "rules": [
+    {
+     "action": "allow",
+     "os": {
+      "name": "windows-arm64"
+     }
+    }
+   ]
+  },
+  {
+   "downloads": {
+    "artifact": {
+     "sha1": "99d0a208497392d540ad48cc8ec456b056203be0",
+     "size": 189218,
+     "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang-natives-windows.jar"
+    }
+   },
+   "name": "org.lwjgl:lwjgl-natives-windows:3.4.3-mojang",
+   "rules": [
+    {
+     "action": "allow",
+     "os": {
+      "name": "windows"
+     }
+    }
+   ]
+  },
+  {
+   "downloads": {
+    "artifact": {
+     "sha1": "bf4235b75bf1925989f832cd6953d001aff8dd86",
+     "size": 1258859,
+     "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang.jar"
+    }
+   },
+   "name": "org.lwjgl:lwjgl:3.4.3-mojang"
+  },
+  {
+   "downloads": {
+    "artifact": {
+     "sha1": "38374c04f498a9b214f7cb28cfd3fcc9737b8065",
+     "size": 127129,
+     "url": "https://build.lwjgl.org/release/3.4.3/bin/lwjgl/lwjgl-natives-linux-riscv64.jar"
+    }
+   },
+   "name": "org.lwjgl:lwjgl-natives-linux-riscv64:3.4.3-lwjgl.1",
+   "rules": [
+    {
+     "action": "allow",
+     "os": {
+      "name": "linux-riscv64"
+     }
+    }
+   ]
+  },
+  {
+   "downloads": {
+    "artifact": {
+     "sha1": "101c753b129dbdeed565798d259b2b9544ef3878",
+     "size": 126343,
+     "url": "https://build.lwjgl.org/release/3.4.3/bin/lwjgl/lwjgl-natives-linux-arm64.jar"
+    }
+   },
+   "name": "org.lwjgl:lwjgl-natives-linux-arm64:3.4.3-lwjgl.1",
+   "rules": [
+    {
+     "action": "allow",
+     "os": {
+      "name": "linux-arm64"
+     }
+    }
+   ]
+  }
+ ],
+ "name": "LWJGL 3",
+ "order": -1,
+ "releaseTime": "2026-12-15T14:17:22+00:00",
+ "type": "release",
+ "uid": "org.lwjgl3",
+ "version": "3.4.3-mojang",
+ "volatile": true
+}

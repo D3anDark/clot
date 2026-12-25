@@ -1,0 +1,725 @@
+namespace clot.screens
+
+fn an_instance(move id: str, move name: str, last_played_ms: u64) -> clot.Instance {
+    clot.Instance { id, name, version: "26.4.1", biome: .Forest, seed: 7, mods: [], played_s: 0, last_played_ms }
+}
+
+fn a_run(move run: str, move instance: str, phase: clot.Phase) -> clot.Run { clot.Run { run, instance, phase, started_ms: 1 } }
+
+/// Two instances, the second one shown last, and a saved name, with the first messages already sent.
+fn loaded() -> State {
+    let s = start(.En, 0, 1000000)
+    s.apply(.Names(["Steve"]))
+    s.apply(.Instances([an_instance("a", "Alpha", 5), an_instance("b", "Beta", 9)]))
+    s.apply(.Runs([]))
+    s.selected = "b"
+    s.effects.clear()
+    s
+}
+
+/// The effects as words, pictures left out. Empties the outbox.
+fn sent(mut s: State) -> str {
+    let out = ""
+    for e in s.effects {
+        let one = match e {
+            .SetCancel(on) => if on { "cancel" } else { "clear" },
+            .Frame(n) => "frame:$n",
+            .Quit => "quit",
+            .Send(c) => match c {
+                .Load => "load", .Versions => "versions", .Runs => "runs", 
+                .PickName(n) => "name:$n", .KeepNight(on) => "night:$on", .Play { id, without, .. } => if without { "without:$id" } else { "play:$id" }, .Stop(run) => "stop:$run",
+                .Create { name, version, .. } => "create:$name:$version", .Tail { instance, from } => "tail:$instance:$from",
+                .Open(id) => "open:$id", .Trash(id) => "trash:$id", .Copy { id, name } => "copy:$id:$name",
+                .Change { id, change } => "${changed(change)}:$id",
+                .HideGroup { name, hidden } => "fold:$name:$hidden", .RenameGroup { from, to } => "group:$from:$to",
+                .Sharing => "sharing", .Share { source, .. } => "share:$source",
+                .Loaders { loader, version } => "loaders:${loader.uid()}:$version",
+                // What the Mods tab lists by itself is covered by the tests of mods.
+                .Do(e) => if e is .Pictures { .. } || e is .Addons(_) { "" } else { "$e" },
+                .Homes => "homes", .Shelf(home) => "shelf:$home", .Import { ids, .. } => "import:${std.text.join(ids, ",")}",
+            },
+        }
+        if !one.is_empty() { out = if out.is_empty() { one.clone() } else { "$out $one" } }
+    }
+    s.effects.clear()
+    out
+}
+
+fn changed(c: clot.Change) -> str {
+    match c {
+        .Set { key, value } => "set:$key=$value", .Approve { .. } => "approve", .Rename(n) => "rename:$n", .Group(n) => "into:$n"
+        .Base { version, loader_version, .. } => "base:$version:$loader_version", .Enable { uid, on } => "enable:$uid:$on", .Drop(uid) => "drop:$uid"
+    }
+}
+
+fn turn(mut s: State, at: u64) -> str {
+    s.tick(at, 1000000)
+    sent(mut s)
+}
+
+fn fault(move cmd: clot.Cmd, k: clot.FaultKind) -> clot.Event { .Failed { cmd, fault: clot.Fault { kind: k, detail: "x" } } }
+
+fn a_log(from: u64, move lines: Vec<str>, reset: bool) -> clot.Event {
+    .Log { instance: "b", chunk: clot.LogChunk { lines, next: from, reset } }
+}
+
+test "load puts the instance played last on the large picture and an empty disk shows the welcome" {
+    let s = loaded()
+    assert s.hero() == .Some(0) && s.instances[0].id == "b" && s.load == .Ready && s.player == "Steve"
+    let e = start(.Pl, 0, 0)
+    assert sent(mut e) == "load"
+    e.apply(.Names([]))
+    e.apply(.Instances([]))
+    assert e.load == .Loading
+    e.apply(.Runs([]))
+    assert e.load == .Ready && e.selected.is_empty() && e.pause_ms() == 1000
+}
+
+test "a failed load stops the waiting and can be repeated" {
+    let s = start(.En, 0, 0)
+    let _ = sent(mut s)
+    s.apply(fault(.Load, .Disk))
+    assert s.load == .Failed && s.again == .Load
+    s.update(.Retry)
+    assert s.load == .Loading && s.trouble is .None && turn(mut s, 1) == "load"
+}
+
+test "play clears the flag, reports progress and ends with started" {
+    let s = loaded()
+    s.update(.Play("b"))
+    s.update(.Play("b"))
+    assert turn(mut s, 1) == "clear play:b"
+    s.apply(.Progress { step: .Assets, done: 0, total: 0 })
+    assert s.preparing() is .Some("b") && s.pause_ms() == 100
+    s.apply(.Started(a_run("r1", "b", .Starting)))
+    assert s.preparing() is .None && s.progress is .None && s.is_live("b")
+    s.update(.Play("b"))
+    assert turn(mut s, 2) == ""
+    assert turn(mut s, 2001) == "runs"
+}
+
+test "play after cancel waits for the old command" {
+    let s = loaded()
+    s.update(.Play("b"))
+    let _ = turn(mut s, 1)
+    s.update(.Cancel)
+    s.update(.Cancel)
+    assert turn(mut s, 2) == "cancel"
+    s.want_play = .Some("a")
+    assert turn(mut s, 3) == ""
+    s.apply(fault(.Play { id: "b", without: false, join: .Settings }, .Canceled))
+    assert s.trouble is .None
+    assert turn(mut s, 4) == "clear play:a"
+}
+
+test "play behind the version list leaves the flag alone" {
+    let s = loaded()
+    s.update(.Go(.New))
+    assert turn(mut s, 1) == "clear versions"
+    s.update(.Go(.Home))
+    s.update(.Play("b"))
+    assert turn(mut s, 2) == "play:b"
+    s.apply(fault(.Versions, .Offline))
+    assert s.versions_state == .Failed && s.preparing() is .Some("b") && s.again == .Nothing
+    s.apply(fault(.Play { id: "b", without: false, join: .Settings }, .NoJava))
+    assert s.preparing() is .None && s.again == .Play("b")
+    s.update(.Retry)
+    assert turn(mut s, 3) == "clear play:b"
+}
+
+test "canceling a download asks again for the canceled version list" {
+    let s = loaded()
+    s.update(.Go(.New))
+    s.update(.Go(.Home))
+    s.update(.Play("b"))
+    assert turn(mut s, 1) == "clear versions play:b"
+    s.update(.Cancel)
+    s.apply(fault(.Versions, .Canceled))
+    s.apply(fault(.Play { id: "b", without: false, join: .Settings }, .Canceled))
+    assert turn(mut s, 2) == "cancel clear versions"
+}
+
+test "an unrelated error during a download does not lose the bar" {
+    let s = loaded()
+    s.update(.Play("b"))
+    let _ = turn(mut s, 1)
+    s.apply(fault(.Runs, .Disk))
+    assert s.preparing() is .Some("b") && s.trouble is .Some(_) && s.again == .Nothing
+    s.apply(.Progress { step: .Assets, done: 3, total: 9 })
+    assert s.preparing() is .Some("b")
+    s.apply(.Started(a_run("r1", "b", .Running)))
+    assert s.preparing() is .None
+}
+
+test "play without a name asks for one and then goes on" {
+    let s = loaded()
+    s.names = []
+    s.player = "ab c"
+    s.update(.Play("b"))
+    assert s.screen == .Account && turn(mut s, 1) == ""
+    s.player = " Alex "
+    s.update(.UseName)
+    s.update(.UseName)
+    assert turn(mut s, 2) == "name:Alex"
+    s.apply(.Names(["Alex"]))
+    assert s.screen == .Home && turn(mut s, 3) == "clear play:b"
+}
+
+test "a game that ignores Stop can be told again" {
+    let s = loaded()
+    s.apply(.Started(a_run("r1", "b", .Running)))
+    s.tick(100, 1)
+    s.effects.clear()
+    s.update(.Stop("b"))
+    assert turn(mut s, 101) == "stop:r1"
+    s.tick(100 + STOP_AGAIN_MS - 1, 1)
+    s.effects.clear()
+    s.update(.Stop("b"))
+    assert s.is_stopping("b") && s.effects.is_empty()
+    s.tick(100 + STOP_AGAIN_MS, 1)
+    s.effects.clear()
+    assert !s.is_stopping("b")
+    s.update(.Stop("b"))
+    assert s.is_stopping("b") && turn(mut s, 101 + STOP_AGAIN_MS) == "stop:r1"
+}
+
+test "each game has its own time to stop" {
+    let s = loaded()
+    s.apply(.Started(a_run("r1", "a", .Running)))
+    s.apply(.Started(a_run("r2", "b", .Running)))
+    s.tick(1000, 1)
+    s.update(.Stop("a"))
+    s.tick(10000, 1)
+    s.update(.Stop("b"))
+    assert s.is_stopping("a") && s.is_stopping("b")
+    s.tick(1000 + STOP_AGAIN_MS, 1)
+    assert !s.is_stopping("a") && s.is_stopping("b")
+}
+
+test "a game that crashes is reported once and a stopped one is not" {
+    let s = loaded()
+    s.apply(.Runs([a_run("old", "a", .Exited { code: 1 })]))
+    assert s.trouble is .None
+    s.apply(.Started(a_run("r1", "b", .Running)))
+    s.apply(.Runs([a_run("r1", "b", .Exited { code: 3 })]))
+    assert s.trouble is .Some(.Crash { code: 3, .. }) && turn(mut s, 5000) == "load"
+    s.update(.Dismiss)
+    s.apply(.Runs([a_run("r1", "b", .Exited { code: 3 })]))
+    assert s.trouble is .None && turn(mut s, 9000) == ""
+    s.apply(.Started(a_run("r2", "b", .Running)))
+    s.update(.Stop("b"))
+    s.update(.Stop("b"))
+    assert s.is_stopping("b") && turn(mut s, 9001) == "stop:r2"
+    s.apply(.Runs([a_run("r2", "b", .Exited { code: 143 })]))
+    assert s.trouble is .None && s.stopping.is_empty() && turn(mut s, 9002) == "load"
+    s.apply(.Started(a_run("cli", "b", .Running)))
+    s.apply(.Runs([a_run("cli", "b", .Exited { code: 143 })]))
+    assert s.trouble is .None
+    s.apply(.Started(a_run("r3", "b", .Running)))
+    s.apply(.Runs([a_run("r3", "b", .Lost)]))
+    assert s.trouble is .Some(.Lost("Beta"))
+}
+
+test "an answer older than the start keeps the new run" {
+    let s = loaded()
+    s.apply(.Started(a_run("r2", "b", .Running)))
+    s.apply(.Runs([a_run("r1", "b", .Exited { code: 0 })]))
+    assert s.is_live("b") && s.runs.len() == 1
+    s.apply(.Runs([]))
+    assert !s.is_live("b")
+}
+
+test "the log continues, resets and ignores other instances" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    assert turn(mut s, 1) == "open:b tail:b:0" && turn(mut s, 2) == ""
+    s.apply(a_log(40, ["one", "two"], false))
+    assert turn(mut s, 3) == "tail:b:40"
+    s.apply(.Log { instance: "a", chunk: clot.LogChunk { lines: ["no"], next: 9, reset: false } })
+    s.apply(a_log(12, ["three"], true))
+    assert s.log.len() == 1 && s.log[0] == "three" && s.log_bytes == 5
+    assert turn(mut s, 4) == "tail:b:12"
+    s.apply(a_log(12, [], false))
+    assert turn(mut s, 600) == ""
+    s.apply(.Started(a_run("r1", "b", .Running)))
+    assert turn(mut s, 601) == "tail:b:12"
+    s.apply(fault(.Tail { instance: "b", from: 12 }, .Disk))
+    assert turn(mut s, 602) == "" && turn(mut s, 5601) == "runs tail:b:12"
+}
+
+test "an empty log says why" {
+    let s = loaded()
+    s.apply(.Instances([an_instance("a", "Alpha", 0), an_instance("b", "Beta", 9)]))
+    s.update(.Show("a"))
+    s.update(.Go(.Instance))
+    assert s.log_note() == .LogReading
+    let answered = clot.LogChunk { lines: [], next: 0, reset: false }
+    s.apply(.Log { instance: "a", chunk: answered.clone() })
+    assert s.log_note() == .LogEmpty
+    s.apply(.Started(a_run("r1", "a", .Running)))
+    assert s.log_note() == .LogWaiting
+    s.update(.Go(.Home))
+    s.update(.Show("b"))
+    s.update(.Go(.Instance))
+    s.apply(.Log { instance: "b", chunk: answered })
+    assert s.log_note() == .LogGone
+}
+
+test "the log keeps to its line and byte limits" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.apply(a_log(1, ["l$i" for i in 0..20000u64], false))
+    assert s.log.len() == 20000
+    s.update(.ScrollLog(-5000))
+    let seen = s.log[s.log_first()].clone()
+    s.apply(a_log(2, ["last"], false))
+    assert s.log.len() == LOG_LINES_KEPT && s.log[LOG_LINES_KEPT - 1] == "last" && s.log[s.log_first()] == seen
+    let big = std.text.repeat("x", 1048576)
+    for i in 0..9u64 { s.apply(a_log(3 + i, [big.clone()], false)) }
+    let bytes: u64 = 0
+    for l in s.log { bytes += l.len() }
+    assert s.log_bytes <= LOG_BYTES && bytes == s.log_bytes
+}
+
+test "the log sticks to the end until the player scrolls" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.apply(a_log(1, ["l$i" for i in 0..100u64], false))
+    let end = s.log_first()
+    assert end == 100 - s.log_rows()
+    s.update(.ScrollLog(-10))
+    s.apply(a_log(2, ["more"], false))
+    assert s.log_first() == end - 10 && !s.log_stuck
+    s.update(.ScrollLog(50))
+    assert s.log_stuck && s.log_first() == end + 1
+}
+
+
+test "a full queue is shown and undone" {
+    let s = loaded()
+    s.update(.Play("b"))
+    s.tick(1, 1)
+    s.unsent(.Play { id: "b", without: false, join: .Settings })
+    assert s.preparing() is .None && s.trouble is .Some(.Full)
+    s.update(.Stop("b"))
+    assert s.trouble is .Some(.Full)
+}
+
+test "a new instance needs a version and a fitting name" {
+    let s = loaded()
+    s.update(.Go(.New))
+    assert s.create_problem() is .Some(.PickVersion)
+    s.apply(.Versions([
+        clot.Version { id: "26w40a", kind: "snapshot", released: "" }, clot.Version { id: "26.4.1", kind: "release", released: "" }
+        clot.Version { id: "26.3", kind: "release", released: "" }, clot.Version { id: "b1.7.3", kind: "old_beta", released: "" }
+    ]))
+    assert s.version == "26.4.1" && s.new_name() == "Minecraft 26.4.1"
+    s.update(.MoveVersion(5))
+    assert s.version == "26.3"
+    s.update(.Search("W40"))
+    assert s.shown().is_empty() && s.create_problem() is .Some(.PickVersion)
+    s.update(.Filter(.Snapshot))
+    assert s.shown().len() == 1 && s.version == "26w40a"
+    s.update(.Name(std.text.repeat("ż", 65)))
+    assert s.create_problem() is .Some(.NameTooLong)
+    s.update(.Create)
+    s.update(.Name("a\u{7}b"))
+    assert s.create_problem() is .Some(.NameControl)
+    s.update(.Name(std.text.repeat("ż", 64)))
+    assert s.create_problem() is .None
+    s.update(.Name(" My world "))
+    s.update(.Create)
+    s.update(.Create)
+    assert sent(mut s) == "create:My world:26w40a"
+    s.apply(.Instances([an_instance("a", "Alpha", 5), an_instance("c", "My world", 0)]))
+    s.apply(.Created("c"))
+    assert s.screen == .Instance && s.selected == "c" && !s.creating && s.name.is_empty()
+}
+
+test "new instances lie on top, then the last played, and equal ones keep their order" {
+    let s = loaded()
+    s.apply(.Instances([an_instance("old", "a", 5), an_instance("new1", "b", 0), an_instance("late", "c", 9), an_instance("same", "d", 5), an_instance("new2", "e", 0)]))
+    let ids = [i.id.clone() for i in s.instances]
+    assert std.text.join(ids, " ") == "new1 new2 late old same"
+}
+
+test "a row acts on its own instance whatever is chosen" {
+    let s = loaded()
+    assert s.selected == "b"
+    s.update(.Play("a"))
+    assert turn(mut s, 1) == "clear play:a" && s.selected == "b"
+    s.apply(.Started(a_run("r", "a", .Running)))
+    s.update(.Stop("a"))
+    assert sent(mut s) == "stop:r"
+}
+
+test "a neighbor beside an open instance starts its own log" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    assert s.log_of == "b"
+    let _ = turn(mut s, 1)
+    s.update(.Show("a"))
+    assert s.screen == .Instance && s.log_of == "a"
+    // An answer about the one before arrives late.
+    s.apply(a_log(4, ["late"], false))
+    assert s.log.is_empty()
+    assert turn(mut s, 2) == "open:a tail:a:0"
+}
+
+test "the window frame follows the system and its blocks send actions" {
+    let s = loaded()
+    assert !s.framed
+    s.update(.Framed(1))
+    assert s.framed && !s.filled
+    s.update(.Framed(3))
+    assert s.framed && s.filled
+    s.update(.Frame(1))
+    s.update(.Frame(3))
+    s.update(.Shut)
+    assert sent(mut s) == "frame:1 frame:3 quit"
+}
+
+/// Relative luminance from WCAG. A color keeps its parts linear, which the first check below proves.
+fn light(c: ui.Color) -> f64 { 0.2126 * c.r.to_f64() + 0.7152 * c.g.to_f64() + 0.0722 * c.b.to_f64() }
+
+fn contrast(a: ui.Color, b: ui.Color) -> f64 {
+    let (x, y) = (light(a), light(b))
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+test "text reads on every color under it" {
+    assert contrast(rgb(0), rgb(0xffffff)) > 20.9 && contrast(rgb(0x777777), rgb(0xffffff)) < 4.5
+    for night in [true, false] {
+        let p = paint(night)
+        for under in [p.bg, p.side, p.panel, p.up, p.hi] { assert contrast(p.ink, under) >= 4.5 }
+        assert contrast(p.onink, p.ink) >= 4.5
+        for under in [p.bg, p.side, p.panel, p.up] { for ink in [p.dim, p.alarm, p.warn] { assert contrast(ink, under) >= 4.5 } }
+        assert contrast(rgb(0xffffff), rgb(ACCENT)) >= 4.5
+    }
+}
+
+test "escape closes the error first" {
+    let s = loaded()
+    s.update(.Go(.New))
+    s.trouble = .Some(.Full)
+    s.update(.Back)
+    assert s.screen == .New && s.trouble is .None
+    s.update(.Back)
+    assert s.screen == .Home
+}
+
+test "times read well in both languages" {
+    let min: u64 = 60000
+    let now = 1000 * 24 * 60 * min
+    assert ago(.En, 0, now) == "not played yet" && ago(.En, now + 5, now) == "just now"
+    assert ago(.En, now - min, now) == "1 minute ago" && ago(.En, now - 3 * 24 * 60 * min, now) == "3 days ago"
+    assert ago(.Pl, now - min, now) == "1 minutę temu" && ago(.Pl, now - 3 * min, now) == "3 minuty temu"
+    assert ago(.Pl, now - 12 * min, now) == "12 minut temu" && ago(.Pl, now - 22 * 60 * min, now) == "22 godziny temu"
+    assert ago(.Pl, now - 800 * 24 * 60 * min, now) == "2 lata temu"
+    assert hours(3 * 3600 + 120) == "3 h" && hours(120) == "2 min" && hours(59) == ""
+    assert total(.En, 1, 0) == "1 instance" && total(.Pl, 5, 7200) == "5 instancji, razem 2 h"
+    assert name_text(.En, .TooShort) != name_text(.En, .TooLong) && name_text(.Pl, .BadCharacter).contains("ogonków")
+}
+
+test "the wheel adds small movements up to whole rows" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Log))
+    s.apply(a_log(1, ["l$i" for i in 0..100u64], false))
+    let end = s.log_first()
+    s.update(.Wheel(-LINE_H * 0.75))
+    assert s.log_first() == end
+    s.update(.Wheel(-LINE_H * 0.75))
+    assert s.log_first() == end - 1
+    s.update(.Wheel(-LINE_H * 2.5))
+    assert s.log_first() == end - 4
+}
+
+test "a canceled download stays canceled after an error of another command" {
+    let s = loaded()
+    s.update(.Play("b"))
+    assert turn(mut s, 1) == "clear play:b"
+    s.update(.Cancel)
+    assert turn(mut s, 2) == "cancel"
+    s.apply(fault(.Load, .Disk))
+    s.update(.Show("a"))
+    s.update(.Play("a"))
+    assert turn(mut s, 3) == "open:a tail:a:0" && s.preparing() is .Some("b")
+    s.apply(fault(.Play { id: "b", without: false, join: .Settings }, .Canceled))
+    s.apply(a_sheet_of("a", []))
+    s.update(.Play("a"))
+    assert turn(mut s, 4) == "clear play:a"
+}
+
+test "an error of another command keeps the bar, the cancel button and one start" {
+    let s = loaded()
+    s.update(.Play("b"))
+    let _ = turn(mut s, 1)
+    s.update(.Go(.New))
+    assert turn(mut s, 2) == "versions"
+    s.apply(.Progress { step: .Assets, done: 3, total: 9 })
+    s.apply(fault(.PickName("x"), .Disk))
+    assert s.preparing() is .Some("b") && s.progress is .Some(_)
+    s.update(.Retry)
+    s.update(.Play("b"))
+    assert turn(mut s, 3) == ""
+    s.update(.Cancel)
+    assert turn(mut s, 4) == "cancel"
+}
+
+test "a stopped game is no crash after an error of another command" {
+    let s = loaded()
+    s.apply(.Started(a_run("r1", "a", .Running)))
+    s.update(.Show("a"))
+    s.update(.Stop("a"))
+    s.apply(fault(.Play { id: "b", without: false, join: .Settings }, .BadData))
+    assert s.is_stopping("a")
+    s.update(.Dismiss)
+    s.apply(.Runs([a_run("r1", "a", .Exited { code: 143 })]))
+    assert s.trouble is .None
+    s.apply(.Started(a_run("r2", "a", .Running)))
+    s.update(.Stop("b"))
+    s.apply(fault(.Stop("r2"), .Missing))
+    assert !s.is_stopping("a")
+}
+
+test "the log asks once at a time and reads what a game wrote last" {
+    let s = loaded()
+    s.apply(.Started(a_run("r1", "b", .Running)))
+    s.update(.Go(.Instance))
+    let _ = turn(mut s, 1)
+    s.apply(a_log(100, ["one"], true))
+    assert turn(mut s, 2) == "tail:b:100"
+    s.apply(.Runs([a_run("r1", "b", .Exited { code: 0 })]))
+    assert turn(mut s, 60000) == "load"
+    s.apply(a_log(100, [], false))
+    assert turn(mut s, 60001) == "tail:b:100"
+    s.apply(a_log(200, ["two"], false))
+    assert s.log == ["one", "two"]
+}
+
+test "an answer for a log closed meanwhile is dropped" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    let _ = turn(mut s, 1)
+    s.apply(a_log(100, ["one"], false))
+    assert turn(mut s, 2) == "tail:b:100"
+    s.update(.Go(.Home))
+    s.update(.Go(.Instance))
+    assert turn(mut s, 3) == "tail:b:0"
+    s.apply(a_log(200, ["two"], false))
+    assert s.log.is_empty()
+    s.apply(a_log(200, ["one", "two"], false))
+    assert s.log == ["one", "two"] && s.log_asked == 0 && s.log_stale == 0
+}
+
+test "names from a reload do not end the saving of a name" {
+    let s = loaded()
+    s.names = []
+    s.player = "Alex"
+    s.update(.Play("b"))
+    s.update(.UseName)
+    s.apply(.Names([]))
+    assert s.screen == .Account && s.naming is .Some("Alex")
+    s.apply(.Names(["Alex"]))
+    assert s.screen == .Home && turn(mut s, 5) == "name:Alex clear play:b"
+}
+
+test "play waits until the new name is saved" {
+    let s = loaded()
+    s.update(.Go(.Account))
+    s.update(.PlayerName("Alex"))
+    s.update(.UseName)
+    s.update(.Back)
+    s.update(.Play("b"))
+    assert turn(mut s, 1) == "name:Alex" && s.preparing() is .Some("b")
+    s.apply(.Names(["Alex", "Steve"]))
+    assert turn(mut s, 2) == "clear play:b"
+    s.apply(.Started(a_run("r1", "b", .Exited { code: 0 })))
+    s.update(.PlayerName("Notch"))
+    s.update(.UseName)
+    s.update(.Play("b"))
+    let _ = turn(mut s, 3)
+    s.apply(fault(.PickName("Notch"), .Disk))
+    assert s.preparing() is .None && turn(mut s, 4) == ""
+}
+
+test "a new instance does not take over an open log" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.apply(.Instances([an_instance("a", "Alpha", 5), an_instance("b", "Beta", 9), an_instance("c", "Gamma", 0)]))
+    s.apply(.Created("c"))
+    assert s.screen == .Instance && s.selected == "b" && s.log_of == "b"
+    s.update(.Go(.Account))
+    s.apply(.Created("c"))
+    s.update(.Back)
+    assert s.screen == .Instance && s.log_of == s.selected
+}
+
+test "the first error keeps its repeat button after a second error" {
+    let s = loaded()
+    s.update(.Play("b"))
+    let _ = turn(mut s, 1)
+    s.apply(fault(.Play { id: "b", without: false, join: .Settings }, .BadData))
+    s.apply(fault(.Runs, .Disk))
+    assert s.again == .Play("b")
+    s.update(.Dismiss)
+    s.apply(fault(.Runs, .Disk))
+    assert s.again == .Nothing
+}
+
+test "the end of the longest log line can be reached" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.apply(a_log(1, ["short", "${std.text.repeat("x", 9000)}!"], false))
+    for _i in 0..1000u64 { s.update(.LogSide(20)) }
+    assert part(s.log[1], s.log_left) == "!"
+}
+
+test "error details keep every letter up to 300 and both ends beyond" {
+    let path = std.text.repeat("/some/long/part", 20)
+    let lines = detail_lines(path, 580.0)
+    assert path.len() == 300 && std.text.join(lines, "") == path && lines.len() > 1
+    let s = loaded()
+    let low = s.body_h()
+    s.apply(.Failed { cmd: .Runs, fault: clot.Fault { kind: .Disk, detail: path.clone() } })
+    assert low - s.body_h() == TROUBLE_H + (detail_lines(path, s.words_w()).len() - 1).to_f32() * DETAIL_H
+    let cut = std.text.join(detail_lines("begin$path${path}the_end.jar", 580.0), "")
+    assert cut.starts_with("begin/some") && cut.contains(" ... ") && cut.ends_with("/partthe_end.jar") && cut.len() == 300
+}
+
+test "error details break after a space or a sign of a path" {
+    let lines = detail_lines("https://piston-data.mojang.com/v1/objects/0123456789abcdef0123456789abcdef01234567/client.jar: expected 0123456789abcdef while writing /home/player/.local/share", 580.0)
+    assert lines.len() > 1
+    for i in 0..lines.len() - 1 { assert " /:-".contains(lines[i][lines[i].len() - 1..lines[i].len()]) }
+}
+
+test "names outside the text font use the font that has them" {
+    for t in ["Zażółć gęślą jaźń ŹĆŃÓŁĘĄŚŻ 1.0", "Привет"] { assert text_face(t, ONEST_BOLD) == ONEST_BOLD }
+    for t in ["日本", "이름"] { assert text_face(t, ONEST_BOLD) == CJK && text_face(t, ONEST) == CJK && runs(t, ONEST_BOLD)[0].face == CJK_BOLD }
+}
+
+test "a theme change is saved" {
+    let s = start(.En, 0, 0)
+    let _ = sent(mut s)
+    s.update(.Theme)
+    assert sent(mut s) == "night:false"
+    s.update(.Theme)
+    assert sent(mut s) == "night:true"
+}
+
+fn a_sheet_of(move id: str, move asks: Vec<clot.Ask>) -> clot.Event { .Sheet { id, own: [], common: [], parts: [], asks } }
+
+fn asked(text: str) -> Vec<clot.Ask> { [clot.Ask { key: "PreLaunchCommand", text: text.clone() }] }
+
+test "held commands play once the approval is on the disk, and only as they were read" {
+    let s = loaded()
+    s.update(.Play("b"))
+    let _ = turn(mut s, 1)
+    s.apply(.Held("b"))
+    assert s.screen == .Instance && s.held == "b" && s.preparing() is .None
+    s.apply(a_sheet_of("b", asked("one")))
+    let _ = turn(mut s, 2)
+    s.update(.Approve)
+    let _ = turn(mut s, 3)
+    // Somebody changed the command meanwhile: it is on the screen to be read, nothing plays.
+    s.apply(a_sheet_of("b", asked("two")))
+    assert !turn(mut s, 4).contains("play:") && s.held == "b" && s.approved.is_empty()
+    s.update(.Approve)
+    assert !turn(mut s, 5).contains("play:")
+    s.apply(a_sheet_of("b", []))
+    assert turn(mut s, 6).contains("play:b") && s.held.is_empty() && !s.without
+}
+
+test "a failed approval plays nothing" {
+    let s = loaded()
+    s.apply(.Held("b"))
+    s.apply(a_sheet_of("b", asked("one")))
+    s.update(.Approve)
+    s.apply(fault(.Change { id: "b", change: .Approve { seen: asked("one") } }, .Disk))
+    s.apply(a_sheet_of("b", []))
+    assert !turn(mut s, 1).contains("play:") && s.trouble is .Some(_)
+}
+
+test "playing without the commands holds for one game" {
+    let s = loaded()
+    s.apply(.Held("b"))
+    s.apply(a_sheet_of("b", asked("one")))
+    s.update(.PlayWithout("b"))
+    assert turn(mut s, 1).contains("without:b") && s.without && s.held == "b"
+    s.apply(.Started(a_run("r1", "b", .Exited { code: 0 })))
+    s.update(.Play("b"))
+    let _ = turn(mut s, 2)
+    assert s.preparing() is .Some("b") && !s.without
+}
+
+test "a refused value stays beside its field and play waits for the saving" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Options))
+    s.apply(a_sheet_of(s.selected.clone(), []))
+    let id = s.selected.clone()
+    let _ = turn(mut s, 1)
+    s.update(.Opt(.Type { key: "MaxMemAlloc", text: "lots" }))
+    s.update(.Play(id.clone()))
+    assert !turn(mut s, 2).contains("play:") && s.sheets_due == 1
+    s.apply(fault(.Change { id: id.clone(), change: .Set { key: "MaxMemAlloc", value: "lots" } }, .Refused))
+    s.apply(a_sheet_of(id.clone(), []))
+    assert s.opt.drafts.any(|d| d.key == "MaxMemAlloc" && d.text == "lots" && !d.why.is_empty()) && s.trouble is .None
+}
+
+test "a deleted instance takes its open settings along, a copy ends the waiting" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Options))
+    let id = s.selected.clone()
+    s.apply(a_sheet_of(id.clone(), []))
+    s.apply(.Trashed("other"))
+    assert s.sheet_of == id
+    s.apply(.Trashed(id.clone()))
+    assert s.sheet_of.is_empty() && s.sheet_state == .Loading
+    // An answer still on its way belongs to nobody.
+    s.apply(a_sheet_of(id.clone(), asked("one")))
+    assert s.sheet.asks.is_empty()
+    s.slow.push(.Copy(id.clone()))
+    s.apply(.Copied { from: id, id: "c" })
+    assert s.slow.is_empty()
+}
+
+test "the commands stand in place of the log until the game runs" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Show("b"))
+    s.update(.Tab(.Options))
+    s.apply(.Held("b"))
+    assert s.asking() && s.scrolls() && s.tab == .Log
+    s.apply(a_sheet_of("b", asked("one")))
+    assert s.asking()
+    s.update(.Tab(.Version))
+    assert !s.asking()
+    s.update(.Tab(.Log))
+    assert s.asking()
+    s.update(.PlayWithout("b"))
+    assert !s.asking()
+    let _ = turn(mut s, 1)
+    s.apply(.Started(a_run("r1", "b", .Exited { code: 0 })))
+    assert !s.asking() && s.held.is_empty()
+}
+
+test "commands too long to read cannot be approved" {
+    let s = loaded()
+    s.apply(.Held("b"))
+    let long = ""
+    for _i in 0..ASKS_MAX { long.push("x") }
+    s.apply(a_sheet_of("b", asked(long)))
+    s.update(.Approve)
+    assert s.asking() && s.approved.is_empty()
+}
+
+test "a command shows the characters that would hide a part of it" {
+    assert unhidden("a\nb") == "a\\{10}b"
+    let turned = "ls "
+    turned.push(std.text.from_scalar(8238))
+    assert unhidden(turned) == "ls \\{8238}"
+    assert unhidden("zażółć 世界") == "zażółć 世界"
+}

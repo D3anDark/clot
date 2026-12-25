@@ -1,0 +1,142 @@
+namespace clot.screens
+
+// The signs on the buttons: outlines in a square of 24 units.
+
+@derive(Copy, Eq) enum Glyph { None, Library, Find, Add, Code, Settings, Play, Stop, Dots, Back, Next, Up, Down, Folder, Pack, Import, Refresh, Grid, List, Minimize, Maximize, Restore, Close, Check, Sun, Moon }
+
+const TURN: f32 = 6.2831855
+
+priv struct Pen { k: f32, st: ui.canvas.StrokeStyle }
+
+priv fn at(d: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * d.k, y * d.k) }
+
+/// A line through the points.
+priv fn path(mut c: ui.canvas.Ctx, d: Pen, pts: [(f32, f32)]) {
+    for i in 1..pts.len() { c.line(at(d, pts[i - 1].0, pts[i - 1].1), at(d, pts[i].0, pts[i].1), d.st) }
+}
+
+priv fn dot(mut c: ui.canvas.Ctx, d: Pen, x: f32, y: f32, r: f32) { c.arc(at(d, x, y), r * d.k, 0.0, TURN, d.st) }
+
+priv fn frame(mut c: ui.canvas.Ctx, d: Pen, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let x1 = x + w
+    let y1 = y + h
+    path(mut c, d, [(x + r, y), (x1 - r, y)])
+    path(mut c, d, [(x + r, y1), (x1 - r, y1)])
+    path(mut c, d, [(x, y + r), (x, y1 - r)])
+    path(mut c, d, [(x1, y + r), (x1, y1 - r)])
+    c.quad_bezier(at(d, x, y + r), at(d, x, y), at(d, x + r, y), d.st)
+    c.quad_bezier(at(d, x1 - r, y), at(d, x1, y), at(d, x1, y + r), d.st)
+    c.quad_bezier(at(d, x1, y1 - r), at(d, x1, y1), at(d, x1 - r, y1), d.st)
+    c.quad_bezier(at(d, x + r, y1), at(d, x, y1), at(d, x, y1 - r), d.st)
+}
+
+/// Draws nothing for `None`.
+fn glyph(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, ink: ui.Color) {
+    if g == .None { return }
+    let k = size / 24.0
+    let d = Pen { k, st: ui.canvas.StrokeStyle { width: 1.7 * k, ink } }
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        match g {
+            .None => {}
+            .Library => {
+                frame(mut c, d, 3.5, 4.0, 17.0, 10.0, 2.5)
+                path(mut c, d, [(5.0, 18.0), (19.0, 18.0)])
+                path(mut c, d, [(8.0, 21.0), (16.0, 21.0)])
+            }
+            .Find => {
+                dot(mut c, d, 10.5, 10.5, 6.5)
+                path(mut c, d, [(15.5, 15.5), (20.5, 20.5)])
+            }
+            .Add => {
+                path(mut c, d, [(12.0, 4.5), (12.0, 19.5)])
+                path(mut c, d, [(4.5, 12.0), (19.5, 12.0)])
+            }
+            .Code => {
+                path(mut c, d, [(6.0, 4.5), (18.0, 4.5), (20.0, 6.5), (20.0, 9.0)])
+                path(mut c, d, [(20.0, 15.0), (20.0, 17.5), (18.0, 19.5), (6.0, 19.5), (4.0, 17.5), (4.0, 15.0)])
+                path(mut c, d, [(4.0, 9.0), (4.0, 6.5), (6.0, 4.5)])
+                c.cubic_bezier(at(d, 20.0, 9.0), at(d, 16.0, 9.0), at(d, 16.0, 15.0), at(d, 20.0, 15.0), d.st)
+                c.cubic_bezier(at(d, 4.0, 15.0), at(d, 8.0, 15.0), at(d, 8.0, 9.0), at(d, 4.0, 9.0), d.st)
+                path(mut c, d, [(10.2, 9.5), (10.2, 14.5)])
+                path(mut c, d, [(13.8, 9.5), (13.8, 14.5)])
+            }
+            .Settings => {
+                path(mut c, d, [(4.0, 7.0), (12.7, 7.0)])
+                path(mut c, d, [(17.3, 7.0), (20.0, 7.0)])
+                path(mut c, d, [(4.0, 17.0), (6.7, 17.0)])
+                path(mut c, d, [(11.3, 17.0), (20.0, 17.0)])
+                dot(mut c, d, 15.0, 7.0, 2.3)
+                dot(mut c, d, 9.0, 17.0, 2.3)
+            }
+            .Play => {
+                c.tri_solid(at(d, 7.5, 5.2), at(d, 18.5, 12.0), at(d, 7.5, 18.8), ink, 0)
+                path(mut c, d, [(7.5, 5.2), (18.5, 12.0), (7.5, 18.8), (7.5, 5.2)])
+            }
+            .Stop => {
+                c.tri_solid(at(d, 7.0, 7.0), at(d, 17.0, 7.0), at(d, 17.0, 17.0), ink, 0)
+                c.tri_solid(at(d, 7.0, 7.0), at(d, 17.0, 17.0), at(d, 7.0, 17.0), ink, 0)
+                path(mut c, d, [(7.0, 7.0), (17.0, 7.0), (17.0, 17.0), (7.0, 17.0), (7.0, 7.0)])
+            }
+            .Dots => {
+                dot(mut c, d, 6.0, 12.0, 0.7)
+                dot(mut c, d, 12.0, 12.0, 0.7)
+                dot(mut c, d, 18.0, 12.0, 0.7)
+            }
+            .Back => path(mut c, d, [(14.5, 5.5), (8.0, 12.0), (14.5, 18.5)]),
+            .Next => path(mut c, d, [(9.5, 5.5), (16.0, 12.0), (9.5, 18.5)]),
+            .Up => path(mut c, d, [(5.5, 14.5), (12.0, 8.0), (18.5, 14.5)]),
+            .Down => path(mut c, d, [(5.5, 9.5), (12.0, 16.0), (18.5, 9.5)]),
+            .Folder => {
+                path(mut c, d, [(3.5, 17.0), (3.5, 7.0), (5.0, 5.5), (9.5, 5.5), (11.5, 8.0), (19.0, 8.0), (20.5, 9.5), (20.5, 17.0), (19.0, 19.0), (5.0, 19.0), (3.5, 17.0)])
+            }
+            .Pack => {
+                path(mut c, d, [(12.0, 3.5), (20.0, 7.8), (20.0, 16.2), (12.0, 20.5), (4.0, 16.2), (4.0, 7.8), (12.0, 3.5)])
+                path(mut c, d, [(4.3, 8.0), (12.0, 12.2), (19.7, 8.0)])
+                path(mut c, d, [(12.0, 12.2), (12.0, 20.2)])
+            }
+            .Import => {
+                path(mut c, d, [(12.0, 4.0), (12.0, 14.5)])
+                path(mut c, d, [(7.5, 10.5), (12.0, 15.0), (16.5, 10.5)])
+                path(mut c, d, [(4.5, 16.0), (4.5, 18.5), (6.0, 20.0), (18.0, 20.0), (19.5, 18.5), (19.5, 16.0)])
+            }
+            .Refresh => {
+                c.arc(at(d, 12.0, 12.0), 7.5 * k, 0.0, TURN * 0.88, d.st)
+                path(mut c, d, [(19.5, 3.5), (19.5, 7.5), (15.5, 7.5)])
+            }
+            .Grid => {
+                frame(mut c, d, 4.0, 4.0, 6.5, 6.5, 1.5)
+                frame(mut c, d, 13.5, 4.0, 6.5, 6.5, 1.5)
+                frame(mut c, d, 4.0, 13.5, 6.5, 6.5, 1.5)
+                frame(mut c, d, 13.5, 13.5, 6.5, 6.5, 1.5)
+            }
+            .List => {
+                path(mut c, d, [(4.0, 6.5), (20.0, 6.5)])
+                path(mut c, d, [(4.0, 12.0), (20.0, 12.0)])
+                path(mut c, d, [(4.0, 17.5), (20.0, 17.5)])
+            }
+            .Minimize => path(mut c, d, [(5.0, 12.0), (19.0, 12.0)]),
+            .Maximize => frame(mut c, d, 5.0, 5.0, 14.0, 14.0, 3.0),
+            .Restore => {
+                frame(mut c, d, 4.0, 8.0, 12.0, 12.0, 2.5)
+                path(mut c, d, [(8.5, 4.5), (17.5, 4.5), (19.5, 6.5), (19.5, 15.5)])
+            }
+            .Close => {
+                path(mut c, d, [(6.0, 6.0), (18.0, 18.0)])
+                path(mut c, d, [(18.0, 6.0), (6.0, 18.0)])
+            }
+            .Check => path(mut c, d, [(5.0, 12.5), (10.0, 17.5), (19.0, 7.0)]),
+            .Sun => {
+                dot(mut c, d, 12.0, 12.0, 4.0)
+                for i in 0..8u64 {
+                    let a = i.to_f32() * TURN / 8.0
+                    let (x, y) = (std.f32.cos(a), std.f32.sin(a))
+                    path(mut c, d, [(12.0 + x * 7.0, 12.0 + y * 7.0), (12.0 + x * 9.0, 12.0 + y * 9.0)])
+                }
+            }
+            .Moon => {
+                c.arc(at(d, 12.0, 12.0), 8.0 * k, 0.6, 4.4, d.st)
+                c.quad_bezier(at(d, 9.5, 4.4), at(d, 9.0, 15.0), at(d, 18.6, 16.5), d.st)
+            }
+        }
+    }
+}

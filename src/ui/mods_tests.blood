@@ -1,0 +1,503 @@
+namespace clot.screens
+
+fn an_addon(kind: clot.Kind, move file: str, move name: str) -> clot.Addon {
+    clot.Addon { kind, file, on: true, name, version: "1.0", size: 1234567, site: .Modrinth, project: "P", version_id: "v1", material: .None, pack: false }
+}
+
+fn an_update(move file: str, locked: bool) -> clot.Update { clot.Update { kind: .Mod, file, from: "1.0", to: "2.0", version_id: "v2", locked } }
+
+fn a_list(move id: str, move list: Vec<clot.Addon>) -> clot.Event { .Did(.Addons { id, list, troubles: [], pack: .None, unfinished: false }) }
+
+fn a_pack() -> clot.Pack { clot.Pack { name: "Fine Pack", version: "3", project: "PK", version_id: "p3" } }
+
+fn two_mods() -> Vec<clot.Addon> { [an_addon(.Mod, "a.jar", "A"), an_addon(.Mod, "b.jar", "B")] }
+
+/// The Mods tab of "b", with its first list asked for.
+fn tab_open() -> State {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Mods))
+    s.tick(1, 1000000)
+    s.effects.clear()
+    s
+}
+
+/// The same with an answer and nothing under way.
+fn tab_with(move list: Vec<clot.Addon>, move news: Vec<clot.Update>, move pack: Option<clot.Pack>) -> State {
+    let s = tab_open()
+    s.apply(.Did(.Addons { id: "b", list, troubles: [], pack, unfinished: false }))
+    s.apply(.Did(.Updates { id: "b", list: news }))
+    s.effects.clear()
+    s
+}
+
+/// Whether the outbox asks for the list of `b`. Empties it, because `sent` leaves that question out.
+priv fn asks_list(mut s: State) -> bool {
+    let all = std.mem.take(mut s.effects)
+    all.any(|e| e is .Send(.Do(.Addons(id))) && id == "b")
+}
+
+test "the tab asks for its list, then for updates, and at most once an hour" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Mods))
+    assert asks_list(mut s) && s.mods_wait()
+    s.apply(a_list("b", two_mods()))
+    assert sent(mut s).contains("Updates") && s.mods_wait()
+    s.apply(.Did(.Updates { id: "b", list: [an_update("a.jar", false)] }))
+    assert !s.mods_wait() && s.mods_due().len() == 1
+    s.tick(CHECK_EVERY - 1, 1000000)
+    s.effects.clear()
+    s.update(.Tab(.Log))
+    s.update(.Tab(.Mods))
+    s.apply(a_list("b", two_mods()))
+    assert !sent(mut s).contains("Updates") && s.mods_due().len() == 1
+    s.tick(CHECK_EVERY + 1, 1000000)
+    s.apply(a_list("b", two_mods()))
+    assert sent(mut s).contains("Updates")
+}
+
+test "the updates of an instance outlive a visit to another one" {
+    let s = tab_with(two_mods(), [an_update("a.jar", false)], .None)
+    s.selected = "a"
+    s.enter_tab()
+    assert s.mods.of == "a" && s.mods.load == .Loading && s.mods.news.is_empty()
+    s.apply(a_list("b", two_mods()))
+    assert s.mods.load == .Loading && s.mods.list.is_empty()
+    s.apply(a_list("a", [an_addon(.Mod, "a.jar", "Other")]))
+    assert s.mods.news.is_empty()
+    // The answer for the instance left behind is kept for it.
+    s.selected = "b"
+    s.enter_tab()
+    s.apply(.Did(.Updates { id: "a", list: [an_update("a.jar", false)] }))
+    s.effects.clear()
+    s.apply(a_list("b", two_mods()))
+    assert s.mods_due().len() == 1 && !sent(mut s).contains("Updates") && !s.mods_wait()
+    s.selected = "a"
+    s.enter_tab()
+    s.apply(a_list("a", [an_addon(.Mod, "a.jar", "Other")]))
+    assert s.mods_due().len() == 1
+}
+
+test "remembered checks have a limit" {
+    let s = loaded()
+    for n in 0..CHECKS_HELD + 5 {
+        s.selected = "i$n"
+        s.mods_enter()
+        s.apply(a_list("i$n", two_mods()))
+    }
+    assert s.mods.checks.len() == CHECKS_HELD && s.mods.checks[CHECKS_HELD - 1].id == "i${CHECKS_HELD + 4}"
+}
+
+test "only a check the player asked for tells that there is no network" {
+    let s = tab_open()
+    s.apply(a_list("b", two_mods()))
+    s.apply(fault(.Do(.Updates("b")), .Offline))
+    assert s.trouble is .None && !s.mods_wait()
+    s.effects.clear()
+    s.update(.Mods(.Check))
+    assert sent(mut s).contains("Updates") && s.mods_wait()
+    s.apply(fault(.Do(.Updates("b")), .Offline))
+    assert s.trouble is .Some(_) && !s.mods_wait()
+}
+
+test "a press during the check by itself sends no second one but tells the failure" {
+    let s = tab_open()
+    s.apply(a_list("b", two_mods()))
+    s.effects.clear()
+    s.update(.Mods(.Check))
+    assert sent(mut s) == ""
+    s.apply(fault(.Do(.Updates("b")), .Offline))
+    assert s.trouble is .Some(_)
+}
+
+test "locked updates are never sent and one file can be updated alone" {
+    let s = tab_with(two_mods(), [an_update("a.jar", false), an_update("b.jar", true)], .None)
+    s.update(.Mods(.Update { kind: .Mod, file: "b.jar" }))
+    assert s.want_slow.is_empty()
+    s.update(.Mods(.UpdateAll))
+    assert s.want_slow.len() == 1 && s.want_slow[0] is .Do(.Update { what, .. }) && what == [an_update("a.jar", false)]
+    // The second press has nothing to do while the first is under way.
+    s.update(.Mods(.UpdateAll))
+    assert s.want_slow.len() == 1 && s.mods_lock() is .Some(_)
+}
+
+test "an update that is done is gone from the list and what stayed is told until it is closed" {
+    let s = tab_with(two_mods(), [an_update("a.jar", false), an_update("b.jar", false)], .None)
+    s.apply(.Did(.Updated { id: "b", stayed: ["b.jar: no file"] }))
+    let list = two_mods()
+    list[0].version_id = "v2"
+    s.apply(a_list("b", list))
+    assert s.mods_due() == [an_update("b.jar", false)] && s.mods.stayed.len() == 1
+    s.update(.Mods(.Heard(.Stayed)))
+    assert s.mods.stayed.is_empty()
+}
+
+test "a double press on a lever sends one errand" {
+    let s = tab_with(two_mods(), [], .None)
+    s.update(.Mods(.Switch { kind: .Mod, file: "a.jar", on: false }))
+    s.update(.Mods(.Switch { kind: .Mod, file: "a.jar", on: false }))
+    s.update(.Mods(.Drop { kind: .Mod, file: "a.jar" }))
+    s.update(.Mods(.UpdateAll))
+    assert s.effects.count(|e| e is .Send(.Do(_))) == 1 && s.mods_wait()
+    s.apply(a_list("b", two_mods()))
+    assert s.mods.moving.is_empty() && !s.mods_wait()
+}
+
+test "every failed change ends the waiting and asks for the list once" {
+    let all: Vec<clot.Errand> = [
+        .Switch { id: "b", kind: .Mod, file: "a.jar", on: false }, .Drop { id: "b", kind: .Mod, file: "a.jar" }
+        .Update { id: "b", what: [] }, .Add { id: "b", site: .Modrinth, project: "P", version_id: "" }, .UpdatePack { id: "b", version_id: "v" }, .FinishPack("b"), .AbandonPack("b")
+    ]
+    for e in all {
+        let s = tab_with(two_mods(), [], .None)
+        match e {
+            .Switch { kind, file, on, .. } => s.update(.Mods(.Switch { kind, file: file.clone(), on })), .Drop { kind, file, .. } => s.update(.Mods(.Drop { kind, file: file.clone() }))
+            _ => s.ask(e.clone())
+        }
+        // The queue hands a long one over.
+        s.tick(2, 1000000)
+        s.effects.clear()
+        s.apply(fault(.Do(e.clone()), .Disk))
+        assert s.trouble is .Some(_) && s.mods.moving.is_empty() && !s.working()
+        assert s.mods.due == 1 && s.effects.count(|x| x is .Send(.Do(.Addons(_)))) == 1
+        s.apply(fault(.Do(.Addons("b")), .Disk))
+        assert s.mods.load == .Failed && !s.mods_wait()
+        s.effects.clear()
+        s.update(.Mods(.Again))
+        assert s.mods.load == .Loading && asks_list(mut s)
+    }
+}
+
+test "an unsent errand leaves nothing waiting" {
+    let s = tab_open()
+    assert s.undid(.Addons("b"), .None) && s.mods.load == .Failed && !s.mods_wait()
+    let t = tab_open()
+    t.apply(a_list("b", two_mods()))
+    assert t.undid(.Updates("b"), .None) && !t.mods_wait() && t.mods.checks.is_empty()
+}
+
+test "nothing changes while the game runs" {
+    let s = tab_with(two_mods(), [an_update("a.jar", false)], .Some(a_pack()))
+    s.apply(.Runs([a_run("r", "b", .Running)]))
+    s.effects.clear()
+    for m in [ModsMsg.UpdateAll, .Switch { kind: .Mod, file: "a.jar", on: false }, .Drop { kind: .Mod, file: "a.jar" }, .Install("P"), .Finish, .Abandon, .Change("p4")] { s.update(.Mods(m.clone())) }
+    assert s.want_slow.is_empty() && !s.effects.any(|e| e is .Send(.Do(_)))
+}
+
+test "the pack versions reach the page and Find, and only for the question that waits" {
+    let s = tab_with(two_mods(), [], .Some(a_pack()))
+    s.update(.Mods(.Versions))
+    assert sent(mut s).contains("Releases") && s.mods_wait()
+    let list: Vec<clot.Release> = [clot.Release { id: "p4", number: "4", channel: "release", released: "", games: [], loaders: [] }]
+    s.apply(.Did(.Releases { project: "ZZ", instance: "", list: list.clone() }))
+    s.apply(.Did(.Releases { project: "PK", instance: "b", list: list.clone() }))
+    assert s.mods.leaf_load == .Loading
+    s.apply(.Did(.Releases { project: "PK", instance: "", list: list.clone() }))
+    assert s.mods.leaf_load == .Ready && s.mods.releases == list && !s.mods_wait()
+    s.update(.Mods(.Change("p4")))
+    assert s.mods.leaf == .List && s.want_slow.len() == 1 && s.want_slow[0] is .Do(.UpdatePack { version_id, .. }) && version_id == "p4"
+    s.apply(.Did(.PackUpdated { id: "b", report: clot.PackReport { added: ["x"], removed: [], kept: ["config/y"], optional: [] } }))
+    s.apply(a_list("b", two_mods()))
+    assert s.mods.report is .Some(_)
+}
+
+test "leaving the versions or their failure ends the waiting" {
+    let s = tab_with(two_mods(), [], .Some(a_pack()))
+    s.update(.Mods(.Versions))
+    s.apply(fault(.Do(.Releases { site: .Modrinth, project: "PK", kind: .Pack, instance: "" }), .Offline))
+    assert s.mods.leaf_load == .Failed && s.trouble is .None && !s.mods_wait()
+    s.update(.Mods(.Again))
+    assert s.mods_wait()
+    s.update(.Mods(.Back))
+    assert !s.mods_wait()
+    s.apply(fault(.Do(.Releases { site: .Modrinth, project: "PK", kind: .Pack, instance: "" }), .Offline))
+    assert s.trouble is .None
+}
+
+test "a pack takes the files that were not left out" {
+    let s = tab_with(two_mods(), [], .None)
+    s.downloads = "/home/x/Pobrane"
+    s.instances[s.find("b") ?? 0].name = "../A/B"
+    s.update(.Mods(.Saving))
+    assert sent(mut s).contains("PackFiles") && s.mods.to == "/home/x/Pobrane/AB.mrpack"
+    s.apply(.Did(.PackFiles { id: "a", list: ["q"] }))
+    assert s.mods.leaf_load == .Loading
+    let files: Vec<str> = ["config-x/a", "config/big/1", "config/big/2", "config/small.txt", "mods/a.jar", "servers.dat"]
+    s.apply(.Did(.PackFiles { id: "b", list: files }))
+    let names = std.text.join(s.mods.parts.map(|x| "${x.path}:${x.to - x.from}"), " ")
+    assert names == "config-x:1 config-x/a:1 config:3 config/big:2 config/small.txt:1 mods:1 mods/a.jar:1 servers.dat:1"
+    s.update(.Mods(.Leave(3)))
+    s.update(.Mods(.Leave(0)))
+    s.update(.Mods(.Save))
+    assert s.want_slow.len() == 1 && s.want_slow[0] is .Do(.SavePack { files: chosen, to, .. }) && chosen == ["config/small.txt", "mods/a.jar", "servers.dat"] && to == "/home/x/Pobrane/AB.mrpack"
+    s.apply(.Did(.Saved { id: "b", to: "/home/x/Pobrane/AB.mrpack", notes: ["link"] }))
+    s.apply(.Did(.Done(.SavePack { id: "b", files: [], to: "" })))
+    assert s.mods.saved is .Some(_)
+}
+
+test "a pack needs a whole path and a file, and a failed list can be asked for again" {
+    let s = tab_with(two_mods(), [], .None)
+    s.update(.Mods(.Saving))
+    s.apply(fault(.Do(.PackFiles("b")), .Disk))
+    assert s.mods.leaf_load == .Failed && s.trouble is .None && !s.mods_wait()
+    s.update(.Mods(.Again))
+    s.apply(.Did(.PackFiles { id: "b", list: ["a"] }))
+    for bad in ["", "pack.mrpack", "~/pack.mrpack", "/home/"] {
+        s.update(.Mods(.To(bad.clone())))
+        s.update(.Mods(.Save))
+        assert s.want_slow.is_empty()
+    }
+    s.update(.Mods(.To("/x/p.mrpack")))
+    s.update(.Mods(.Leave(0)))
+    s.update(.Mods(.Save))
+    assert s.want_slow.is_empty()
+    s.update(.Mods(.Leave(0)))
+    s.update(.Mods(.Save))
+    assert s.want_slow.len() == 1
+    s.tick(2, 1000000)
+    s.apply(fault(.Do(.SavePack { id: "b", files: ["a"], to: "/x/p.mrpack" }), .Offline))
+    assert s.trouble is .Some(_) && !s.working()
+}
+
+test "copies of one mod count once and every file in trouble has its line" {
+    let s = tab_open()
+    let troubles: Vec<clot.Trouble> = [.Duplicate { files: ["a.jar", "b.jar"] }, .WrongLoader { file: "c.jar" }, .Missing { file: "c.jar", needs: "x", project: "" }]
+    s.apply(.Did(.Addons { id: "b", list: two_mods(), troubles, pack: .None, unfinished: false }))
+    assert s.mods.broken == 2 && s.mods.hurt.len() == 4
+    assert broken_text(.En, 1) == "1 mod will not work" && broken_text(.En, 3) == "3 mods will not work"
+    assert broken_text(.Pl, 1) == "1 mod nie zadziała" && broken_text(.Pl, 3) == "3 mody nie zadziałają" && broken_text(.Pl, 5) == "5 modów nie zadziała"
+    assert addon_size(.En, 1) == "1 kB" && addon_size(.En, 1449999) == "1.4 MB" && addon_size(.Pl, 12960000) == "13,0 MB"
+}
+
+test "a game without a loader says so, and any loader ends that" {
+    let s = tab_with([an_addon(.Resources, "r.zip", "R")], [], .None)
+    s.sheet_of = "b"
+    s.sheet_state = .Ready
+    assert s.bare()
+    s.sheet.parts = [clot.Part { uid: clot.Loader.Fabric.uid(), version: "1", on: true }]
+    assert !s.bare()
+    s.sheet.parts[0].on = false
+    assert s.bare()
+    // Before the settings are read nothing is claimed.
+    s.sheet_state = .Loading
+    assert !s.bare()
+}
+
+test "leaving in the middle of a change leaves the other instance alone" {
+    let s = tab_with(two_mods(), [], .None)
+    s.update(.Mods(.Switch { kind: .Mod, file: "a.jar", on: false }))
+    s.selected = "a"
+    s.enter_tab()
+    let other: Vec<clot.Addon> = [an_addon(.Mod, "x.jar", "X")]
+    s.apply(a_list("a", other.clone()))
+    s.apply(.Did(.Updates { id: "a", list: [] }))
+    s.effects.clear()
+    s.apply(fault(.Do(.Switch { id: "b", kind: .Mod, file: "a.jar", on: false }), .Disk))
+    s.apply(a_list("b", two_mods()))
+    assert s.mods.of == "a" && s.mods.list == other && s.mods.load == .Ready && !s.mods_wait() && s.mods.moving.is_empty()
+    assert !s.effects.any(|e| e is .Send(.Do(.Addons(_))))
+    s.selected = "b"
+    s.enter_tab()
+    assert s.mods.load == .Loading && s.mods.moving.is_empty() && asks_list(mut s)
+}
+
+test "a file that is there both on and off has two rows that open apart" {
+    let twins: Vec<clot.Addon> = [an_addon(.Mod, "a.jar", "A"), an_addon(.Mod, "a.jar", "A")]
+    twins[1].on = false
+    let s = tab_with(twins.clone(), [], .None)
+    assert row_key(s.mods, twins[0]) == "a-a.jar" && row_key(s.mods, twins[1]) == "off-a.jar"
+}
+
+test "a missing mod nobody can point at is looked for by its name" {
+    let s = tab_with(two_mods(), [], .None)
+    s.update(.Mods(.Find("Flywheel")))
+    assert s.screen == .Find && s.finder.instance == "b" && s.finder.text == "Flywheel" && s.finder.kind == .Mod
+}
+
+/// The Mods tab of "b" with a change of its pack cut off.
+fn tab_cut() -> State {
+    let s = tab_open()
+    s.apply(.Did(.Addons { id: "b", list: two_mods(), troubles: [], pack: .Some(a_pack()), unfinished: true }))
+    s.apply(.Did(.Updates { id: "b", list: [an_update("a.jar", false)] }))
+    s.effects.clear()
+    s
+}
+
+test "a cut off change of the pack is finished only by the player's own choice" {
+    // Every change and even the list for a pack finish it on the way, and then there is no going back.
+    for m in [ModsMsg.UpdateAll, .Update { kind: .Mod, file: "a.jar" }, .Switch { kind: .Mod, file: "a.jar", on: false }, .Drop { kind: .Mod, file: "a.jar" }, .Install("P"), .Saving, .Versions, .Change("p4")] {
+        let s = tab_cut()
+        s.update(.Mods(m.clone()))
+        assert s.want_slow.is_empty() && !s.effects.any(|e| e is .Send(.Do(_))) && s.mods.leaf == .List
+    }
+    let s = tab_cut()
+    s.update(.Mods(.Abandon))
+    assert s.want_slow.len() == 1 && s.want_slow[0] is .Do(.AbandonPack(_))
+}
+
+test "a change cut off while the files for a pack show goes back to the list" {
+    let s = tab_with(two_mods(), [], .Some(a_pack()))
+    s.update(.Mods(.Saving))
+    s.apply(.Did(.Addons { id: "b", list: two_mods(), troubles: [], pack: .Some(a_pack()), unfinished: true }))
+    assert s.mods.leaf == .List && !s.mods_wait()
+}
+
+test "known updates stay while the next check runs and after it failed" {
+    let s = tab_with(two_mods(), [an_update("a.jar", false)], .None)
+    s.tick(CHECK_EVERY + 1, 1000000)
+    s.apply(a_list("b", two_mods()))
+    assert sent(mut s).contains("Updates") && s.mods_due().len() == 1
+    s.apply(fault(.Do(.Updates("b")), .Offline))
+    assert s.mods_due().len() == 1
+}
+
+test "updates for the version the game had before are asked for again" {
+    let s = tab_open()
+    s.apply(a_list("b", two_mods()))
+    s.instances[s.find("b") ?? 0].version = "9.9"
+    s.effects.clear()
+    s.apply(.Did(.Updates { id: "b", list: [an_update("a.jar", false)] }))
+    assert s.mods_due().is_empty() && sent(mut s).contains("Updates") && s.mods_wait()
+    s.apply(.Did(.Updates { id: "b", list: [] }))
+    assert !s.mods_wait()
+}
+
+test "the versions close when the pack is gone or is another one" {
+    let other = a_pack()
+    other.project = "QQ"
+    for pack in [Option<clot.Pack>.None, .Some(other)] {
+        let s = tab_with(two_mods(), [], .Some(a_pack()))
+        s.update(.Mods(.Versions))
+        s.apply(.Did(.Addons { id: "b", list: two_mods(), troubles: [], pack: pack.clone(), unfinished: false }))
+        assert s.mods.leaf == .List && !s.mods_wait()
+    }
+}
+
+test "a second list for the pack keeps what was left out and a late failure hides nothing" {
+    let s = tab_with(two_mods(), [], .None)
+    let files: Vec<str> = ["config/a", "mods/a.jar"]
+    s.update(.Mods(.Saving))
+    s.apply(.Did(.PackFiles { id: "b", list: files.clone() }))
+    s.update(.Mods(.Leave(0)))
+    s.update(.Mods(.Back))
+    s.update(.Mods(.Saving))
+    s.apply(.Did(.PackFiles { id: "b", list: ["a.txt", "config/a", "mods/a.jar"] }))
+    assert s.mods.parts.count(|x| x.out) == 1 && s.mods.parts.any(|x| x.out && x.path == "config")
+    s.apply(fault(.Do(.PackFiles("b")), .Disk))
+    assert s.mods.leaf_load == .Ready
+    s.apply(.Did(.PackFiles { id: "b", list: files }))
+    assert s.mods.files.len() == 3
+}
+
+test "levers of two mods move at once" {
+    let s = tab_with(two_mods(), [], .None)
+    s.update(.Mods(.Switch { kind: .Mod, file: "a.jar", on: false }))
+    s.update(.Mods(.Switch { kind: .Mod, file: "b.jar", on: false }))
+    assert s.effects.count(|e| e is .Send(.Do(.Switch { .. }))) == 2
+    s.apply(a_list("b", two_mods()))
+    assert s.mods_wait()
+    s.apply(a_list("b", two_mods()))
+    assert !s.mods_wait()
+}
+
+test "a copy of a mod that is in trouble already is not counted again" {
+    let s = tab_open()
+    let troubles: Vec<clot.Trouble> = [.WrongVersion { file: "a.jar" }, .Duplicate { files: ["a.jar", "b.jar"] }]
+    s.apply(.Did(.Addons { id: "b", list: two_mods(), troubles, pack: .None, unfinished: false }))
+    assert s.mods.broken == 1
+}
+
+test "a pack is never written over a file of another kind" {
+    let s = tab_with(two_mods(), [], .None)
+    s.update(.Mods(.Saving))
+    s.apply(.Did(.PackFiles { id: "b", list: ["a"] }))
+    s.update(.Mods(.To("/home/x/diary.txt")))
+    s.update(.Mods(.Save))
+    assert s.want_slow.is_empty()
+}
+
+test "a file that is there on and off is not switched, and the trash takes only the one that is off" {
+    let twins: Vec<clot.Addon> = [an_addon(.Mod, "a.jar", "A"), an_addon(.Mod, "a.jar", "A")]
+    twins[1].on = false
+    let s = tab_with(twins, [], .None)
+    s.update(.Mods(.Switch { kind: .Mod, file: "a.jar", on: false }))
+    assert !s.effects.any(|e| e is .Send(.Do(_)))
+}
+
+test "what was told of an instance waits until the player is back" {
+    let s = tab_with(two_mods(), [], .Some(a_pack()))
+    s.update(.Mods(.Saving))
+    s.apply(.Did(.Saved { id: "b", to: "/x/p.mrpack", notes: [] }))
+    s.selected = "a"
+    s.enter_tab()
+    s.apply(.Did(.PackUpdated { id: "b", report: clot.PackReport { added: [], removed: [], kept: ["config/y"], optional: [] } }))
+    s.apply(.Did(.Updated { id: "b", stayed: ["b.jar stays: no file"] }))
+    assert s.mods.saved is .None && s.mods.report is .None && s.mods.stayed.is_empty()
+    s.selected = "b"
+    s.enter_tab()
+    assert s.mods.saved is .Some(_) && s.mods.report is .Some(_) && s.mods.stayed.len() == 1
+    s.update(.Mods(.Saving))
+    assert s.mods.saved is .Some(_)
+}
+
+test "escape in a page of the tab goes back to the list first" {
+    let s = tab_with(two_mods(), [], .Some(a_pack()))
+    s.update(.Mods(.Versions))
+    s.update(.Back)
+    assert s.screen == .Instance && s.mods.leaf == .List
+    s.update(.Back)
+    assert s.screen == .Home
+}
+
+test "no new versions is said only after the site answered" {
+    let s = tab_open()
+    s.apply(a_list("b", two_mods()))
+    s.apply(fault(.Do(.Updates("b")), .Offline))
+    assert s.mods.checks.len() == 1 && !s.mods.checks[0].answered
+    s.update(.Mods(.Check))
+    s.apply(.Did(.Updates { id: "b", list: [] }))
+    assert s.mods.checks[0].answered
+}
+
+test "closing one box leaves the others" {
+    let s = tab_with(two_mods(), [], .None)
+    s.apply(.Did(.Updated { id: "b", stayed: ["a.jar stays: x"] }))
+    s.apply(.Did(.Saved { id: "b", to: "/x.mrpack", notes: [] }))
+    s.update(.Mods(.Heard(.Saved)))
+    assert s.mods.saved is .None && s.mods.stayed.len() == 1
+    s.update(.Mods(.Heard(.Stayed)))
+    assert s.mods.stayed.is_empty()
+}
+
+test "what waits for other instances has a limit" {
+    let s = tab_with(two_mods(), [], .None)
+    for i in 0..40u64 { s.apply(.Did(.Updated { id: "other-$i", stayed: ["x"] })) }
+    assert s.mods.told.len() == CHECKS_HELD && s.mods.stayed.is_empty()
+}
+
+test "a file that came along with an update is no trouble before the list is read again" {
+    let s = tab_with(two_mods(), [], .None)
+    s.apply(.Did(.Updated { id: "b", stayed: ["fabric-api-1.jar", "a.jar stays: it needs x.jar", "A needs x.jar, which is not on Modrinth"] }))
+    assert s.mods.stayed.filter(|t| came_along(t)) == ["fabric-api-1.jar"]
+}
+
+test "an update that kept the file name is not offered again when the next check fails" {
+    let s = tab_with(two_mods(), [an_update("a.jar", false)], .None)
+    let list = two_mods()
+    list[0].version_id = an_update("a.jar", false).version_id
+    s.apply(.Did(.Updated { id: "b", stayed: [] }))
+    s.apply(a_list("b", list))
+    s.apply(fault(.Do(.Updates("b")), .Offline))
+    assert s.mods_due().is_empty()
+}
+
+test "a second save takes the news of the first away" {
+    let s = tab_with(two_mods(), [], .None)
+    s.update(.Mods(.Saving))
+    s.apply(.Did(.PackFiles { id: "b", list: ["mods/a.jar"] }))
+    s.mods.to = "/x/a.mrpack"
+    s.apply(.Did(.Saved { id: "b", to: "/x/a.mrpack", notes: [] }))
+    s.update(.Mods(.Save))
+    assert s.mods.saved is .None && s.want_slow.len() == 1
+}

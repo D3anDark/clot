@@ -1,0 +1,815 @@
+namespace clot.screens
+
+// The Worlds and Servers tabs, and the last world played on Home.
+
+/// Limits of the worker, and what the game writes for a server without a name.
+const SERVER_MOST: u64 = 1000
+const SERVER_NAME_MOST: u64 = 128
+const ADDRESS_MOST: u64 = 259
+const SERVER_NAME: str = "Minecraft Server"
+/// Letters of a world or server name that are drawn. A file may hold any length.
+const PLACE_LETTERS: u64 = 120
+const WORLD_ICON: f32 = 48.0
+const PLACE_GAP: f32 = 8.0
+
+/// A question sent and not answered yet, with its instance. The answers of one instance come in this order.
+@derive(Eq) enum Due { Worlds(str), DropWorld(str), Servers(str), SaveServers(str) }
+
+/// The one row that asks again before it acts.
+@derive(Eq) enum Sure { Nothing, Drop(str), Open(str), Remove { at: u64, was: clot.Server } }
+
+/// A server being typed. `at` is its place in the list, none for a new one.
+struct ServerForm {
+    at: Option<u64>
+    was: clot.Server
+    name: str
+    address: str
+    sent: bool = false
+    /// Saving was tried, so a wrong field says why.
+    tried: bool = false
+    why: Option<clot.Fault> = .None
+}
+
+struct Places {
+    of: str = ""
+    worlds: Vec<clot.World> = []
+    worlds_state: Ready = .Loading
+    worlds_why: Option<clot.Fault> = .None
+    servers: Vec<clot.Server> = []
+    servers_state: Ready = .Loading
+    servers_why: Option<clot.Fault> = .None
+    /// The list has to be read, as soon as its page shows and nothing about it is under way.
+    want_worlds: bool = true
+    want_servers: bool = true
+    due: Vec<Due> = []
+    /// The world on its way to the trash.
+    dropping: str = ""
+    sure: Sure = .Nothing
+    form: Option<ServerForm> = .None
+    /// Its game ran in the last turn.
+    ran: bool = false
+    /// What takes the keyboard once it is drawn.
+    hop: ui.Id = ui.Id.none()
+}
+
+enum PlacesMsg {
+    Again
+    Sure(Sure)
+    Drop(str)
+    Add
+    Edit(u64)
+    Name(str)
+    Address(str)
+    Save
+    Leave
+    Move { at: u64, down: bool }
+    Remove
+}
+
+// The state.
+
+/// Shows another instance. Questions under way stay, so their answers are told apart from later ones.
+priv fn State.places_of(mut s: State, id: str) {
+    if s.places.of == id { return }
+    s.places = Places { of: id.clone(), due: std.mem.take(mut s.places.due), ran: s.is_live(id) }
+}
+
+/// One of the two tabs opened, or shows another instance.
+fn State.places_enter(mut s: State) {
+    s.places_of(s.selected.clone())
+    s.places.sure = .Nothing
+    if s.tab == .Servers { s.reread_servers() } else {
+        s.places.want_worlds = true
+        if s.places.worlds_state == .Failed { s.places.worlds_state = .Loading }
+    }
+}
+
+/// The whole list is saved at once, so one that may be old must not be changed.
+priv fn State.reread_servers(mut s: State) {
+    s.places.servers_state = .Loading
+    s.places.want_servers = true
+}
+
+/// Runs once per turn. Asks for the list that shows, one question at a time: a world list reads the
+/// size of every world, and opening instances quickly must not queue them all.
+fn State.places_tick(mut s: State) {
+    if !s.places.hop.is_none() { s.hop = std.mem.replace(mut s.places.hop, ui.Id.none()) }
+    let id = s.places.of.clone()
+    let runs = s.is_live(id)
+    if s.places.ran && !runs {
+        s.places.want_worlds = true
+        s.places.worlds_state = .Loading
+        s.reread_servers()
+    }
+    s.places.ran = runs
+    let open = s.screen == .Instance && id == s.selected
+    if s.places.want_worlds && open && s.tab == .Worlds && !s.places.due.any(|d| d is .Worlds(_) || d is .DropWorld(_)) {
+        s.places.want_worlds = false
+        s.places.due.push(.Worlds(id.clone()))
+        s.ask(.Worlds(id.clone()))
+    }
+    if s.places.want_servers && open && s.tab == .Servers && !s.places.due.any(|d| d is .Servers(_) || d is .SaveServers(_)) {
+        s.places.want_servers = false
+        s.places.due.push(.Servers(id.clone()))
+        s.ask(.Servers(id))
+    }
+}
+
+/// Takes `what` off the questions under way.
+priv fn State.places_end(mut s: State, what: Due) {
+    if s.places.due.find_index(|d| d == what) is .Some(i) { let _ = s.places.due.try_remove(i) }
+}
+
+fn State.places_did(mut s: State, move a: clot.Answer) {
+    match a {
+        .Worlds { id, list } => {
+            let first = s.places.due.find_index(|d| d == .Worlds(id.clone()) || d == .DropWorld(id.clone()))
+            let dropped = first is .Some(i) && s.places.due[i] is .DropWorld(_)
+            if first is .Some(i) { let _ = s.places.due.try_remove(i) }
+            if id != s.places.of { return }
+            if dropped { s.places.dropping = "" }
+            s.places.worlds = list
+            s.places.worlds_state = .Ready
+            s.places.worlds_why = .None
+        }
+        .Servers { id, list } => {
+            let first = s.places.due.find_index(|d| d == .Servers(id.clone()) || d == .SaveServers(id.clone()))
+            if first is .Some(i) { let _ = s.places.due.try_remove(i) }
+            // Later changes are on their way and the page already shows them.
+            if id != s.places.of || s.places.due.contains(.SaveServers(id)) { return }
+            // A game that ended meanwhile may have written another list.
+            if s.places.want_servers && s.places.servers_state == .Loading && !(s.places.form is .Some(f) && f.sent) { return }
+            s.places.servers = list
+            s.places.servers_state = if s.places.want_servers { .Loading } else { .Ready }
+            s.places.servers_why = .None
+            if s.places.form is .Some(f) && f.sent { s.close_form() }
+        }
+        _ => {}
+    }
+}
+
+/// Ends the waiting for `what`. `f` is why it failed, none when it was never sent. True when the page itself tells it.
+fn State.places_undid(mut s: State, what: clot.Errand, f: Option<clot.Fault>) -> bool {
+    let shown = s.screen == .Instance && s.tab == .Servers
+    match what {
+        .Worlds(id) => {
+            s.places_end(.Worlds(id.clone()))
+            if id == s.places.of {
+                s.places.worlds_state = .Failed
+                s.places.worlds_why = f.clone()
+            }
+            // Home shows no button then, and the tab asks again.
+            true
+        }
+        .DropWorld { id, .. } => {
+            s.places_end(.DropWorld(id.clone()))
+            if id == s.places.of {
+                s.places.dropping = ""
+                s.places.want_worlds = true
+            }
+            false
+        }
+        .Servers(id) => {
+            s.places_end(.Servers(id.clone()))
+            if id == s.places.of {
+                s.places.servers_state = .Failed
+                s.places.servers_why = f.clone()
+            }
+            true
+        }
+        .SaveServers { id, .. } => {
+            s.places_end(.SaveServers(id.clone()))
+            if id != s.places.of { return false }
+            // The page shows the change already; only the disk knows what is true.
+            s.reread_servers()
+            let last = !s.places.due.contains(.SaveServers(id.clone()))
+            let told = false
+            if last && s.places.form is .Some(form) && form.sent {
+                let open = form.clone()
+                open.sent = false
+                told = shown && f is .Some(_)
+                open.why = f.clone()
+                s.places.form = .Some(open)
+            }
+            told
+        }
+        _ => false
+    }
+}
+
+/// A change to the servers or worlds of `id` is on its way to the disk.
+fn State.places_writes(s: State, id: str) -> bool { s.places.due.contains(.SaveServers(id.clone())) || s.places.due.contains(.DropWorld(id.clone())) }
+
+fn State.places_wait(s: State) -> bool { !s.places.due.is_empty() }
+
+/// The pictures that show, from top to bottom, and their longer side in points.
+fn State.places_pictures(s: State) -> (Vec<clot.Picture>, f32) {
+    if s.tab != .Worlds || s.places.of != s.selected || s.places.worlds_state != .Ready { return ([], 0.0) }
+    let at = near(s, PLACE_GAP, s.places.worlds.len(), s.world_h())
+    ([clot.Picture.World { id: s.places.of.clone(), dir: s.places.worlds[k].dir.clone() } for k in at.0..at.1], WORLD_ICON)
+}
+
+/// Why the worlds and servers of an instance stay as they are for now, besides a live game.
+priv fn State.places_busy(s: State, id: str) -> Option<str> {
+    if s.trash_problem(id) is .Some(w) { return .Some(word(s.lang, w)) }
+    if s.working() { return .Some(word(s.lang, .WaitJob)) }
+    .None
+}
+
+/// The list can be changed: it is the one on the disk, and the game is not about to write its own.
+priv fn State.servers_free(s: State) -> bool { s.places.of == s.selected && s.places.servers_state == .Ready && s.places_busy(s.places.of) is .None }
+
+priv fn State.save_list(mut s: State, move list: Vec<clot.Server>) {
+    let id = s.places.of.clone()
+    s.places.sure = .Nothing
+    s.places.servers = list.clone()
+    s.places.due.push(.SaveServers(id.clone()))
+    s.ask(.SaveServers { id, list })
+}
+
+fn State.places_act(mut s: State, move m: PlacesMsg) {
+    match m {
+        .Again => {
+            if s.tab == .Servers { s.reread_servers() } else {
+                s.places.worlds_state = .Loading
+                s.places.want_worlds = true
+            }
+        }
+        .Sure(what) => s.places.sure = what
+        .Drop(dir) => {
+            let id = s.places.of.clone()
+            if s.places.sure != .Drop(dir.clone()) || !s.places.dropping.is_empty() || s.places_busy(id) is .Some(_) { return }
+            if !s.places.worlds.any(|x| x.dir == dir) { return }
+            s.places.sure = .Nothing
+            s.places.dropping = dir.clone()
+            s.places.due.push(.DropWorld(id.clone()))
+            s.ask(.DropWorld { id, dir })
+        }
+        .Add => { if s.servers_free() && s.places.servers.len() < SERVER_MOST { s.open_form(.None, clot.Server { name: "", address: "" }) } }
+        .Edit(at) => { if s.servers_free() && s.places.servers.get_cloned(at) is .Some(x) { s.open_form(.Some(at), x) } }
+        .Name(t) => {
+            let .Some(f) = s.places.form.clone() else { return }
+            if f.sent { return }
+            f.name = t
+            s.places.form = .Some(f)
+        }
+        .Address(t) => {
+            let .Some(f) = s.places.form.clone() else { return }
+            if f.sent { return }
+            f.address = t
+            s.places.form = .Some(f)
+        }
+        .Save => s.save_form()
+        .Leave => { if s.places.form is .Some(f) && !f.sent { s.close_form() } }
+        .Move { at, down } => {
+            let list = s.places.servers.clone()
+            if !s.servers_free() || (if down { at + 1 >= list.len() } else { at == 0 || at >= list.len() }) { return }
+            let to = if down { at + 1 } else { at - 1 }
+            let one = list[at].clone()
+            list[at] = list[to].clone()
+            list[to] = one
+            s.save_list(list)
+            // The keyboard goes along with the server. At an end only the other way is left.
+            if !s.focus.is_none() {
+                let way = if to == 0 { "down" } else if to + 1 == s.places.servers.len() { "up" } else if down { "down" } else { "up" }
+                s.places.hop = s.page_id().child("clip").child("all").child("body").child("list").child("r$to").child("in").child("do").child(way)
+            }
+        }
+        .Remove => {
+            let .Remove { at, was } = s.places.sure.clone() else { return }
+            if !s.servers_free() || s.places.servers.get_cloned(at) != .Some(was) { return }
+            let list = s.places.servers.clone()
+            let _ = list.try_remove(at)
+            s.save_list(list)
+            // The keyboard stays at this place. Enter there only asks.
+            if !s.focus.is_none() {
+                let body = s.page_id().child("clip").child("all").child("body")
+                let left = s.places.servers.len()
+                s.places.hop = if left == 0 { body.child("add") } else { body.child("list").child("r${std.num.min(at, left - 1)}").child("in").child("do").child("drop") }
+            }
+        }
+    }
+}
+
+priv fn State.open_form(mut s: State, at: Option<u64>, move was: clot.Server) {
+    s.places.sure = .Nothing
+    s.places.form = .Some(ServerForm { at, name: was.name.clone(), address: was.address.clone(), was })
+    s.page = 0.0
+    s.places.hop = s.page_id().child("clip").child("all").child("body").child("fields").child("a").child("name").child("in").child("f")
+}
+
+priv fn State.close_form(mut s: State) {
+    s.places.form = .None
+    s.page = 0.0
+    if s.tab == .Servers && s.screen == .Instance && !s.focus.is_none() { s.places.hop = s.page_id().child("clip").child("all").child("body").child("add") }
+}
+
+priv fn State.save_form(mut s: State) {
+    let .Some(f) = s.places.form.clone() else { return }
+    if f.sent || !s.servers_free() { return }
+    f.tried = true
+    f.why = .None
+    s.places.form = .Some(f.clone())
+    if f.name_bad(s.lang) is .Some(_) || f.address_bad(s.lang) is .Some(_) { return }
+    let one = clot.Server { name: f.new_name(), address: f.new_address() }
+    if f.at is .Some(_) && one == f.was {
+        s.close_form()
+        return
+    }
+    let list = s.places.servers.clone()
+    // After a failed save the list was read again and the server may have moved.
+    let at = if f.at is .Some(i) { if list.get_cloned(i) == Option.Some(f.was.clone()) { Option<u64>.Some(i) } else { list.find_index(|x| x == f.was) } } else { Option<u64>.None }
+    if at is .Some(i) { list[i] = one } else {
+        if list.len() >= SERVER_MOST { return }
+        list.push(one)
+    }
+    f.sent = true
+    s.places.form = .Some(f)
+    s.save_list(list)
+}
+
+/// A name or address that was not touched stays as the game wrote it.
+priv fn ServerForm.new_name(f: ServerForm) -> str {
+    if f.at is .Some(_) && f.name == f.was.name { return f.name.clone() }
+    let name = f.name.trim().clone()
+    if name.is_empty() { SERVER_NAME.clone() } else { name }
+}
+
+priv fn ServerForm.name_bad(f: ServerForm, lang: clot.Lang) -> Option<str> { if f.at is .Some(_) && f.name == f.was.name { .None } else { server_name_bad(lang, f.name) } }
+
+priv fn ServerForm.new_address(f: ServerForm) -> str { if f.address == f.was.address { f.address.clone() } else { f.address.trim().clone() } }
+
+priv fn ServerForm.address_bad(f: ServerForm, lang: clot.Lang) -> Option<str> {
+    if f.at is .Some(_) && f.address == f.was.address { .None } else { address_bad(lang, f.address.trim()) }
+}
+
+priv fn server_name_bad(lang: clot.Lang, name: str) -> Option<str> {
+    if std.text.char_count(name.trim()) > SERVER_NAME_MOST { return .Some(both(lang, "At most $SERVER_NAME_MOST characters.", "Najwyżej $SERVER_NAME_MOST znaków.")) }
+    for c in std.text.chars(name.trim()) { if c < 32 || (c >= 127 && c < 160) { return .Some(both(lang, "Remove the control characters.", "Usuń znaki sterujące.")) } }
+    .None
+}
+
+/// Why the game would not connect to `t`: it takes a host, `host:port`, or `[IPv6]` with or without a port.
+fn address_bad(lang: clot.Lang, t: str) -> Option<str> {
+    if t.is_empty() { return .Some(both(lang, "Type the address, for example play.example.com.", "Wpisz adres, na przykład play.example.com.")) }
+    if t.len() > ADDRESS_MOST { return .Some(both(lang, "This address is too long.", "Ten adres jest za długi.")) }
+    for c in std.text.chars(t) {
+        if std.text.is_whitespace(c) || c < 32 || (c >= 127 && c < 160) { return .Some(both(lang, "An address has no spaces.", "Adres nie zawiera spacji.")) }
+        if c == 47 || c == 92 { return .Some(both(lang, "Type only the host, without https:// and without a path.", "Wpisz sam host, bez https:// i bez ścieżki.")) }
+    }
+    let port_bad = both(lang, "The port is a number from 1 to 65535.", "Port to liczba od 1 do 65535.")
+    if t.starts_with("[") {
+        let end = t.find("]") catch { std.NotFound => return .Some(both(lang, "The bracket ] is missing.", "Brakuje nawiasu ].")) }
+        if !is_v6(t[1..end]) { return .Some(both(lang, "The brackets hold an IPv6 address, for example [2001:db8::1].", "W nawiasach stoi adres IPv6, na przykład [2001:db8::1].")) }
+        let rest = t[end + 1..t.len()].clone()
+        return if rest.is_empty() || (rest.starts_with(":") && port_fits(rest[1..rest.len()])) { .None } else { .Some(port_bad) }
+    }
+    let parts = t.split(":")
+    if parts.len() > 2 { return .Some(both(lang, "Put an IPv6 address in brackets, for example [2001:db8::1]:25565.", "Adres IPv6 wpisz w nawiasach, na przykład [2001:db8::1]:25565.")) }
+    if parts.len() == 2 && !port_fits(parts[1]) { return .Some(port_bad) }
+    // One dot at the end is legal.
+    let host = if parts[0].len() > 1 && parts[0].ends_with(".") { parts[0][0..parts[0].len() - 1].clone() } else { parts[0].clone() }
+    if host.split(".").any(|l| l.is_empty() || std.text.char_count(l) > 63) { return .Some(both(lang, "This is not a host name. It looks like play.example.com.", "To nie jest nazwa hosta. Wygląda ona tak: play.example.com.")) }
+    .None
+}
+
+priv fn port_fits(t: str) -> bool {
+    if t.is_empty() || t.len() > 5 { return false }
+    let n = number(t) ?? return false
+    n >= 1 && n <= 65535
+}
+
+/// Digits only: at most nine, so it always fits.
+priv fn number(t: str) -> Option<u64> {
+    if t.is_empty() || t.len() > 9 { return .None }
+    let n: u64 = 0
+    for c in std.text.chars(t) {
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    .Some(n)
+}
+
+/// Up to eight groups of hex digits, one gap `::`, and an IPv4 address as the last group.
+priv fn is_v6(t: str) -> bool {
+    let gaps = t.split("::")
+    if gaps.len() > 2 { return false }
+    let count: u64 = 0
+    for g in 0..gaps.len() {
+        if gaps[g].is_empty() { if gaps.len() == 2 { continue } else { return false } }
+        let list = gaps[g].split(":")
+        for i in 0..list.len() {
+            if g + 1 == gaps.len() && i + 1 == list.len() && list[i].contains(".") {
+                let four = list[i].split(".")
+                if four.len() != 4 || four.any(|x| (number(x) ?? 256) > 255) { return false }
+                count += 2
+                continue
+            }
+            if list[i].is_empty() || list[i].len() > 4 { return false }
+            for c in std.text.chars(std.text.lower(list[i])) { if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false } }
+            count += 1
+        }
+    }
+    if gaps.len() == 2 { count <= 7 } else { count == 8 }
+}
+
+// Game versions.
+
+/// A version that can be ordered: a weekly snapshot as year, week, letter, or a release as its three
+/// numbers, then snapshot 0, pre-release 1, candidate 2 or release 3, then the number of that one.
+@derive(Eq) struct Edition { weekly: bool, parts: Vec<u64> }
+
+/// Reads both the id ("1.21-rc1", "26.1-snapshot-2") and the name a world has ("1.21 Release Candidate 1").
+fn edition(text: str) -> Option<Edition> {
+    if text.len() > 64 { return .None }
+    let words = [x.clone() for x in std.text.lower(text).replace("-", " ").split(" ") if !x.is_empty()]
+    if words.is_empty() { return .None }
+    if weekly(words[0]) is .Some(e) { return if words.len() == 1 { .Some(e) } else { .None } }
+    let parts: Vec<u64> = []
+    for n in words[0].split(".") { parts.push(number(n) ?? return .None) }
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    if parts.len() == 2 { parts.push(0) }
+    let tail = std.text.join(words[1..words.len()].to_vec(), "")
+    if tail.is_empty() {
+        parts.push(3)
+        parts.push(0)
+        return .Some(Edition { weekly: false, parts })
+    }
+    let kinds: [(str, u64); 5] = [("snapshot", 0), ("prerelease", 1), ("pre", 1), ("releasecandidate", 2), ("rc", 2)]
+    for k in kinds {
+        if !tail.starts_with(k.0) { continue }
+        parts.push(k.1)
+        parts.push(number(tail[k.0.len()..tail.len()]) ?? return .None)
+        return .Some(Edition { weekly: false, parts })
+    }
+    .None
+}
+
+/// Such as "23w14a".
+priv fn weekly(t: str) -> Option<Edition> {
+    if t.len() != 6 || !t.is_char_boundary(2) || !t.is_char_boundary(3) || !t.is_char_boundary(5) || t[2..3] != "w" { return .None }
+    let last = t.byte(5)
+    if last < 97 || last > 122 { return .None }
+    .Some(Edition { weekly: true, parts: [number(t[0..2]) ?? return .None, number(t[3..5]) ?? return .None, last.to_u64()] })
+}
+
+@derive(Copy, Eq, Show) enum Age { Fits, Newer, Unsure }
+
+/// Whether a world was last saved by a newer game than the instance has. A world from before 1.9 does not say.
+fn age_of(world: str, game: str) -> Age {
+    if world.trim().is_empty() || world == game { return .Fits }
+    if edition(world) is .Some(a) && edition(game) is .Some(b) {
+        // The weekly names ended before 26.1. Against 1.x only a table of Mojang could order them.
+        if a.weekly != b.weekly { return if !a.weekly && a.parts[0] >= 26 { .Newer } else if !b.weekly && b.parts[0] >= 26 { .Fits } else { .Unsure } }
+        for i in 0..a.parts.len() { if a.parts[i] != b.parts[i] { return if a.parts[i] > b.parts[i] { .Newer } else { .Fits } } }
+        return .Fits
+    }
+    .Unsure
+}
+
+/// The game opens a world by itself since 23w14a, a snapshot of 1.20. An older one ignores the wish.
+fn joins_worlds(game: str) -> bool {
+    let .Some(e) = edition(game) else { return false }
+    if e.weekly { e.parts[0] > 23 || (e.parts[0] == 23 && e.parts[1] >= 14) } else { e.parts[0] >= 26 || (e.parts[0] == 1 && e.parts[1] >= 20) }
+}
+
+// Texts.
+
+/// A name out of a file of the game: no color codes, no control characters, not endless.
+fn place_name(name: str, or: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    let code = false
+    for c in std.text.chars(name) {
+        if n == PLACE_LETTERS {
+            out.push("…")
+            break
+        }
+        if code || c == 0xa7 {
+            code = !code
+            continue
+        }
+        out.push_scalar(if c < 32 || (c >= 127 && c < 160) { 32 } else { c })
+        n += 1
+    }
+    if out.trim().is_empty() { or.clone() } else { out }
+}
+
+fn mode_text(lang: clot.Lang, m: clot.Mode) -> str {
+    match m {
+        .Survival => both(lang, "Survival", "Przetrwanie")
+        .Creative => both(lang, "Creative", "Kreatywny")
+        .Adventure => both(lang, "Adventure", "Przygodowy")
+        .Spectator => both(lang, "Spectator", "Obserwator")
+        .Hardcore => "Hardcore"
+    }
+}
+
+/// Empty for a size nobody counted.
+fn size_text(lang: clot.Lang, bytes: u64) -> str {
+    if bytes == 0 { return "" }
+    if bytes < 1_000_000 { return "${(bytes + 999) / 1000} kB" }
+    if bytes < 999_500_000 { return "${(bytes + 500_000) / 1_000_000} MB" }
+    let tenths = (bytes + 50_000_000) / 100_000_000
+    "${tenths / 10}${both(lang, ".", ",")}${tenths % 10} GB"
+}
+
+priv fn world_facts(s: State, x: clot.World) -> str {
+    let when = if x.last_played_ms == 0 { both(s.lang, "not played yet", "jeszcze nie grany") } else { ago(s.lang, x.last_played_ms, s.unix_ms) }
+    let version = place_name(x.version, "")
+    if version.is_empty() { "${mode_text(s.lang, x.mode)}, $when" } else { "${mode_text(s.lang, x.mode)}, $version, $when" }
+}
+
+priv fn age_text(lang: clot.Lang, age: Age) -> str {
+    match age {
+        .Fits => ""
+        .Newer => both(lang, "From a newer game, can be damaged here.", "Z nowszej gry, grozi uszkodzeniem.")
+        .Unsure => both(lang, "Maybe from a newer game, can be damaged.", "Może z nowszej gry, grozi uszkodzeniem.")
+    }
+}
+
+/// The question before such a world opens. A version too long for the two lines of the row is left out.
+priv fn open_text(lang: clot.Lang, age: Age, version: str, game: str) -> str {
+    let from = place_name(version, "")
+    if from.is_empty() || from.len() > 24 { return age_text(lang, age) }
+    both(lang, "Saved in $from, this is $game. It can be damaged.", "Zapisany w $from, tu jest $game. Może się uszkodzić.")
+}
+
+// Drawing.
+
+fn State.game_of(s: State, id: str) -> str { if s.find(id) is .Some(i) { s.instances[i].version.clone() } else { "" } }
+
+/// Height of a row with the gap under it. Every row has room for the warning when one needs it.
+priv fn State.world_h(s: State) -> f32 {
+    let game = s.game_of(s.places.of)
+    PLACE_GAP + if s.places.worlds.any(|x| age_of(x.version, game) != .Fits) { 82.0 } else { 64.0 }
+}
+
+/// One line about why the buttons are not there.
+priv fn place_note(mut v: ui.View<Msg>, p: Paint, t: str, w: f32) {
+    para(mut v, "note", t, 14.0, p.ink, w)
+    v.spacer("note_gap", .Fill, .Fixed(12.0))
+}
+
+fn worlds_page(s: State, p: Paint, i: clot.Instance, w: f32, h: f32, mut v: ui.View<Msg>) {
+    page_box(s, p, h, mut v) { mut v => worlds_list(s, p, i, w - PAGE_BAR, mut v) }
+}
+
+priv fn worlds_list(s: State, p: Paint, i: clot.Instance, wide: f32, mut v: ui.View<Msg>) {
+    let l = s.places
+    if l.of != i.id || l.worlds_state == .Loading {
+        para(mut v, "none", both(s.lang, "Reading the worlds.", "Odczytywanie światów."), 15.0, p.dim, wide)
+    } else if l.worlds_state == .Failed {
+        mishap(mut v, p, both(s.lang, "Clot could not read the worlds.", "Nie udało się odczytać światów."), if l.worlds_why is .Some(f) { f.detail } else { "" }, wide, .Some((word(s.lang, .Retry), .Places(.Again))))
+    } else if l.worlds.is_empty() {
+        para(mut v, "none", both(s.lang, "No worlds yet. Press Play and create one in the game.", "Nie ma jeszcze światów. Naciśnij Graj i utwórz świat w grze."), 15.0, p.ink, wide)
+    } else {
+        let busy = s.places_busy(i.id)
+        let joins = joins_worlds(i.version)
+        if busy is .Some(t) { place_note(mut v, p, if s.is_live(i.id) { both(s.lang, "The game is running. Worlds can be opened and moved to the trash once it ends.", "Gra działa. Światy otworzysz i przeniesiesz do kosza, gdy się skończy.") } else { t }, wide) } else if !joins {
+            place_note(mut v, p, both(s.lang, "Minecraft ${i.version} does not open a world by itself. Press Play and choose it in the game.", "Minecraft ${i.version} nie otwiera świata od razu. Naciśnij Graj i wybierz go w grze."), wide)
+        }
+        let tall = s.world_h()
+        v.col("list", ui.Box { h: .Hug }) { mut v =>
+            let at = near(s, PLACE_GAP, l.worlds.len(), tall)
+            room(mut v, "before", at.0, tall)
+            for k in at.0..at.1 { world_row(s, p, i, l.worlds[k], "r$k", busy is .None, joins, wide, tall, mut v) }
+            room(mut v, "after", l.worlds.len() - at.1, tall)
+        }
+    }
+}
+
+/// The game can start now.
+priv fn State.can_join(s: State, id: str) -> bool { !s.asking() && !s.is_live(id) && s.play_problem(id) is .None }
+
+/// Width of a button with pixel letters of size 20.
+priv fn world_row(s: State, p: Paint, i: clot.Instance, x: clot.World, key: str, free: bool, joins: bool, w: f32, tall: f32, mut v: ui.View<Msg>) {
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(tall) }) { mut v =>
+        let st = plain(mut v, p.panel)
+        v.row("in", ui.Box { style: st, w: .Fixed(w), h: .Fixed(tall - PLACE_GAP), align: .Center, pad: pads(8.0, 0.0, 8.0, 0.0) }) { mut v => world_in(s, p, i, x, free, joins, w, mut v) }
+    }
+}
+
+priv fn world_in(s: State, p: Paint, i: clot.Instance, x: clot.World, free: bool, joins: bool, w: f32, mut v: ui.View<Msg>) {
+    let name = place_name(x.name, x.dir)
+    let age = age_of(x.version, i.version)
+    let going = s.places.dropping == x.dir
+    let ask_drop = free && s.places.sure == .Drop(x.dir.clone())
+    let ask_open = free && joins && s.places.sure == .Open(x.dir.clone())
+    let play_l = word(s.lang, .Play)
+    let trash_l = both(s.lang, "To trash", "Do kosza")
+    // The width of the buttons is the same while the row asks, so nothing moves under the finger.
+    let side = if !free { 0.0 } else { button_w(mut v, trash_l) + if joins { button_w(mut v, play_l) + PLACE_GAP } else { 0.0 } }
+    world_icon(s, i.id, x.dir, p, mut v)
+    let yes = if ask_drop { word(s.lang, .MoveToTrash) } else if ask_open { both(s.lang, "Open anyway", "Otwórz mimo to") } else { "" }
+    let more = if yes.is_empty() { 96.0 } else { button_w(mut v, yes) + PLACE_GAP }
+    let left = w - 8.0 - WORLD_ICON - 12.0 - 8.0 - side - more - 12.0
+    v.col("words", ui.Box { w: .Fixed(left), h: .Hug }) { mut v =>
+        world_title(mut v, p, name, if name == x.dir || !yes.is_empty() { "" } else { x.dir }, left)
+        let line = if ask_drop { both(s.lang, "Move this world to the trash?", "Przenieść ten świat do kosza?") } else if ask_open { open_text(s.lang, age, x.version, i.version) } else if going { word(s.lang, .Trashing) } else { world_facts(s, x) }
+        let st = ink(mut v, ONEST, 14.0, if yes.is_empty() { p.dim } else { p.ink })
+        if ask_open { para(mut v, "facts", line, 14.0, p.ink, left) } else { v.text_box("facts", line, .Fixed(left), .Fixed(20.0), st) }
+        if age != .Fits && yes.is_empty() {
+            let st = ink(mut v, ONEST, 13.0, p.warn)
+            v.text_box("age", age_text(s.lang, age), .Fixed(left), .Fixed(18.0), st)
+        }
+    }
+    v.space()
+    if yes.is_empty() {
+        let st = v.style(ui.Style { font: ui.Font.sized(14.0, ONEST), color: .Some(p.ink), text_align: .Some(.Right) })
+        v.text_box("size", size_text(s.lang, x.size), .Fixed(80.0), .Fixed(20.0), st)
+        if free && !going { v.spacer("sg", .Fixed(16.0), .Fill) }
+    }
+    if free && !going {
+        v.row("do", ui.Box { w: .Hug, h: .Hug, gap: PLACE_GAP, align: .Center }) { mut v =>
+            if !yes.is_empty() {
+                // The button that was pressed becomes the harmless one, and keeps the keyboard.
+                let no = if ask_drop { word(s.lang, .Keep) } else { word(s.lang, .Cancel) }
+                if ask_drop { alarm_button(mut v, p, "yes", yes, 36.0, .Places(.Drop(x.dir.clone()))) } else { button(mut v, p, "yes", yes, 36.0, if s.can_join(i.id) { .Raised } else { .Off }, .Join { id: i.id.clone(), to: .World(x.dir.clone()) }) }
+                v.describe(if ask_drop || s.can_join(i.id) { 0 } else { ui.DISABLED }, "$yes: $name")
+                let gap = side - button_w(mut v, no) - PLACE_GAP
+                if gap > 0.0 { v.spacer("gap", .Fixed(gap), .Fixed(36.0)) }
+                button(mut v, p, if ask_drop { "drop" } else { "play" }, no, 36.0, .Raised, .Places(.Sure(.Nothing)))
+                v.describe(0, "$no: $name")
+            } else {
+                if joins {
+                    button(mut v, p, "play", play_l, 36.0, if s.can_join(i.id) { .Raised } else { .Off }, if age == .Fits { .Join { id: i.id.clone(), to: .World(x.dir.clone()) } } else { .Places(.Sure(.Open(x.dir.clone()))) })
+                    v.describe(if s.can_join(i.id) { 0 } else { ui.DISABLED }, "$play_l: $name")
+                }
+                button(mut v, p, "drop", trash_l, 36.0, .Raised, .Places(.Sure(.Drop(x.dir.clone()))))
+                v.describe(0, "$trash_l: $name")
+            }
+        }
+    }
+}
+
+priv fn world_icon(s: State, id: str, dir: str, p: Paint, mut v: ui.View<Msg>) {
+    let image = s.icon(.World { id: id.clone(), dir: dir.clone() }, WORLD_ICON)
+    let st = plain(mut v, if image.is_none() { rgb(0x7bb04f) } else { p.panel })
+    v.col("icon", ui.Box { style: st, w: .Fixed(WORLD_ICON), h: .Fixed(WORLD_ICON) }) { mut v =>
+        if !image.is_none() { v.image("i", ui.Size { w: WORLD_ICON, h: WORLD_ICON }, image) }
+    }
+    v.decorative()
+    v.spacer("ig", .Fixed(12.0), .Fill)
+}
+
+/// The name of a world, and its folder when that one says something else.
+priv fn world_title(mut v: ui.View<Msg>, p: Paint, name: str, dir: str, w: f32) {
+    v.row("title", ui.Box { w: .Fixed(w), h: .Fixed(22.0), gap: 8.0 }) { mut v =>
+        let long = std.num.min(name_width(mut v, name, ONEST_BOLD, 16.0), w)
+        name_box(mut v, "name", name, ONEST_BOLD, 16.0, long, 22.0, p.ink)
+        if !dir.is_empty() && w - long > 90.0 { name_box(mut v, "dir", "folder ${place_name(dir, "")}", ONEST, 14.0, w - long - 8.0, 21.0, p.dim) }
+    }
+}
+
+const SERVER_H: f32 = 72.0
+
+fn servers_page(s: State, p: Paint, i: clot.Instance, w: f32, h: f32, mut v: ui.View<Msg>) {
+    page_box(s, p, h, mut v) { mut v => servers_list(s, p, i, w - PAGE_BAR, mut v) }
+}
+
+priv fn servers_list(s: State, p: Paint, i: clot.Instance, wide: f32, mut v: ui.View<Msg>) {
+    let l = s.places
+    let busy = s.places_busy(i.id)
+    let why = if s.is_live(i.id) { both(s.lang, "The game is running and saves its own list. Change the servers once it ends.", "Gra działa i zapisuje własną listę. Zmień serwery, gdy się skończy.") } else if busy is .Some(b) { b.clone() } else { "" }
+    if l.of == i.id && l.form is .Some(f) {
+        if !why.is_empty() { place_note(mut v, p, why, wide) }
+        server_form(s, p, f, wide, mut v)
+    } else if l.of != i.id || l.servers_state == .Loading {
+        para(mut v, "none", both(s.lang, "Reading the servers.", "Odczytywanie serwerów."), 15.0, p.dim, wide)
+    } else if l.servers_state == .Failed {
+        mishap(mut v, p, both(s.lang, "Clot could not read the servers.", "Nie udało się odczytać serwerów."), if l.servers_why is .Some(f) { f.detail } else { "" }, wide, .Some((word(s.lang, .Retry), .Places(.Again))))
+    } else {
+        if !why.is_empty() { place_note(mut v, p, why, wide) }
+        if l.servers.is_empty() {
+            para(mut v, "none", both(s.lang, "No servers yet.", "Nie ma jeszcze serwerów."), 15.0, p.ink, wide)
+            v.spacer("none_gap", .Fill, .Fixed(12.0))
+        }
+        if busy is .None && l.servers.len() < SERVER_MOST {
+            button(mut v, p, "add", both(s.lang, "Add a server", "Dodaj serwer"), 36.0, .Raised, .Places(.Add))
+            v.spacer("add_gap", .Fill, .Fixed(12.0))
+        }
+        v.col("list", ui.Box { h: .Hug }) { mut v =>
+            let at = near(s, 58.0, l.servers.len(), SERVER_H)
+            room(mut v, "before", at.0, SERVER_H)
+            for k in at.0..at.1 { server_row(s, p, i.id, k, busy is .None, wide, mut v) }
+            room(mut v, "after", l.servers.len() - at.1, SERVER_H)
+        }
+    }
+}
+
+priv fn server_row(s: State, p: Paint, id: str, k: u64, free: bool, w: f32, mut v: ui.View<Msg>) {
+    v.col("r$k", ui.Box { w: .Fixed(w), h: .Fixed(SERVER_H) }) { mut v =>
+        let st = plain(mut v, p.panel)
+        v.row("in", ui.Box { style: st, w: .Fixed(w), h: .Fixed(SERVER_H - PLACE_GAP), align: .Center, pad: pads(8.0, 0.0, 8.0, 0.0) }) { mut v => server_in(s, p, id, k, free, w, mut v) }
+    }
+}
+
+priv fn server_in(s: State, p: Paint, id: str, k: u64, free: bool, w: f32, mut v: ui.View<Msg>) {
+    let x = s.places.servers[k].clone()
+    let name = place_name(x.name, x.address)
+    let sure = free && s.places.sure == .Remove { at: k, was: x.clone() }
+    let join_l = both(s.lang, "Join", "Dołącz")
+    let edit_l = both(s.lang, "Edit", "Edytuj")
+    let drop_l = word(s.lang, .Remove)
+    let keep_l = word(s.lang, .Keep)
+    let many = s.places.servers.len() > 1
+    let side = if !free { 0.0 } else { button_w(mut v, join_l) + button_w(mut v, edit_l) + button_w(mut v, drop_l) + PLACE_GAP * 2.0 + if many { (36.0 + PLACE_GAP) * 2.0 } else { 0.0 } }
+    let left = w - 16.0 - 4.0 - side - 12.0 - if sure { button_w(mut v, drop_l) + PLACE_GAP } else { 0.0 }
+    v.spacer("lg", .Fixed(4.0), .Fill)
+    v.col("words", ui.Box { w: .Fixed(left), h: .Hug }) { mut v =>
+        name_box(mut v, "name", name, ONEST_BOLD, 16.0, left, 22.0, p.ink)
+        if sure { text(mut v, "ask", both(s.lang, "Remove this server from the list?", "Usunąć ten serwer z listy?"), 14.0, p.ink) } else { name_box(mut v, "address", place_name(x.address, ""), ONEST, 14.0, left, 20.0, p.dim) }
+    }
+    v.space()
+    if free {
+        v.row("do", ui.Box { w: .Hug, h: .Hug, gap: PLACE_GAP, align: .Center }) { mut v =>
+            if sure {
+                alarm_button(mut v, p, "yes", drop_l, 36.0, .Places(.Remove))
+                v.describe(0, "$drop_l: $name")
+                // The button under the pointer is the harmless one now. The next server moves up at once,
+                // so "yes" stands where none of its buttons will: a second click hits nothing.
+                let gap = side - button_w(mut v, keep_l) - PLACE_GAP
+                if gap > 0.0 { v.spacer("gap", .Fixed(gap), .Fixed(36.0)) }
+                button(mut v, p, "drop", keep_l, 36.0, .Raised, .Places(.Sure(.Nothing)))
+                v.describe(0, "$keep_l: $name")
+            } else {
+                button(mut v, p, "join", join_l, 36.0, if s.can_join(id) { .Raised } else { .Off }, .Join { id: id.clone(), to: .Server(x.address.clone()) })
+                v.describe(if s.can_join(id) { 0 } else { ui.DISABLED }, "$join_l: $name")
+                button(mut v, p, "edit", edit_l, 36.0, .Raised, .Places(.Edit(k)))
+                v.describe(0, "$edit_l: $name")
+                if many {
+                    let up = if k > 0 { Look.Raised } else { Look.Off }
+                    let down = if k + 1 < s.places.servers.len() { Look.Raised } else { Look.Off }
+                    sign(mut v, p, "up", "${both(s.lang, "Move up", "Przesuń w górę")}: $name", 36.0, up, .Up, .Places(.Move { at: k, down: false }))
+                    sign(mut v, p, "down", "${both(s.lang, "Move down", "Przesuń w dół")}: $name", 36.0, down, .Down, .Places(.Move { at: k, down: true }))
+                }
+                button(mut v, p, "drop", drop_l, 36.0, .Raised, .Places(.Sure(.Remove { at: k, was: x.clone() })))
+                v.describe(0, "$drop_l: $name")
+            }
+        }
+    }
+}
+
+
+/// The fields stand side by side, so the buttons show without scrolling in the smallest window.
+priv fn server_form(s: State, p: Paint, f: ServerForm, w: f32, mut v: ui.View<Msg>) {
+    let one = (w - 16.0) / 2.0
+    v.row("fields", ui.Box { h: .Hug, gap: 16.0 }) { mut v =>
+        v.col("a", ui.Box { w: .Fixed(one), h: .Hug }) { mut v =>
+            let bad = if f.tried { f.name_bad(s.lang) } else { Option<str>.None }
+            place_field(mut v, p, "name", word(s.lang, .Name), f.name, bad, both(s.lang, "Left empty, it becomes $SERVER_NAME.", "Bez nazwy będzie to $SERVER_NAME."), one) { move t => .Name(t) }
+        }
+        v.col("b", ui.Box { w: .Fixed(one), h: .Hug }) { mut v =>
+            let bad = if f.tried { f.address_bad(s.lang) } else { Option<str>.None }
+            place_field(mut v, p, "address", both(s.lang, "Address", "Adres"), f.address, bad, both(s.lang, "For example play.example.com:25565.", "Na przykład play.example.com:25565."), one) { move t => .Address(t) }
+        }
+    }
+    v.row("do", ui.Box { gap: PLACE_GAP, align: .Center }) { mut v =>
+        if f.sent { button(mut v, p, "save", word(s.lang, .Saving), 36.0, .Off, .Ignore) } else {
+            button(mut v, p, "save", both(s.lang, "Save", "Zapisz"), 36.0, if s.servers_free() { .Raised } else { .Off }, .Places(.Save))
+            button(mut v, p, "leave", word(s.lang, .Cancel), 36.0, .Raised, .Places(.Leave))
+        }
+    }
+    v.spacer("gap", .Fill, .Fixed(16.0))
+    if s.places.servers_state == .Failed {
+        mishap(mut v, p, both(s.lang, "Clot could not read the servers.", "Nie udało się odczytać serwerów."), if s.places.servers_why is .Some(x) { x.detail } else { "" }, w, .Some((word(s.lang, .Retry), .Places(.Again))))
+    } else if f.why is .Some(x) {
+        mishap(mut v, p, both(s.lang, "Clot could not save the servers. ${fault_text(s.lang, x.kind)}", "Nie udało się zapisać serwerów. ${fault_text(s.lang, x.kind)}"), x.detail, w, .None)
+    }
+}
+
+/// A field with its label above and, under it, what is wrong with it or a hint in the same room.
+priv fn place_field(mut v: ui.View<Msg>, p: Paint, key: str, label: str, value: str, bad: Option<str>, hint: str, w: f32, send: |move str| -> PlacesMsg) {
+    v.col("${key}_l", ui.Box { h: .Fixed(24.0) }) { mut v => text(mut v, "t", label, 15.0, p.ink) }
+    entry(mut v, p, key, label, value, 44.0, .Places(.Save), |move t| .Places(send(t)))
+    v.row("${key}_u", ui.Box { w: .Fixed(w), h: .Fixed(52.0), gap: 8.0, pad: pads(0.0, 6.0, 0.0, 0.0) }) { mut v =>
+        if bad is .Some(t) {
+            alarm_sign(mut v, p, 18.0)
+            para(mut v, "bad", t, 14.0, p.ink, w - 26.0)
+        } else { text(mut v, "hint", hint, 14.0, p.dim) }
+    }
+}
+
+/// "Continue: <world>" beside the button that opens the chosen instance. Left out while the last
+/// world is unknown, cannot be opened right now, or needs a question first.
+fn continue_button(s: State, p: Paint, i: clot.Instance, row: f32, low: bool, mut v: ui.View<Msg>) {
+    if s.places.of != i.id || s.places.worlds_state != .Ready || !joins_worlds(i.version) || !s.can_join(i.id) || s.places_busy(i.id) is .Some(_) { return }
+    let .Some(x) = s.places.worlds.get_cloned(0) else { return }
+    if x.last_played_ms == 0 || x.dir == s.places.dropping || age_of(x.version, i.version) != .Fits { return }
+    let name = place_name(x.name, x.dir)
+    let label = both(s.lang, "Continue:", "Kontynuuj:")
+    let taken = button_w(mut v, word(s.lang, .Open)) + 10.0 + if low { v.measure_text(word(s.lang, .Play), ui.Font.sized(16.0, ONEST_BOLD)) + 72.0 + 10.0 } else { 0.0 }
+    let left = row - taken - button_w(mut v, label) - 8.0
+    let long = name_width(mut v, name, ONEST_BOLD, 14.0)
+    if left < std.num.min(long, 60.0) { return }
+    let id = v.scope_id().child("continue")
+    let st = shape(mut v, p, id, p.up, p.hi, .Capsule)
+    v.row("continue", ui.Box { style: st, w: .Hug, h: .Fixed(38.0), align: .Center, gap: 8.0, pad: pads(BUTTON_SIDE, 0.0, BUTTON_SIDE, 0.0) }) { mut v =>
+        v.on_click(.Join { id: i.id.clone(), to: .World(x.dir.clone()) })
+        bold(mut v, "l", label, 14.0, p.ink)
+        name_box(mut v, "name", name, ONEST_BOLD, 14.0, std.num.min(long, left), 20.0, p.ink)
+    }
+    v.describe(0, "$label $name")
+    ring(mut v)
+}

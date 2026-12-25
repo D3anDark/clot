@@ -1,0 +1,489 @@
+namespace clot.screens
+
+/// The menu on the left and the bar with the signs of the window.
+const NAV_W: f32 = 204.0
+const TOP_H: f32 = 52.0
+
+/// Draws the state. Reads nothing else and changes nothing.
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = Paint { focus: s.focus, ..paint(s.night) }
+    let root = plain(mut v, p.bg)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box { h: .Fill, pad: pads(NAV_W, 0.0, 0.0, 0.0) }) { mut v =>
+            top(s, p, mut v)
+            v.col("body", ui.Box { h: .Fixed(s.body_h()) }) { mut v =>
+                v.col("place", ui.Box { h: .Fill, pad: pads(4.0, 0.0, 4.0, 0.0) }) { mut v =>
+                    v.col("chamber", ui.Box { h: .Fill }) { mut v => screen(s, p, mut v) }
+                }
+            }
+            if s.trouble is .Some(t) { trouble_strip(s, p, t, mut v) }
+            if s.task_h() > 0.0 { task_bar(s, p, s.preparing() ?? "", mut v) }
+        }
+        nav(s, p, mut v)
+        if s.framed && !s.filled {
+            let frame = v.style(ui.Style { border: .Some(p.edge), border_w: 1.0, corners: .Sharp })
+            v.col("frame", ui.Box { h: .Fill, style: frame }) { mut _v => }
+            v.decorative()
+        }
+    }
+}
+
+priv fn screen(s: State, p: Paint, mut v: ui.View<Msg>) {
+    match s.screen {
+        .Home => library(s, p, mut v),
+        .Instance => if s.find(s.selected) is .Some(n) { open_chamber(s, p, s.instances[n], s.body_h(), mut v) },
+        .New => new_form(s, p, mut v),
+        .Import => import_page(s, p, mut v),
+        .Find => finder_page(s, p, mut v),
+        .Settings => common_page(s, p, mut v),
+        .Account => account_form(s, p, mut v),
+    }
+}
+
+// The menu and the title bar.
+
+priv fn nav(s: State, p: Paint, mut v: ui.View<Msg>) {
+    let side = plain(mut v, p.side)
+    v.col("nav", ui.Box { w: .Fixed(NAV_W), h: .Fill, style: side, gap: 2.0, pad: pads(10.0, 12.0, 11.0, 12.0) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: LONG }, fill: p.edge, pin_x: .End })
+        v.row("brand", ui.Box { h: .Fixed(40.0), align: .Center, gap: 10.0, pad: pads(11.0, 0.0, 0.0, 0.0) }) { mut v =>
+            v.col("logo", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+                art(mut v, 0.0, 0.0, 1.75, LOGO, [(104u8, rgb(0xf0455c)), (114u8, rgb(ACCENT)), (100u8, rgb(0xa3142b)), (103u8, rgb(0xc3ccd8)), (115u8, rgb(0x7d889a))])
+            }
+            v.decorative()
+            bold(mut v, "n", "Clot", 18.0, p.ink)
+            if s.framed { v.on_drag(|e| if e.kind is .Start { .Some(.Frame(1)) } else { .None }) }
+        }
+        v.spacer("a", .Fill, .Fixed(10.0))
+        let packs = s.screen == .Find && s.finder.instance.is_empty()
+        let library = s.screen == .Home || s.screen == .Instance || (s.screen == .Find && !packs)
+        nav_item(mut v, p, "home", both(s.lang, "Library", "Biblioteka"), .Library, library, .Go(.Home))
+        nav_item(mut v, p, "find", both(s.lang, "Browse", "Przeglądaj"), .Find, packs, .Finder(.Packs))
+        nav_item(mut v, p, "new", word(s.lang, .NewInstance), .Add, s.screen == .New || s.screen == .Import, .Go(.New))
+        nav_item(mut v, p, "common", word(s.lang, .CommonSettings), .Settings, s.screen == .Settings, .Go(.Settings))
+        v.space()
+        nav_item(mut v, p, "theme", word(s.lang, if s.night { .ToDay } else { .ToNight }), if s.night { .Sun } else { .Moon }, false, .Theme)
+        let who = if s.names.is_empty() { word(s.lang, if s.load == .Ready { .ChooseName } else { .Account }) } else { "${s.names[0]}, ${word(s.lang, .Offline)}" }
+        account_item(s, p, who, mut v)
+    }
+}
+
+priv fn nav_item(mut v: ui.View<Msg>, p: Paint, key: str, label: str, g: Glyph, on: bool, move msg: Msg) {
+    let st = block(mut v, p, v.scope_id().child(key), if on { p.up } else { p.side }, p.up)
+    v.row(key, ui.Box { style: st, h: .Fixed(38.0), align: .Center, gap: 11.0, pad: pads(11.0, 0.0, 8.0, 0.0) }) { mut v =>
+        v.on_click(msg)
+        v.describe(if on { ui.SELECTED } else { 0 }, label)
+        glyph(mut v, "g", g, 18.0, if on { p.ink } else { p.dim })
+        name_box(mut v, "l", label, if on { ONEST_BOLD } else { ONEST }, 14.0, NAV_W - 69.0, 20.0, p.ink)
+    }
+    ring(mut v)
+}
+
+/// Who plays, at the end of the menu.
+priv fn account_item(s: State, p: Paint, who: str, mut v: ui.View<Msg>) {
+    let on = s.screen == .Account
+    let st = block(mut v, p, v.scope_id().child("account"), if on { p.up } else { p.side }, p.up)
+    v.row("account", ui.Box { style: st, h: .Fixed(50.0), align: .Center, gap: 10.0, pad: pads(6.0, 0.0, 8.0, 0.0) }) { mut v =>
+        v.on_click(.Go(.Account))
+        v.describe(if on { ui.SELECTED } else { 0 }, who)
+        let face = v.style(ui.Style { bg: .Some(p.hi), corners: .Circle })
+        v.col("face", ui.Box { style: face, w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v =>
+            let first = if s.names.is_empty() { "?" } else { std.text.upper(s.names[0][0..s.names[0].floor_char_boundary(1)]) }
+            bold(mut v, "l", first, 13.0, p.ink)
+        }
+        if s.names.is_empty() { name_box(mut v, "l", who, ONEST, 14.0, NAV_W - 79.0, 20.0, p.ink) } else {
+            v.col("words", ui.Box { justify: .Center }) { mut v =>
+                name_box(mut v, "l", s.names[0], ONEST_BOLD, 14.0, NAV_W - 79.0, 19.0, p.ink)
+                text(mut v, "how", word(s.lang, .Offline), 12.0, p.dim)
+            }
+        }
+    }
+    ring(mut v)
+}
+
+priv fn top(s: State, p: Paint, mut v: ui.View<Msg>) {
+    v.stack("top", ui.Box { h: .Fixed(TOP_H) }) { mut v =>
+        v.col("drag", ui.Box { h: .Fill }) { mut v =>
+            v.decorative()
+            if s.framed { v.on_drag(|e| if e.kind is .Start { .Some(.Frame(1)) } else { .None }) }
+        }
+        if !s.framed && s.screen != .Instance { return }
+        v.row("bar", ui.Box { h: .Fill, align: .Center, pad: pads(24.0, 0.0, 12.0, 0.0) }) { mut v =>
+            if s.screen == .Instance { push_button(mut v, p, "back", both(s.lang, "Library", "Biblioteka"), 34.0, .Raised, .Back, .Go(.Home)) }
+            v.space()
+            if !s.framed { return }
+            v.row("window", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                sign(mut v, p, "min", word(s.lang, .Minimize), 32.0, .Bare, .Minimize, .Frame(2))
+                sign(mut v, p, "max", word(s.lang, if s.filled { .Restore } else { .Maximize }), 32.0, .Bare, if s.filled { .Restore } else { .Maximize }, .Frame(3))
+                sign(mut v, p, "shut", word(s.lang, .CloseWindow), 32.0, .Bare, .Close, .Shut)
+            }
+        }
+    }
+}
+
+/// The block of ground with the clot on top, from the app icon.
+const LOGO: [str; 16] = [
+    ".......hh......."
+    ".....hhhhhh....."
+    "...hhhhhhhhhh..."
+    ".hhhhhhhhhhhhhh."
+    "rrhhhhhhhhhhhhdd"
+    "rrrrhhhhhhhhdddd"
+    "rrrrrrhhhhdddddd"
+    "rrrrrrrhhddddddd"
+    "rrgrrrrrddddsddd"
+    "rrggrrrrdddsssdd"
+    "ggggrgrrddssssds"
+    "gggggggrdsssssss"
+    ".gggggggsssssss."
+    "...gggggsssss..."
+    ".....gggsss....."
+    ".......gs......."
+]
+
+/// Pixels drawn from letters. Equal neighbors in a row join into one mark.
+priv fn art(mut v: ui.View<Msg>, x: f32, y: f32, cell: f32, rows: [str], inks: [(u8, ui.Color)]) {
+    for j in 0..rows.len() {
+        let i: u64 = 0
+        while i < rows[j].len() {
+            let from = i
+            let letter = rows[j].byte(i)
+            while i < rows[j].len() && rows[j].byte(i) == letter { i += 1 }
+            if inks.find_index(|k| k.0 == letter) is .Some(k) {
+                mark(mut v, x + from.to_f32() * cell, y + j.to_f32() * cell, (i - from).to_f32() * cell, cell, inks[k].1)
+            }
+        }
+    }
+}
+
+// An instance.
+
+/// The round button of a card.
+fn row_button(s: State, p: Paint, i: clot.Instance, mut v: ui.View<Msg>) {
+    let play = "${word(s.lang, .Play)}: ${i.name}"
+    if s.is_stopping(i.id) {
+        sign(mut v, p, "go", "${word(s.lang, .Stopping)}: ${i.name}", 36.0, .Off, .Stop, .Ignore)
+    } else if s.is_live(i.id) {
+        sign(mut v, p, "go", "${word(s.lang, .Stop)}: ${i.name}", 36.0, .Main, .Stop, .Stop(i.id.clone()))
+    } else if s.play_problem(i.id) is .Some(_) {
+        sign(mut v, p, "go", play, 36.0, .Off, .Play, .Ignore)
+    } else {
+        sign(mut v, p, "go", play, 36.0, .Raised, .Play, .Play(i.id.clone()))
+    }
+}
+
+fn step_text(s: State) -> str {
+    if s.canceled { return word(s.lang, .Canceling) }
+    let .Some(g) = s.progress else { return word(s.lang, .Queued) }
+    let what = word(s.lang, match g.step { .Metadata => .StepMetadata, .Libraries => .StepLibraries, .Assets => .StepAssets, .Java => .StepJava, .Starting => .StepStarting, .Mods => .StepMods })
+    if g.total > 1 { "$what, ${files(s.lang, g.done, g.total)}" } else { what }
+}
+
+fn bar(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let part_done = if s.progress is .Some(g) { if g.total > 0 { std.num.min(1.0, g.done.to_f32() / g.total.to_f32()) } else { 0.0 } } else { 0.0 }
+    let rail = v.style(ui.Style { bg: .Some(p.hi), corners: .Capsule, clip_children: true })
+    let fill = v.style(ui.Style { bg: .Some(rgb(ACCENT)), corners: .Capsule })
+    v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(6.0), style: rail }) { mut v =>
+        if part_done > 0.0 { v.col("done", ui.Box { w: .Fixed(std.num.max(w * part_done, 6.0)), h: .Fill, style: fill }) { mut _v => } }
+    }
+}
+
+/// What the preparation does now, how far it is, and Cancel.
+fn preparing(s: State, p: Paint, c: ui.Color, mut v: ui.View<Msg>) {
+    v.row("task", ui.Box { w: .Hug, h: .Fixed(46.0), gap: 14.0, align: .Center }) { mut v =>
+        v.col("how", ui.Box { w: .Fixed(300.0), gap: 8.0 }) { mut v =>
+            let st = v.style(ui.Style { font: ui.Font.sized(14.0, ONEST), color: .Some(c), text_align: .Some(.Right) })
+            v.text_box("step", step_text(s), .Fixed(300.0), .Fixed(20.0), st)
+            bar(s, p, 300.0, mut v)
+            v.describe(0, step_text(s))
+        }
+        if !s.canceled { button(mut v, p, "cancel", word(s.lang, .Cancel), 36.0, .Raised, .Cancel) }
+    }
+}
+
+/// A name on one line: a smaller size first, then an ellipsis.
+fn title(mut v: ui.View<Msg>, name: str, w: f32, c: ui.Color) {
+    let size: f32 = 28.0
+    while size > 22.0 && name_width(mut v, name, ONEST_BOLD, size) > w { size -= 2.0 }
+    name_box(mut v, "title", name, ONEST_BOLD, size, w, 36.0, c)
+}
+
+/// What a live game does, inside a line.
+priv fn doing(s: State, i: clot.Instance) -> str { if s.is_stopping(i.id) { std.text.lower(word(s.lang, .Stopping)) } else { word(s.lang, .Running) } }
+
+fn facts(s: State, i: clot.Instance) -> str {
+    let when = if s.is_live(i.id) { doing(s, i) } else { ago(s.lang, i.last_played_ms, s.unix_ms) }
+    let time = hours(i.played_s)
+    if time.is_empty() { "${i.version}, $when" } else { "${i.version}, $time, $when" }
+}
+
+fn play_button(s: State, p: Paint, i: clot.Instance, mut v: ui.View<Msg>) {
+    if s.is_stopping(i.id) {
+        push_button(mut v, p, "play", word(s.lang, .Stopping), 46.0, .Off, .None, .Ignore)
+    } else if s.is_live(i.id) {
+        push_button(mut v, p, "play", word(s.lang, .Stop), 46.0, .Raised, .Stop, .Stop(i.id.clone()))
+    } else if s.asking() && s.screen == .Instance {
+        push_button(mut v, p, "play", word(s.lang, .Play), 46.0, .Off, .Play, .Ignore)
+    } else if s.play_problem(i.id) is .Some(_) {
+        let mine = s.preparing() == .Some(i.id.clone())
+        push_button(mut v, p, "play", word(s.lang, if mine { .Preparing } else { .Play }), 46.0, .Off, if mine { .None } else { .Play }, .Ignore)
+    } else {
+        push_button(mut v, p, "play", word(s.lang, .Play), 46.0, .Play, .Play, .Play(i.id.clone()))
+    }
+}
+
+/// The picture over the tabs of an instance.
+const PLATE_H: f32 = 140.0
+/// What the picture, the tabs and the edges take from the height of an instance's page.
+const UNDER_TABS: f32 = PLATE_H + 8.0 + TAB_H + 10.0 + 16.0
+
+priv fn open_chamber(s: State, p: Paint, i: clot.Instance, h: f32, mut v: ui.View<Msg>) {
+    let w = s.dug(h).w - 40.0
+    v.col("open", ui.Box { h: .Fill, pad: pads(24.0, 0.0, 16.0, 16.0) }) { mut v =>
+        v.col("head", ui.Box { h: .Fixed(PLATE_H) }) { mut v => hero(s, p, i, w, PLATE_H, mut v) }
+        v.spacer("g-head", .Fill, .Fixed(8.0))
+        v.row("bar", ui.Box { h: .Fixed(TAB_H), align: .Center }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: w, h: 1.0 }, fill: p.edge, pin_y: .End })
+            let wide = w >= 900.0
+            v.row("tabs", ui.Box { w: .Hug, gap: if wide { 20.0 } else { 10.0 } }) { mut v =>
+                let known = wide && s.mods.of == i.id && !s.mods.list.is_empty()
+                for k in [clot.Kind.Mod, .Shader, .Resources] {
+                    let label = if known { "${kind_name(s.lang, k)} ${s.mods.list.count(|a| a.kind == k)}" } else { kind_name(s.lang, k) }
+                    tab(mut v, p, kind_name(.En, k), label, s.tab == .Mods && s.mods.kind == k, .Mods(.Kind(k)))
+                }
+                for t in [Tab.Worlds, .Servers, .Shots, .Log, .Version, .Options] {
+                    let name = tab_word(t)
+                    tab(mut v, p, word(.En, name), word(s.lang, name), t == s.tab, .Tab(t))
+                }
+            }
+            v.space()
+            if s.tab == .Log && !s.asking() && (!s.log_stuck || s.log_left > 0) { sign(mut v, p, "end", word(s.lang, .LogEnd), 32.0, .Raised, .Down, .LogEnd) }
+        }
+        v.spacer("g-bar", .Fill, .Fixed(10.0))
+        let room = s.dug(h).h - UNDER_TABS
+        match s.tab {
+            .Log => if s.asking() { approval_page(s, p, w, room, mut v) } else { log_list(s, p, w, mut v) },
+            .Mods => mods_page(s, p, i, w, room, mut v),
+            .Worlds => worlds_page(s, p, i, w, room, mut v),
+            .Servers => servers_page(s, p, i, w, room, mut v),
+            .Shots => shots_page(s, p, i, w, room, mut v),
+            .Version => version_page(s, p, i, w, room, mut v),
+            .Options => options_page(s, p, i, w, room, mut v),
+        }
+    }
+}
+
+priv fn tab_word(t: Tab) -> Word {
+    match t { .Mods => .Mods, .Worlds => .Worlds, .Servers => .Servers, .Shots => .Shots, .Log => .Log, .Version => .Version, .Options => .Options }
+}
+
+/// Why the open log has no lines.
+fn State.log_note(s: State) -> Word {
+    if !s.log_read { return .LogReading }
+    if s.is_live(s.log_of) { return .LogWaiting }
+    if s.find(s.log_of) is .Some(i) && s.instances[i].last_played_ms > 0 { .LogGone } else { .LogEmpty }
+}
+
+priv fn log_list(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let id = v.scope_id().child("lines")
+    let st = block(mut v, p, id, p.panel, p.panel)
+    let page = s.log_rows()
+    v.col("lines", ui.Box { h: .Fill, style: st, pad: pads(14.0, 8.0, 20.0, 8.0) }) { mut v =>
+        if s.log.is_empty() {
+            para(mut v, "none", word(s.lang, s.log_note()), 14.0, p.dim, w - 40.0)
+        } else {
+            let first = s.log_first()
+            let end = std.num.min(first + page, s.log.len())
+            if s.log.len() > page {
+                let h = page.to_f32() * LINE_H + 8.0
+                let thumb = std.num.max(24.0, h * page.to_f32() / s.log.len().to_f32())
+                let y = (h - thumb) * first.to_f32() / (s.log.len() - page).to_f32()
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: -9.0, y: y + 6.0, w: 6.0, h: thumb }, fill: p.dim, pin_x: .End })
+            }
+            for n in first..end {
+                let l = s.log[n]
+                let color = if l.contains("/ERROR]") || l.contains("/FATAL]") { p.alarm } else if l.contains("/WARN]") { p.warn } else { p.ink }
+                let shown = part(l, s.log_left)
+                let st = ink(mut v, text_face(shown, ONEST), 13.0, color)
+                v.text_box("l${n - first}", shown, .Fill, .Fixed(LINE_H), st)
+            }
+        }
+    }
+    v.on_input(|move e| match e.kind {
+        .Wheel { dy, .. } => .Send(.Wheel(dy)),
+        .Down { .. } => .Take,
+        .Key { key, .. } => match key {
+            .Up => .Send(.ScrollLog(-1)), .Down => .Send(.ScrollLog(1)),
+            .PageUp => .Send(.ScrollLog(-page.to_i64())), .PageDown => .Send(.ScrollLog(page.to_i64())),
+            .Home => .Send(.ScrollLog(-LOG_LINES.to_i64())), .End => .Send(.LogEnd),
+            .Left => .Send(.LogSide(-20)), .Right => .Send(.LogSide(20)),
+            _ => .Pass,
+        },
+        _ => .Pass,
+    })
+}
+
+/// The visible piece of a line. A long line costs no more to draw than a short one.
+fn part(l: str, skip: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in std.text.chars(l) {
+        if n >= skip + 300 { break }
+        if n >= skip { out.push_scalar(if c < 32 { 32 } else { c }) }
+        n += 1
+    }
+    out
+}
+
+// New instance.
+
+/// A small caption over a field.
+priv fn caption(mut v: ui.View<Msg>, p: Paint, key: str, t: str) {
+    v.row(key, ui.Box { h: .Fixed(24.0) }) { mut v => bold(mut v, "t", t, 14.0, p.ink) }
+}
+
+/// The line between the halves of a form.
+priv fn divide(mut v: ui.View<Msg>, p: Paint) {
+    let line = plain(mut v, p.edge)
+    v.col("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: line }) { mut _v => }
+}
+
+priv fn heading(mut v: ui.View<Msg>, p: Paint, t: str) {
+    v.row("h", ui.Box { h: .Fixed(44.0) }) { mut v => bold(mut v, "t", t, 24.0, p.ink) }
+}
+
+priv fn new_form(s: State, p: Paint, mut v: ui.View<Msg>) {
+    let half = s.dug(s.body_h()).w / 2.0
+    let inner = s.form_w()
+    v.row("in", ui.Box { h: .Fill }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed(half), h: .Fill, pad: pads(24.0, 0.0, 24.0, 20.0) }) { mut v =>
+            heading(mut v, p, word(s.lang, .NewInstance))
+            caption(mut v, p, "name_l", word(s.lang, .Name))
+            let hint = if s.version.is_empty() { word(s.lang, .Name) } else { "Minecraft ${s.version}" }
+            entry(mut v, p, "name", hint, s.name, 40.0, .Create) { move t => Msg.Name(t) }
+            v.spacer("c", .Fill, .Fixed(8.0))
+            if name_problem(s.name) is .Some(w) { wrong(mut v, p, "bad", word(s.lang, w)) } else if s.build_problem() is .Some(w) { para(mut v, "loader", word(s.lang, w), 14.0, p.ink, inner) } else { para(mut v, "rule", word(s.lang, .NameHint), 14.0, p.dim, inner) }
+            v.spacer("d", .Fill, .Fixed(20.0))
+            v.row("do", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                let ready = s.create_problem() is .None && !s.creating
+                button(mut v, p, "create", word(s.lang, if s.creating { .Creating } else { .Create }), 40.0, if ready { .Main } else { .Off }, .Create)
+                button(mut v, p, "back", word(s.lang, .Back), 40.0, .Raised, .Back)
+            }
+            v.space()
+            caption(mut v, p, "other_l", both(s.lang, "Or bring a ready one", "Albo weź gotową"))
+            v.spacer("e", .Fill, .Fixed(4.0))
+            v.col("top", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                push_button(mut v, p, "packs", both(s.lang, "Find a modpack", "Znajdź paczkę modów"), 40.0, .Raised, .Pack, .Finder(.Packs))
+                push_button(mut v, p, "prism", word(s.lang, .FromPrism), 40.0, .Raised, .Import, .Go(.Import))
+            }
+        }
+        divide(mut v, p)
+        v.col("right", ui.Box { h: .Fill, pad: pads(24.0, 0.0, 24.0, 16.0) }) { mut v => version_pick(s, p, half - 49.0, mut v) }
+    }
+}
+
+/// An error in words with a sign, so color is not the only hint.
+fn wrong(mut v: ui.View<Msg>, p: Paint, key: str, t: str) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        alarm_sign(mut v, p, 18.0)
+        text(mut v, "t", t, 14.0, p.ink)
+    }
+}
+
+fn alarm_sign(mut v: ui.View<Msg>, p: Paint, size: f32) {
+    let round = v.style(ui.Style { bg: .Some(p.alarm), corners: .Circle, clip_children: true })
+    v.col("sign", ui.Box { style: round, w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        let u = size / 9.0
+        mark(mut v, u * 4.0, u * 2.0, u, u * 3.2, p.bg)
+        mark(mut v, u * 4.0, u * 6.0, u, u, p.bg)
+    }
+}
+
+// Account.
+
+priv fn account_form(s: State, p: Paint, mut v: ui.View<Msg>) {
+    let half = s.dug(s.body_h()).w / 2.0
+    let inner = s.form_w()
+    v.row("in", ui.Box { h: .Fill }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed(half), h: .Fill, pad: pads(24.0, 0.0, 24.0, 20.0) }) { mut v =>
+            heading(mut v, p, word(s.lang, .PlayOffline))
+            para(mut v, "t", word(s.lang, .PlayOfflineText), 14.0, p.ink, inner)
+            v.spacer("b", .Fill, .Fixed(18.0))
+            caption(mut v, p, "l", word(s.lang, .PlayerName))
+            entry(mut v, p, "name", word(s.lang, .PlayerName), s.player, 40.0, .UseName) { move t => Msg.PlayerName(t) }
+            v.spacer("d", .Fill, .Fixed(8.0))
+            let problem: Option<clot.auth.NameError> = if s.player.is_empty() { .None } else { clot.auth.name_error(s.player.trim()) }
+            if problem is .Some(e) { wrong(mut v, p, "bad", name_text(s.lang, e)) } else { para(mut v, "rule", word(s.lang, .NameRule), 14.0, p.dim, inner) }
+            v.spacer("e", .Fill, .Fixed(8.0))
+            para(mut v, "keep", word(s.lang, .NameStays), 14.0, p.dim, inner)
+            v.spacer("f", .Fill, .Fixed(20.0))
+            v.row("do", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                let ready = !s.player.trim().is_empty() && problem is .None && s.naming is .None
+                button(mut v, p, "use", word(s.lang, if s.naming is .Some(_) { .Saving } else { .UseName }), 40.0, if ready { .Main } else { .Off }, .UseName)
+                button(mut v, p, "back", word(s.lang, .Back), 40.0, .Raised, .Back)
+            }
+        }
+        divide(mut v, p)
+        v.col("right", ui.Box { h: .Fill, pad: pads(24.0, 0.0, 24.0, 20.0) }) { mut v =>
+            heading(mut v, p, word(s.lang, .Microsoft))
+            para(mut v, "t", word(s.lang, .MicrosoftNotYet), 14.0, p.ink, inner)
+            v.spacer("b", .Fill, .Fixed(10.0))
+            para(mut v, "why", word(s.lang, .MicrosoftWhy), 14.0, p.dim, inner)
+        }
+    }
+}
+
+// Bars at the bottom.
+
+priv fn trouble_strip(s: State, p: Paint, t: Trouble, mut v: ui.View<Msg>) {
+    let st = plain(mut v, p.panel)
+    v.row("trouble", ui.Box { h: .Fixed(s.trouble_h()), style: st, align: .Center, gap: 14.0, pad: pads(24.0, 1.0, 24.0, 0.0) }) { mut v =>
+        mark(mut v, 0.0, 0.0, LONG, 1.0, p.edge)
+        alarm_sign(mut v, p, 24.0)
+        v.col("words", ui.Box { justify: .Center }) { mut v =>
+            para(mut v, "t", trouble_text(s.lang, t), 14.0, p.ink, s.words_w())
+            if t is .Fault(f) {
+                let lines = detail_lines(f.detail, s.words_w())
+                let st = ink(mut v, text_face(f.detail, ONEST), 13.0, p.dim)
+                for i in 0..lines.len() { v.text_box("d$i", lines[i], .Fixed(s.words_w()), .Fixed(DETAIL_H), st) }
+            }
+        }
+        if s.again != .Nothing && !(s.load == .Failed && s.screen == .Home) { small_button(mut v, p, "retry", word(s.lang, .Retry), 36.0, 0.0, .Retry) }
+        small_button(mut v, p, "close", word(s.lang, .Close), 36.0, 0.0, .Dismiss)
+    }
+}
+
+priv fn task_bar(s: State, p: Paint, id: str, mut v: ui.View<Msg>) {
+    let carried = s.carried()
+    // A copy not sent yet: the old, canceled command is still on the thread.
+    let waiting: Option<str> = if carried is .None && id.is_empty() { s.copying() } else { .None }
+    let of = waiting ?? id.clone()
+    let name = if carried is .Some(at) { s.carry_name(at) } else if s.find(of) is .Some(i) { s.instances[i].name.clone() } else { of.clone() }
+    let step = if carried is .Some(at) { s.carry_text(at) } else if waiting is .Some(_) { word(s.lang, .Queued) } else { step_text(s) }
+    let st = plain(mut v, p.panel)
+    v.row("task", ui.Box { h: .Fixed(TASK_H), style: st, align: .Center, gap: 14.0, pad: pads(24.0, 1.0, 24.0, 0.0) }) { mut v =>
+        mark(mut v, 0.0, 0.0, LONG, 1.0, p.edge)
+        name_box(mut v, "name", name, ONEST_BOLD, 14.0, 200.0, 20.0, p.ink)
+        let w = s.w - NAV_W - 48.0 - 200.0 - 260.0 - 110.0 - 42.0
+        // Nobody counts what a copy still has to do, and an empty bar would look stuck.
+        let counted = if carried is .Some(at) { at == 0 && s.slow[at] is .Work(_) } else { waiting is .None }
+        if counted {
+            bar(s, p, w, mut v)
+            v.describe(0, step)
+        }
+        let plain_ink = ink(mut v, ONEST, 14.0, p.ink)
+        v.text_box("step", step, .Fixed(260.0), .Fixed(20.0), plain_ink)
+        v.space()
+        if !s.canceled { small_button(mut v, p, "cancel", word(s.lang, .Cancel), 34.0, 0.0, .Cancel) }
+    }
+}
+
+/// What takes the keyboard when a screen opens. An instance gives it to its open tab, where a
+/// second Enter does nothing: the button that approves foreign commands must not get it.
+fn State.first_field(s: State) -> ui.Id {
+    let chamber = ui.Id.root().child("root").child("page").child("body").child("place").child("chamber")
+    if s.screen == .Instance { return chamber.child("open").child("bar").child("tabs").child(if s.tab == .Mods { kind_name(.En, s.mods.kind) } else { word(.En, tab_word(s.tab)) }) }
+    if s.screen == .Find { return s.finder_field(chamber.child("in")) }
+    chamber.child("in").child("left").child("name").child("in").child("f")
+}

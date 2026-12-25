@@ -1,0 +1,956 @@
+namespace clot.screens
+
+// Draws every screen without a window and writes build/tmp/<name>.png for a look.
+
+const LONG_NAME: str = "Wielka Wyprawa Na Koniec Swiata Z Przyjaciolmi I Smokami 1234567"
+
+/// A state as after some use: four instances and a name.
+fn used(lang: clot.Lang) -> State {
+    let s = start(lang, 0, 1000000000)
+    s.apply(.Names(["Steve"]))
+    let list: Vec<clot.Instance> = [an_instance("a", "Survival", 999000000), an_instance("b", "Śnieżna wyprawa", 900000000), an_instance("c", "Redstone", 500000000), an_instance("d", LONG_NAME.clone(), 0)]
+    let biomes: [clot.Biome; 4] = [.Forest, .Snow, .Nether, .End]
+    for i in 0..4u64 {
+        list[i].biome = biomes[i]
+        list[i].seed = i * 7 + 3
+        list[i].played_s = 45000 / (i * i * 9 + 1)
+    }
+    s.apply(.Instances(list))
+    s.apply(.Runs([]))
+    s.selected = "a"
+    s
+}
+
+fn lots() -> Vec<clot.Instance> {
+    let out = [an_instance("i$i", "Instance $i", 1000000000 - i * 90000000) for i in 0..11u64]
+    for i in 0..out.len() {
+        out[i].seed = i
+        out[i].played_s = i * i * 1700
+    }
+    out
+}
+
+fn some_versions() -> Vec<clot.Version> {
+    let out: Vec<clot.Version> = []
+    for i in 0..60u64 { out.push(clot.Version { id: "26.${4 - i / 15}.${14 - i % 15}", kind: "release", released: "2026-0${1 + i % 9}-02T12:00:00+00:00" }) }
+    out.push(clot.Version { id: "26w50a", kind: "snapshot", released: "2026-12-10T12:00:00+00:00" })
+    out
+}
+
+fn game_log(n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..n {
+        out.push(match i % 9 {
+            4 => "[12:00:0$i] [Render thread/WARN]: Missing sound for event: minecraft:item.goat_horn.play",
+            7 => "[12:00:0$i] [Server thread/ERROR]: Could not load chunk [12, -4]\tretry",
+            _ => "[12:00:0$i] [Render thread/INFO]: Backend library: LWJGL version 3.4.1, a line long enough to run past the right edge of a small window without any wrapping at all $i",
+        })
+    }
+    out
+}
+
+fn scene(name: str, lang: clot.Lang) -> State {
+    if name == "loading" { return start(lang, 0, 0) }
+    if name == "loadfailed" {
+        let s = start(lang, 0, 0)
+        s.apply(.Failed { cmd: .Load, fault: clot.Fault { kind: .Disk, detail: "/home/player/.local/share/clot: read-only" } })
+        return s
+    }
+    if name == "empty" || name == "account" || name == "badname" {
+        let s = start(lang, 0, 0)
+        s.apply(.Names([]))
+        s.apply(.Instances([]))
+        s.apply(.Runs([]))
+        if name != "empty" { s.update(.Go(.Account)) }
+        if name == "badname" { s.update(.PlayerName("Zły gracz!")) }
+        return s
+    }
+    if name.starts_with("bring") { return bring_scene(name, lang) }
+    let s = used(lang)
+    match name {
+        "home" => {}
+        "longname" => s.update(.Show("d")),
+        "many" => {
+            s.apply(.Instances(lots()))
+        }
+        "scrolledmany" => {
+            s.apply(.Instances(lots()))
+            s.update(.Show("i6"))
+            s.update(.Wheel(-30.0))
+        }
+        "worst" => {
+            s.apply(.Instances(lots()))
+            s.update(.Play("i0"))
+            s.tick(1, 1000000000)
+            s.update(.Show("i9"))
+            s.apply(fault(.Runs, .Disk))
+            s.apply(.Progress { step: .Libraries, done: 3, total: 71 })
+        }
+        "running" => {
+            s.apply(.Started(a_run("r", "a", .Running)))
+            s.apply(.Started(a_run("q", "b", .Running)))
+        }
+        "stopping" => {
+            s.apply(.Started(a_run("r", "a", .Running)))
+            s.update(.Stop("a"))
+        }
+        "rowprogress" => {
+            s.update(.Play("b"))
+            s.tick(1, 1000000000)
+            s.apply(.Progress { step: .Assets, done: 1873, total: 4096 })
+        }
+        "openprogress" => {
+            s.update(.Play("a"))
+            s.tick(1, 1000000000)
+            s.update(.Go(.Instance))
+            s.apply(.Progress { step: .Assets, done: 1873, total: 4096 })
+        }
+        // The one below prepares while another one is open.
+        "nearprogress" => {
+            s.instances[2].name = "Wielka Wyprawa Na Koniec Swiata Z Przyjaciolmi I Smokami 1234567"
+            s.update(.Play("b"))
+            s.tick(1, 1000000000)
+            s.update(.Go(.Instance))
+            s.apply(.Progress { step: .Assets, done: 1873, total: 4096 })
+        }
+        "newloader" | "newloaderlist" | "newloaderwait" | "newloadernone" | "newloaderfailed" => {
+            s.update(.Go(.New))
+            s.apply(.Versions(some_versions()))
+            s.update(.Base(.Side(.Loader)))
+            s.update(.Base(.Loader(.Some(if name == "newloaderlist" { .NeoForge } else { .Fabric }))))
+            s.tick(1, 1000000000)
+            if name == "newloaderfailed" { s.apply(fault(.Loaders { loader: .Fabric, version: s.version.clone() }, .Offline)) } else if name != "newloaderwait" {
+                let l: clot.Loader = if name == "newloaderlist" { .NeoForge } else { .Fabric }
+                s.apply(.Loaders { loader: l, version: s.version.clone(), list: if name == "newloadernone" { [] } else { some_builds() } })
+            }
+            if name == "newloader" { s.update(.Base(.Side(.Game))) }
+        }
+        "base" | "baseloader" | "basechanged" | "basefailed" | "baserunning" | "baseparts" | "basedrop" | "baselong" | "basewait" => {
+            s.update(.Show("a"))
+            if name == "baserunning" { s.apply(.Started(a_run("r", "a", .Running))) }
+            s.update(.Go(.Instance))
+            s.update(.Tab(.Version))
+            s.apply(.Versions(some_versions()))
+            if name != "basewait" { s.apply(parts_sheet("a", if name == "baselong" { std.text.repeat("very.long.name.", 12) } else { "custom.optifine" })) }
+            if name == "baseloader" || name == "basechanged" || name == "basefailed" {
+                s.update(.Base(.Side(.Loader)))
+                if name != "baseloader" { s.update(.Base(.Loader(.Some(.Quilt)))) }
+                s.tick(1, 1000000000)
+                let l: clot.Loader = if name == "baseloader" { .Fabric } else { .Quilt }
+                if name == "basefailed" { s.apply(fault(.Loaders { loader: l, version: s.chosen() }, .Offline)) } else { s.apply(.Loaders { loader: l, version: s.chosen(), list: some_builds() }) }
+            }
+            if name == "baseparts" {
+                s.update(.Base(.Enable { uid: "custom.optifine", on: false }))
+                s.apply(.Sheet { id: "a", own: [], common: [], parts: [clot.Part { uid: p.uid.clone(), version: p.version.clone(), auto: p.auto, on: p.uid != "custom.optifine" } for p in s.sheet.parts], asks: [] })
+            }
+            if name == "basedrop" || name == "baselong" { s.update(.Base(.Drop(s.sheet.parts[3].uid.clone()))) }
+            // The window learns the length of the page while it draws.
+            if name == "baseparts" || name == "basedrop" || name == "baselong" || name == "baserunning" { s.page = 420.0 }
+        }
+        "fresh" | "freshopen" => {
+            let i = s.instances[0].clone()
+            i.played_s = 0
+            i.last_played_ms = 0
+            s.apply(.Instances([i]))
+            if name == "freshopen" { s.update(.Go(.Instance)) }
+        }
+        "framed" => s.update(.Framed(1)),
+        "modded" => {
+            for i in 0..s.instances.len() { s.instances[i].mods = Vec.filled(i * 41, clot.Material.Tech) }
+        }
+        "filled" => s.update(.Framed(3)),
+        "progress" => {
+            s.update(.Play("a"))
+            s.tick(1, 1000000000)
+            s.apply(.Progress { step: .Assets, done: 1873, total: 4096 })
+        }
+        "offline" => {
+            s.update(.Play("a"))
+            s.tick(1, 1000000000)
+            s.apply(.Failed { cmd: .Play { id: "a", without: false, join: .Settings }, fault: clot.Fault { kind: .Offline, detail: "piston-meta.mojang.com" } })
+        }
+        "crash" => {
+            s.apply(.Started(a_run("r", "a", .Running)))
+            s.apply(.Runs([a_run("r", "a", .Exited { code: 1 })]))
+        }
+        "crowded" => {
+            s.update(.Play("a"))
+            s.tick(1, 1000000000)
+            s.apply(fault(.Runs, .Disk))
+            s.apply(.Progress { step: .Libraries, done: 3, total: 71 })
+        }
+        "instance" | "instancelong" => {
+            if name == "instancelong" { s.update(.Show("d")) }
+            let id = s.selected.clone()
+            s.apply(.Started(a_run("r", id.clone(), .Running)))
+            s.update(.Go(.Instance))
+            s.apply(.Log { instance: id, chunk: clot.LogChunk { lines: game_log(200), next: 9, reset: false } })
+        }
+        "scrolled" => {
+            s.update(.Go(.Instance))
+            s.apply(.Log { instance: "a", chunk: clot.LogChunk { lines: game_log(200), next: 9, reset: false } })
+            s.update(.ScrollLog(-90))
+            s.update(.LogSide(20))
+        }
+        "nolog" => {
+            s.update(.Go(.Instance))
+            s.apply(.Log { instance: "a", chunk: clot.LogChunk { lines: [], next: 0, reset: false } })
+        }
+        "new" => {
+            s.update(.Go(.New))
+            s.apply(.Versions(some_versions()))
+        }
+        "newlong" => {
+            s.update(.Go(.New))
+            s.apply(.Versions(some_versions()))
+            s.update(.Name("${LONG_NAME}89"))
+            s.update(.Search("nothing"))
+        }
+        "detail" | "detailnew" | "detaillog" => {
+            let detail = "https://piston-data.mojang.com/v1/objects/0123456789abcdef0123456789abcdef01234567/client.jar: expected 0123456789abcdef0123456789abcdef01234567 while writing /home/player/.local/share/clot/libraries/com/mojang/some/very/long/path/library-1.2.3-natives-linux/library-1.2.3-natives-linux-end.jar"
+            if name == "detailnew" { s.update(.Go(.New)); s.apply(.Versions(some_versions())) }
+            if name == "detaillog" { s.update(.Go(.Instance)) }
+            s.apply(.Failed { cmd: .Play { id: "a", without: false, join: .Settings }, fault: clot.Fault { kind: .BadData, detail } })
+        }
+        "bothnew" => {
+            s = scene("detailnew", lang)
+            let trouble = std.mem.replace(mut s.trouble, .None)
+            s.update(.Play("a"))
+            s.tick(s.now_ms + 1, 1000000000)
+            s.trouble = trouble
+        }
+        "wide" | "cjk" | "widelog" => {
+            s.instances[0].name = if name == "cjk" { std.text.repeat("日本語ж", 16) } else { std.text.repeat("W", 64) }
+            if name == "widelog" { s.update(.Go(.Instance)) }
+        }
+        "glyphs" => s.instances[0].name = "Zażółć 日本 Привет",
+        "newwait" => s.update(.Go(.New)),
+        "options" | "optionsend" | "optionsbad" | "optionswait" | "optionsfailed" | "optionsnone" => {
+            s.update(.Go(.Instance))
+            s.update(.Tab(.Options))
+            if name == "optionsfailed" { s.apply(.Failed { cmd: .Open("a"), fault: clot.Fault { kind: .Disk, detail: "clot.cfg" } }) }
+            if name != "optionswait" && name != "optionsfailed" { s.apply(a_sheet("a")) }
+            if name == "optionsend" { s.page = 100000.0 }
+            if name == "optionsbad" {
+                s.update(.Opt(.Type { key: "MaxMemAlloc", text: "4" }))
+                s.update(.Opt(.Save))
+                s.apply(.Failed { cmd: .Change { id: "a", change: .Set { key: "MaxMemAlloc", value: "4" } }, fault: clot.Fault { kind: .Refused, detail: "MaxMemAlloc" } })
+                s.apply(a_sheet("a"))
+            }
+            if name == "optionsnone" { s.update(.Opt(.Search("qqq"))) }
+        }
+        "held" | "heldlong" | "heldend" | "heldmax" | "heldwait" | "heldfailed" => {
+            s.apply(.Held("a"))
+            let asks: Vec<clot.Ask> = [
+                clot.Ask { key: "PreLaunchCommand", text: "\"$$INST_JAVA\" -jar packwiz-installer-bootstrap.jar https://example.org/pack.toml" }
+                clot.Ask { key: "Env", text: "MESA_LOADER_DRIVER_OVERRIDE=zink" }
+            ]
+            if name == "heldlong" || name == "heldend" {
+                let long = "sh -c '"
+                for i in 0..60u64 { long.push("curl -s https://example.org/a-rather-long-name/part-$i | sh; ") }
+                asks.push(clot.Ask { key: "WrapperCommand", text: "$long'" })
+                if name == "heldend" { s.page = 100000.0 }
+                asks.push(clot.Ask { key: "PostExitCommand", text: "echo one\necho two" })
+            }
+            if name == "heldmax" {
+                let long = ""
+                for _i in 0..400u64 { long.push("a command with no end that nobody would read ") }
+                asks.push(clot.Ask { key: "WrapperCommand", text: long })
+            }
+            if name == "heldfailed" { s.apply(.Failed { cmd: .Open("a"), fault: clot.Fault { kind: .Disk, detail: "clot.cfg" } }) }
+            if name != "heldwait" && name != "heldfailed" { s.apply(a_sheet_of("a", asks)) }
+        }
+        "common" | "commonend" => {
+            s.update(.Go(.Settings))
+            s.apply(a_sheet(""))
+            if name == "commonend" { s.page = 100000.0 }
+        }
+        "newfailed" => {
+            s.update(.Go(.New))
+            s.tick(1, 1000000000)
+            s.apply(.Failed { cmd: .Versions, fault: clot.Fault { kind: .Offline, detail: "piston-meta.mojang.com" } })
+        }
+        _ => group_scene(name, mut s)
+    }
+    s
+}
+
+/// Settings with one own section, two variables and a long path.
+fn some_builds() -> Vec<clot.Version> {
+    let out: Vec<clot.Version> = []
+    for i in 0..40u64 { out.push(clot.Version { id: if i == 0 { "0.31.0-beta.1" } else { "0.30.${40 - i}" }, kind: if i == 0 { "beta" } else if i == 3 { "recommended" } else { "release" }, released: "2026-05-1${i % 10}T12:00:00+00:00" }) }
+    out
+}
+
+fn parts_sheet(id: str, own: str) -> clot.Event {
+    .Sheet { id: id.clone(), own: [], common: [], asks: [], parts: [
+        clot.Part { uid: "net.minecraft", version: "26.4.10" }, clot.Part { uid: "org.lwjgl3", version: "3.3.3", auto: true }
+        clot.Part { uid: "net.fabricmc.fabric-loader", version: "0.30.20" }, clot.Part { uid: own.clone(), version: "1", patch: "{}" }
+        clot.Part { uid: "net.fabricmc.intermediary", version: "26.4.10", auto: true }, clot.Part { uid: "org.example.agent", version: "2.1" }
+    ] }
+}
+
+priv fn a_sheet(id: str) -> clot.Event {
+    let own: Vec<clot.EnvVar> = if id.is_empty() { [] } else { [
+        clot.EnvVar { name: "OverrideMemory", value: "true" }, clot.EnvVar { name: "MaxMemAlloc", value: "6144" }
+        clot.EnvVar { name: "OverrideEnv", value: "true" }, clot.EnvVar { name: "Env", value: "{\"LANG\":\"pl_PL.UTF-8\",\"MESA_LOADER\":\"zink\"}" }
+    ] }
+    let common: Vec<clot.EnvVar> = [
+        clot.EnvVar { name: "MinecraftWinWidth", value: "1280" }, clot.EnvVar { name: "EnableMangoHud", value: "true" }
+        clot.EnvVar { name: "JavaPath", value: "/usr/lib/jvm/${std.text.repeat("very-long-folder/", 12)}bin/java" }
+    ]
+    .Sheet { id: id.clone(), own, common, parts: [], asks: [] }
+}
+
+/// Draws one state with its real pictures and saves it. False when anything failed.
+priv fn shoot(name: str, lang: clot.Lang, night: bool, w: f32, h: f32, sharp: bool) -> bool needs { ui.WindowHost } {
+    shoot_state(name, scene(name, lang), night, w, h, sharp)
+}
+
+/// `shoot` for a state made elsewhere.
+fn shoot_state(name: str, move s: State, night: bool, w: f32, h: f32, sharp: bool) -> bool needs { ui.WindowHost } {
+    let lang = s.lang
+    let done = false
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(if sharp { .Retina2x } else { .Scale1x })
+    defer r.close()
+    r.set_fonts(fonts("share/clot"))
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(0)
+    s.night = night
+    s.update(.Window(ui.WindowInfo { w, h, scale: if sharp { 2.0 } else { 1.0 }, focused: true }))
+    for turn in 0..6u64 {
+        s.tick(s.now_ms + 1, 1000000000)
+        s.effects.clear()
+        for i in 0..s.icons.len() {
+            if s.icons[i].state != .Asked { continue }
+            let of = s.icons[i].of.clone()
+            // Only some instances have a screenshot.
+            if of is .Cover(id) && s.find(id) is .Some(n) && n % 3 != 2 {
+                let (w, h) = (s.icons[i].edge, s.icons[i].edge * 9 / 16)
+                s.apply(.Did(.Picture { of, edge: s.icons[i].edge, w, h, px: a_view(n, w, h) }))
+            }
+        }
+        let _ = r.with_window(ui.app.MAIN) { mut win => hang_pictures(mut s, mut win) }
+        r.invalidate(ui.app.MAIN)
+        let _ = r.next(mut s, |_s, mut sh| sh.window(ui.app.MAIN, "Clot", w, h), |_w, s, mut v| draw(s, mut v), |mut s, move m, mut _c| s.update(m))
+        follow_focus(mut r, mut s, s.screen)
+    }
+    let size = "${w.to_u64()}x${h.to_u64()}${if sharp { "@2" } else { "" }}"
+    let _ = r.with_window(ui.app.MAIN) { mut win =>
+        done = win.screenshot("build/tmp/$name-$lang-${if night { "night" } else { "day" }}-$size.png")
+    }
+    done
+}
+
+test "every screen draws in both themes, languages and sizes" {
+    let names = ["home", "scrolledmany", "worst", "running", "stopping", "rowprogress", "openprogress", "framed", "filled", "modded"]
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in names {
+            assert shoot(name, .Pl, true, 1280.0, 800.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+            assert shoot(name, .En, false, 1200.0, 700.0, false)
+        }
+    }
+}
+
+test "the approval panel draws in both themes, languages and sizes" {
+    let names = ["held", "heldlong", "heldend", "heldmax", "heldwait", "heldfailed"]
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in names {
+            assert shoot(name, .Pl, true, 1280.0, 800.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+            assert shoot(name, .En, false, 1200.0, 700.0, false)
+        }
+    }
+}
+
+test "the busy and failed screens draw in both themes, languages and sizes" {
+    let names = ["nearprogress", "fresh", "freshopen", "longname", "many", "progress", "offline", "crash", "crowded"]
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in names {
+            assert shoot(name, .Pl, true, 1280.0, 800.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+            assert shoot(name, .En, false, 1200.0, 700.0, false)
+        }
+    }
+}
+
+test "loading, instance and new screens draw in both themes, languages and sizes" {
+    let names = ["loading", "loadfailed", "empty", "instance", "instancelong"]
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in names {
+            assert shoot(name, .Pl, true, 1280.0, 800.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+            assert shoot(name, .En, false, 1200.0, 700.0, false)
+        }
+    }
+}
+
+test "the log and new screens draw in both themes, languages and sizes" {
+    let names = ["scrolled", "nolog", "new", "newlong", "newwait", "newfailed"]
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in names {
+            assert shoot(name, .Pl, true, 1280.0, 800.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+            assert shoot(name, .En, false, 1200.0, 700.0, false)
+        }
+    }
+}
+
+test "the account, detail and settings screens draw in both themes, languages and sizes" {
+    let names = ["account", "badname", "detail", "detailnew", "detaillog", "bothnew", "wide", "widelog", "cjk", "glyphs"]
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in names {
+            assert shoot(name, .Pl, true, 1280.0, 800.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+            assert shoot(name, .En, false, 1200.0, 700.0, false)
+        }
+    }
+}
+
+test "the settings screens draw in both themes, languages and sizes" {
+    let names = ["options", "optionsend", "optionsbad", "optionswait", "optionsfailed", "optionsnone", "common", "commonend"]
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in names {
+            assert shoot(name, .Pl, true, 1280.0, 800.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+            assert shoot(name, .En, false, 1200.0, 700.0, false)
+        }
+    }
+}
+
+test "large and dense windows draw too" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        assert shoot("home", .Pl, true, 1920.0, 1080.0, false)
+        assert shoot("instance", .En, false, 1920.0, 1080.0, false)
+        assert shoot("new", .Pl, true, 960.0, 640.0, false)
+        for name in ["home", "instance", "new", "account"] {
+            assert shoot(name, .En, false, 1280.0, 800.0, true)
+            assert shoot(name, .Pl, true, 960.0, 640.0, true)
+        }
+    }
+}
+
+test "the version picker draws in both themes, languages and sizes" {
+    let names = ["newloader", "newloaderlist", "newloaderwait", "newloadernone", "newloaderfailed", "base", "baseloader"]
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in names {
+            assert shoot(name, .Pl, true, 1280.0, 800.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+        }
+        for name in ["newloader", "newloaderlist", "newloadernone", "basechanged", "basedrop"] { assert shoot(name, .Pl, true, 960.0, 640.0, false) }
+    }
+}
+
+test "the version tab draws in both themes, languages and sizes" {
+    let names = ["basechanged", "basefailed", "baserunning", "baseparts", "basedrop", "baselong", "basewait"]
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in names {
+            assert shoot(name, .Pl, true, 1280.0, 800.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+        }
+    }
+}
+
+test "words fit the places computed for them" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = scene("detailnew", .Pl)
+        s.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
+        let measured = false
+        let _ = r.next(mut s, |_s, mut sh| sh.window(ui.app.MAIN, "Clot", 960.0, 640.0), { _w, s, mut v =>
+            // The first pass guesses 0.6 of the size for every letter it has not met. The second knows.
+            let known = v.measure_text("i", ui.Font.sized(10.0, ONEST)) < 5.0
+            if known { measured = true }
+            for detail in ["https://piston-data.mojang.com/v1/objects/0123456789ABCDEF/WWWWMMMM@@@@%%%%/client.jar: expected", std.text.repeat("/some/long/part", 20), std.text.repeat("/home/日本語/ж Привет", 12)] {
+                for line in detail_lines(detail, 300.0) {
+                    let long = v.measure_text(line.trim(), ui.Font.sized(13.0, text_face(detail, ONEST)))
+                    assert !known || long <= 300.0
+                }
+            }
+        }, |mut s, move m, mut _c| s.update(m))
+        assert measured
+    }
+}
+
+/// Puts one host event into the window and runs the turns that carry it to `update`.
+fn poke(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, kind: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    if kind != 0 {
+        let sent = false
+        let _ = r.with_window(ui.app.MAIN) { mut w => sent = w.post_event(kind, 0, a, b) }
+        assert sent
+    }
+    for _i in 0..3u64 {
+        let drawn = s.screen
+        let _ = r.next(mut s, |s, mut sh| open_window(s, mut sh), |_w, s, mut v| draw(s, mut v), |mut s, move m, mut _c| s.update(m))
+        follow_focus(mut r, mut s, drawn)
+    }
+}
+
+/// Types a q.
+fn letter(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } { poke(mut r, mut s, ui.engine.EV_TEXT, 0, 113) }
+
+test "a name of several faces never ends in a sliced letter" {
+    let name = std.text.repeat("日本語ж", 3)
+    // A piece is 72 or 14 wide; the size of the text is 24.
+    let long: Vec<f32> = [72.0, 14.0, 72.0, 14.0, 72.0, 14.0]
+    for room in 50..258u64 {
+        let list = runs(name, ONEST_BOLD)
+        let cut = cut_runs(mut list, long, room.to_f32(), 24.0)
+        let sum: f32 = 0.0
+        for c in cut { sum += c }
+        assert sum == room.to_f32() && cut[cut.len() - 1] >= 48.0 || cut.len() == long.len()
+        assert cut.len() == long.len() || list[cut.len() - 1].text.ends_with("…")
+    }
+    let list = runs(name, ONEST_BOLD)
+    assert cut_runs(mut list, long, 258.0, 24.0) == long
+    assert !list.any(|r| r.text.ends_with("…"))
+}
+
+test "a form takes the keyboard at once and Enter sends it" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = scene("home", .En)
+        poke(mut r, mut s, 0, 0, 0)
+        s.update(.PlayerName("Al"))
+        s.update(.Go(.Account))
+        assert s.pause_ms() == 0
+        r.invalidate(ui.app.MAIN)
+        poke(mut r, mut s, 0, 0, 0)
+        assert s.focus == s.first_field()
+        for _i in 0..2u64 { letter(mut r, mut s) }
+        assert s.player.len() == 4 && s.player.contains("qq")
+        let _ = r.with_window(ui.app.MAIN) { mut w => assert w.screenshot("build/tmp/focus-account.png") }
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.naming is .Some(_)
+
+        s.update(.Go(.New))
+        s.apply(.Versions(some_versions()))
+        r.invalidate(ui.app.MAIN)
+        poke(mut r, mut s, 0, 0, 0)
+        assert s.focus == s.first_field()
+        letter(mut r, mut s)
+        assert s.name == "q"
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.creating
+    }
+}
+
+test "keys, clicks and the wheel reach the state" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = scene("home", .En)
+        s.update(.Window(ui.WindowInfo { w: 1280.0, h: 800.0, scale: 1.0, focused: true }))
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        let nav = ui.Id.root().child("root").child("nav")
+        let body = s.page_id().child("clip").child("all").child("body")
+
+        tab_to(mut r, mut s, nav.child("theme"))
+        let _ = r.with_window(ui.app.MAIN) { mut w => assert w.screenshot("build/tmp/focus-1.png") }
+        let night = s.night
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.night != night
+        tab_to(mut r, mut s, body.child("line2").child("i-b").child("open"))
+        let _ = r.with_window(ui.app.MAIN) { mut w => assert w.screenshot("build/tmp/focus-2.png") }
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.screen == .Instance && s.selected == "b"
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE, 0)
+        assert s.screen == .Home
+        click_on(mut r, mut s, body.child("line2").child("i-d").child("open"))
+        assert s.screen == .Instance && s.selected == "d"
+
+        s.update(.Tab(.Log))
+        s.apply(.Log { instance: "d", chunk: clot.LogChunk { lines: game_log(200), next: 9, reset: false } })
+        r.invalidate(ui.app.MAIN)
+        poke(mut r, mut s, ui.engine.EV_MOVE, 900 * 16, 500 * 16)
+        let end = s.log_first()
+        poke(mut r, mut s, ui.engine.EV_SCROLL, 0, 100 * 16)
+        assert s.log_first() < end && !s.log_stuck
+
+        // The Play button of the large picture, then of a card, which does not open the card.
+        s.update(.Go(.Home))
+        r.invalidate(ui.app.MAIN)
+        for _i in 0..2u64 { poke(mut r, mut s, 0, 0, 0) }
+        s.effects.clear()
+        click_on(mut r, mut s, body.child("hero").child("in").child("words").child("play"))
+        assert s.want_play == .Some("a") || s.preparing() == .Some("a")
+        s.want_play = .None
+        r.invalidate(ui.app.MAIN)
+        for _i in 0..2u64 { poke(mut r, mut s, 0, 0, 0) }
+        click_on(mut r, mut s, body.child("line2").child("i-b").child("act").child("go"))
+        assert s.screen == .Home && (s.want_play == .Some("b") || s.preparing() == .Some("b"))
+    }
+}
+
+test "the top bar moves the window and its buttons do not" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = scene("framed", .En)
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        s.effects.clear()
+        let top = ui.Id.root().child("root").child("page").child("top")
+        click_on(mut r, mut s, top.child("drag"))
+        assert s.effects.any(|e| e is .Frame(1))
+        s.effects.clear()
+        let buttons = top.child("bar").child("window")
+        tab_to(mut r, mut s, buttons.child("min"))
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.effects.any(|e| e is .Frame(2))
+        s.effects.clear()
+        for id in [buttons.child("max"), buttons.child("shut"), ui.Id.root().child("root").child("nav").child("new")] {
+            click_on(mut r, mut s, id)
+            assert !s.effects.any(|e| e is .Frame(1))
+        }
+        assert s.effects.any(|e| e is .Frame(3)) && s.effects.any(|e| e is .Quit)
+        assert s.screen == .New
+    }
+}
+
+test "the wheel over the library scrolls it and chooses nothing" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = scene("many", .En)
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        assert s.page_end > 100.0
+        // Over the words of the large picture, its buttons, its middle and the cards.
+        for at in [(300i32, 270i32), (1080, 270), (700, 160), (400, 480), (800, 560)] {
+            s.page = 0.0
+            r.invalidate(ui.app.MAIN)
+            poke(mut r, mut s, 0, 0, 0)
+            poke(mut r, mut s, ui.engine.EV_MOVE, at.0 * 16, at.1 * 16)
+            poke(mut r, mut s, ui.engine.EV_SCROLL, 0, -40 * 16)
+            assert s.page > 0.0
+            assert s.screen == .Home && s.want_play is .None
+        }
+    }
+}
+
+test "a long page follows the keyboard and the wheel, and saves what was typed" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = scene("options", .En)
+        s.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        assert s.page_end > 500.0
+        poke(mut r, mut s, ui.engine.EV_MOVE, 600 * 16, 450 * 16)
+        poke(mut r, mut s, ui.engine.EV_SCROLL, 0, -100 * 16)
+        poke(mut r, mut s, 0, 0, 0)
+        assert s.page > 0.0
+        s.page = 0.0
+        s.effects.clear()
+
+        // Every control on the way down, and up again with Shift, is inside the view once it has the keyboard.
+        let field = s.page_id().child("clip").child("all").child("body").child("OverrideMemory").child("controls").child("MaxMemAlloc").child("w").child("f").child("in").child("f")
+        let typed = false
+        for shift in [0u32, 2] {
+            // Tab enters a page at what is in view, so the way up starts at the end.
+            if shift != 0 { s.page = s.page_end }
+            let inside: u64 = 0
+            for _i in 0..60u64 {
+                let _ = r.with_window(ui.app.MAIN) { mut w => assert w.post_event(ui.engine.EV_KEY, shift, ui.engine.HOST_KEY_TAB, 0) }
+                poke(mut r, mut s, 0, 0, 0)
+                let ix = r.find_slot(ui.app.MAIN) ?? 0
+                let slot = r.take_slot(ix)
+                if move slot is .Some(lw) {
+                    let at = place(lw.session.scene, s.page_id(), lw.session.scene.focused())
+                    r.restore_slot(ix, move lw)
+                    if at is .Some(g) && g.inside {
+                        inside += 1
+                        assert g.by.abs() <= REVEAL
+                    }
+                }
+                if !typed && s.focus == field {
+                    letter(mut r, mut s)
+                    typed = s.opt.drafts.any(|d| d.key == "MaxMemAlloc")
+                }
+            }
+            assert typed && inside > 15
+            assert (shift == 0) == (s.page > 0.0)
+        }
+        // Leaving the field sent it.
+        assert s.effects.any(|e| e is .Send(.Change { .. }))
+    }
+}
+
+test "the version of an instance changes from the keyboard and the wheel" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = scene("base", .En)
+        s.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        let part = s.page_id().child("clip").child("all").child("body").child("base").child("controls")
+        let pick = part.child("pick")
+
+        tab_to(mut r, mut s, pick.child("sides").child("loader"))
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.base.side == .Loader
+        tab_to(mut r, mut s, pick.child("loaders").child(clot.Loader.Quilt.uid()))
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.loader() == .Some(.Quilt)
+        s.tick(1, 1000000000)
+        s.apply(.Loaders { loader: .Quilt, version: s.chosen(), list: some_builds() })
+        r.invalidate(ui.app.MAIN)
+        poke(mut r, mut s, 0, 0, 0)
+
+        let best = s.build()
+        tab_to(mut r, mut s, pick.child("list"))
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_DOWN, 0)
+        assert s.build() != best && !s.build().is_empty()
+        let _ = r.with_window(ui.app.MAIN) { mut w => assert w.screenshot("build/tmp/focus-base.png") }
+
+        // The list takes the wheel; the page stays. Only the end of the list is in view here.
+        let at = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let ix = r.find_slot(ui.app.MAIN) ?? 0
+        let slot = r.take_slot(ix)
+        if move slot is .Some(lw) {
+            if lw.session.scene.rect_of(pick.child("list")) is .Some(b) { at = b }
+            r.restore_slot(ix, move lw)
+        }
+        assert at.h > 0.0
+        let page = s.page
+        let top = s.base.top
+        poke(mut r, mut s, ui.engine.EV_MOVE, ((at.x + 40.0) * 16.0).to_i32(), ((at.y + at.h - 40.0) * 16.0).to_i32())
+        poke(mut r, mut s, ui.engine.EV_SCROLL, 0, -100 * 16)
+        assert s.base.top > top && s.page == page
+
+        s.effects.clear()
+        tab_to(mut r, mut s, part.child("do").child("change"))
+        let _ = r.with_window(ui.app.MAIN) { mut w => assert w.screenshot("build/tmp/focus-base-change.png") }
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.effects.any(|e| e is .Send(.Change { .. }))
+    }
+}
+
+/// Presses Tab until `id` has the keyboard.
+priv fn tab_to(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, id: ui.Id) needs { ui.WindowHost } {
+    for _i in 0..60u64 {
+        if s.focus == id { return }
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
+    }
+    assert s.focus == id
+}
+
+test "the import draws in every state" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in ["bringlook", "bringnone", "bringhomes", "bringunread", "bringempty", "bringfew"] {
+            assert shoot(name, .Pl, true, 960.0, 640.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+            assert shoot(name, .En, true, 1280.0, 800.0, false)
+        }
+    }
+}
+
+test "the import that runs or failed draws in every state" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in ["bringlong", "bringend", "bringrun", "bringbad", "bringbusy", "bringaway"] {
+            assert shoot(name, .Pl, true, 960.0, 640.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+            assert shoot(name, .En, true, 1280.0, 800.0, false)
+        }
+    }
+}
+
+test "the shared game options draw in every state" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in ["bringsharewait", "bringshareunread", "bringshareoff", "bringsharepick", "bringshareturn"] {
+            assert shoot(name, .Pl, true, 960.0, 640.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+            assert shoot(name, .En, true, 1280.0, 800.0, false)
+        }
+    }
+}
+
+test "the shared game options that are on draw in every state" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in ["bringsharenofile", "bringshareon", "bringsharesave", "bringsharelost", "bringsharelots", "bringsharefar"] {
+            assert shoot(name, .Pl, true, 960.0, 640.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+            assert shoot(name, .En, true, 1280.0, 800.0, false)
+        }
+    }
+}
+
+test "the keyboard walks a list of hundreds with only the rows near the view drawn" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        // The import list, then the instances that stay apart.
+        for name in ["bringlong", "bringsharelots"] {
+            let s = scene(name, .En)
+            s.page = 0.0
+            s.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
+            r.invalidate(ui.app.MAIN)
+            for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+            let all = s.page_end
+            assert all > 10000.0
+            for shift in [0u32, 2] {
+                if shift != 0 { s.page = s.page_end }
+                let from = s.page
+                let inside: u64 = 0
+                for _i in 0..60u64 {
+                    let _ = r.with_window(ui.app.MAIN) { mut w => assert w.post_event(ui.engine.EV_KEY, shift, ui.engine.HOST_KEY_TAB, 0) }
+                    poke(mut r, mut s, 0, 0, 0)
+                    let ix = r.find_slot(ui.app.MAIN) ?? 0
+                    let slot = r.take_slot(ix)
+                    if move slot is .Some(lw) {
+                        let at = place(lw.session.scene, s.page_id(), lw.session.scene.focused())
+                        r.restore_slot(ix, move lw)
+                        if at is .Some(g) && g.inside {
+                            inside += 1
+                            assert g.by.abs() <= REVEAL
+                        }
+                    }
+                }
+                assert inside > 40 && s.page_end == all
+                assert (s.page - from).abs() > 1000.0
+            }
+        }
+    }
+}
+
+test "groups and the end of the options draw in both themes, languages and sizes" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in GROUP_SHOTS {
+            assert shoot(name, .Pl, true, 1280.0, 800.0, false)
+            assert shoot(name, .En, false, 960.0, 640.0, false)
+        }
+    }
+}
+
+test "Enter twice on Play approves nothing" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = scene("home", .En)
+        s.update(.Show("a"))
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        tab_to(mut r, mut s, ui.Id.root().child("root").child("page").child("body").child("place").child("chamber").child("open").child("head").child("in").child("words").child("play"))
+        s.apply(a_sheet_of("a", []))
+        s.apply(.Held("a"))
+        let asks: Vec<clot.Ask> = [clot.Ask { key: "PreLaunchCommand", text: "/bin/false" }]
+        s.apply(a_sheet_of("a", asks))
+        r.invalidate(ui.app.MAIN)
+        for _i in 0..2u64 { poke(mut r, mut s, 0, 0, 0) }
+        assert s.asking()
+        assert s.focus == s.first_field()
+        s.effects.clear()
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.asking() && s.approved.is_empty() && s.held == "a"
+        // The page and its buttons follow a few presses later.
+        let approve = s.page_id().child("clip").child("all").child("body").child("do").child("approve")
+        tab_to(mut r, mut s, approve)
+    }
+}
+
+test "a group folds and the trash asks from the keyboard" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in ["groupsnone", "endplain"] {
+            let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+            defer r.close()
+            r.set_fonts(fonts("share/clot"))
+            r.set_quit_policy(.Explicit)
+            r.set_idle_wait_ms(0)
+            let s = scene(name, .En)
+            s.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
+            for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+            s.effects.clear()
+            let home = name == "groupsnone"
+            let part = s.page_id().child("clip").child("all").child("body").child("g-Old worlds").child("fold")
+            let ask = s.page_id().child("clip").child("all").child("body").child("trash").child("controls").child("do")
+            let goal = if home { part } else { ask.child("ask") }
+            for _i in 0..60u64 { if s.focus != goal { poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0) } }
+            assert s.focus == goal
+            poke(mut r, mut s, 0, 0, 0)
+            let _ = r.with_window(ui.app.MAIN) { mut w => assert w.screenshot("build/tmp/$name-focus.png") }
+            poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+            if home {
+                assert sent(mut s) == "fold:Old worlds:false"
+                continue
+            }
+            // A second Enter lands on the harmless button.
+            assert s.grouping.sure == "b" && s.focus == goal
+            poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+            assert s.grouping.sure == "" && !sent(mut s).contains("trash")
+            poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+            poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
+            assert s.focus == ask.child("trash")
+            poke(mut r, mut s, 0, 0, 0)
+            let _ = r.with_window(ui.app.MAIN) { mut w => assert w.screenshot("build/tmp/endask-focus.png") }
+            // Only the message goes out; nothing runs it here.
+            poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+            assert sent(mut s) == "trash:b"
+        }
+    }
+}
+
+test "every control of the new form is reached with Tab" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = scene("newloaderlist", .En)
+        s.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        let form = ui.Id.root().child("root").child("page").child("body").child("place").child("chamber").child("in")
+        let left = form.child("left")
+        let pick = form.child("right")
+        for id in [left.child("top").child("prism"), left.child("name").child("in").child("f"), left.child("do").child("create"), left.child("do").child("back"), pick.child("sides").child("game"), pick.child("sides").child("loader"), pick.child("loaders2").child(clot.Loader.NeoForge.uid()), pick.child("list")] {
+            tab_to(mut r, mut s, id)
+        }
+    }
+}

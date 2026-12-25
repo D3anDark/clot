@@ -1,0 +1,106 @@
+namespace clot.mrpack
+
+/// Everything about a new instance that somebody can see: its files, the settings of the pack and the record.
+priv fn shown(dirs: clot.Dirs, id: str) -> str needs { std.sys.Fs } fails { clot.Fault, std.sys.IoError } {
+    let p = pack_of(dirs, id)? ?? NOBODY
+    let own = clot.content.own(dirs, id)?
+    let parts = clot.store.parts(dirs, id)?.map(|c| "${c.uid} ${c.version}")
+    parts.sort()
+    "${tree(clot.content.root(dirs, id)?)?}\n${p.name}|${p.version}|${p.project}|${p.version_id}\n${std.text.join(own.files.map(|f| f.path.clone()), " ")}|${std.text.join(own.known.map(|k| "${k.project}=${k.material}"), " ")}\n${std.text.join(parts, ", ")}"
+}
+
+test "a pack becomes an instance with its record, its lists and what Prism needs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.with_prefix("clot-pack")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let file = "${t.path()}/a.mrpack"
+        pack_at(file, "1.0", "0.15.0", [("mods/a.jar", "P1", ""), ("mods/x.jar", "X1", ""), ("mods/o.jar", "O1", ",'env':{'client':'optional'}"), ("mods/s.jar", "S1", ",'env':{'client':'unsupported'}")], [("overrides/config/a.txt", "one"), ("overrides/options.txt", "o"), ("client-overrides/config/a.txt", "two"), ("client-overrides/mods/own.jar", "J1"), ("server-overrides/server.txt", "s")])?
+        let from = clot.Pack { name: "", version: "", project: "PACK", version_id: "V1" }
+        let id = build(dirs, file, "My pack", from, job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+        let want = "config/a.txt: two\nmods/.index/O.toml: o.jar O1\nmods/.index/P.toml: a.jar P1\nmods/a.jar: P1\nmods/o.jar.disabled: O1\nmods/own.jar: J1\nmods/x.jar: X1\noptions.txt: o\nMill|1.0|PACK|V1\nconfig/a.txt mods/a.jar mods/o.jar mods/own.jar mods/x.jar options.txt|P=speed\nnet.fabricmc.fabric-loader 0.15.0, net.minecraft 1.20.1"
+        std.r#test.assert_msg(shown(dirs, id)?.starts_with(want), shown(dirs, id)?)
+        let home = clot.store.home(dirs, id)?
+        assert(std.sys.Fs.read_text("$home/mrpack/overrides.txt")? == "config/a.txt\noptions.txt\n")
+        assert(std.sys.Fs.read_text("$home/mrpack/client-overrides.txt")? == "config/a.txt\nmods/own.jar\n")
+        assert(std.sys.Fs.read_text("$home/mrpack/modrinth.index.json")?.contains("mods/s.jar"))
+        let cfg = std.sys.Fs.read_text("$home/instance.cfg")?
+        std.r#test.assert_msg(cfg.contains("ManagedPackType=\"modrinth\"") && cfg.contains("ClotMods=\"speed\"") && cfg.contains("name=\"My pack\""), cfg)
+        assert(std.sys.Fs.list("${t.path()}/instances")?.filter(|e| e.name.starts_with(".clot-")).is_empty())
+
+        // Without an answer from the site everything is there all the same, only without ids.
+        let bare = build(dirs, file, "", NOBODY, job, { sums => offline(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+        std.r#test.assert_msg(shown(dirs, bare)?.starts_with("config/a.txt: two\nmods/a.jar: P1\nmods/o.jar.disabled: O1\nmods/own.jar: J1\nmods/x.jar: X1\noptions.txt: o\nMill|1.0||\n"), shown(dirs, bare)?)
+        assert(clot.store.instance(dirs, bare)?.name == "Mill")
+    }
+}
+
+test "a hostile pack makes no instance" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.with_prefix("clot-pack")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let file = "${t.path()}/a.mrpack"
+        let good = entry("mods/a.jar", "")
+        let inner: Vec<(str, u32, u64)> = [("overrides/config", 0o120777u32 << 16, 2), ("overrides/big", 0, 4_000_000_000)]
+        for path in ["overrides/../../../evil", "/etc/evil", "overrides/C:/evil", "overrides/..\\..\\evil", "overrides/mods/.index/a.pw.toml", "overrides/instance.cfg", "overrides/clot-content.json", "overrides/a\nb"] {
+            inner.push((path.clone(), 0, 2))
+        }
+        inner.push(("overrides/fine", 0, 2))
+        for (what, attrs, size) in inner {
+            // The writer refuses such names, so one of the same length is written over.
+            let fake = ""
+            for _ in 0..what.len() { fake.push("x") }
+            let a = zip.Archive.new()
+            a.put("modrinth.index.json", std.bytes.of_str(index_with("")), .Deflated)?
+            a.put_entry(zip.Entry { path: fake.clone(), method: .Stored, crc32: 0x9e83486d, uncompressed_size: 2, raw_compressed: std.bytes.of_str("ab"), version_made_by: 0x0314, external_attrs: attrs })?
+            let raw = a.to_bytes()
+            let turned: u64 = 0
+            for i in 0..raw.len() - what.len() {
+                if raw[i..i + what.len()] == std.bytes.of_str(fake) {
+                    for n in 0..what.len() { raw[i + n] = what.byte(n) }
+                    // The size lies before the name, in the header of the entry and in the directory at the end.
+                    let at = i - if turned == 0 { 8 } else { 22 }
+                    for n in 0..4 { raw[at + n] = (size >> (8 * n) & 0xff).to_u8() }
+                    turned += 1
+                }
+            }
+            assert(turned == 2)
+            std.sys.Fs.write(file, raw)?
+            let got = said(try { build(dirs, file, "", NOBODY, job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })? })
+            if what == "overrides/fine" {
+                // The rest fails for what it is and not for how it was made.
+                assert(std.sys.Fs.read_text("${clot.content.root(dirs, got)?}/fine")? == "ab")
+                break
+            }
+            std.r#test.assert_msg(got == "Refused" || got == "BadData", "$what: $got")
+            std.r#test.assert_msg(tree(t.path())?.lines().len() == 1, "$what: ${tree(t.path())?}")
+        }
+
+        // Each index with what the archive holds beside it.
+        let cases: Vec<(str, str, str)> = [
+            (entry("../../a.jar", ""), "", "Refused")
+            (good.replace("cdn.modrinth.com", "evil.example"), "", "Refused")
+            ("$good,$good", "", "Refused")
+            ("$good,${entry("mods/A.jar", "")}", "", "Refused")
+            (good.clone(), "overrides/mods/A.jar", "Refused")
+            (good.clone(), "overrides/mods/a.jar/x", "Refused")
+            (good.replace("\"fileSize\":3", "\"fileSize\":5000000000"), "", "Refused")
+            (good.clone(), "", "BadData")
+        ]
+        http.ClientStubCtrl.on_get("/data/AAAA/versions/BBBB/a.jar", 200, "abc")
+        for (files, beside, want) in cases {
+            let a = zip.Archive.new()
+            a.put("modrinth.index.json", std.bytes.of_str(index_with(files)), .Deflated)?
+            if !beside.is_empty() { a.put(beside, std.bytes.of_str("x"), .Deflated)? }
+            std.sys.Fs.write(file, a.to_bytes())?
+            let got = said(try { build(dirs, file, "Case", NOBODY, job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })? })
+            std.r#test.assert_msg(got == want, "$files $beside: $got")
+            assert(clot.store.instances(dirs)?.len() == 1)
+        }
+    }
+}

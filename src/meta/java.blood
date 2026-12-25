@@ -1,0 +1,124 @@
+namespace clot.meta
+
+@derive(std.Json)
+priv struct Runtimes { runtimes: Vec<Runtime> = [] }
+
+@derive(std.Json)
+priv struct Runtime {
+    name: str = ""
+    url: str = ""
+    @std.Json(rename: "runtimeOS")
+    system: str = ""
+    @std.Json(rename: "downloadType")
+    way: str = ""
+    checksum: Option<RuntimeSum>
+}
+
+@derive(std.Json)
+priv struct RuntimeSum {
+    @std.Json(rename: "type")
+    kind: str
+    hash: str
+}
+
+@derive(std.Json)
+priv struct Tree { files: Map<str, Leaf> }
+
+@derive(std.Json)
+priv struct Leaf {
+    @std.Json(rename: "type")
+    kind: str
+    target: str = ""
+    executable: bool = false
+    downloads: Option<LeafFiles>
+}
+
+@derive(std.Json)
+priv struct LeafFiles { raw: Artifact }
+
+/// Where everything of one Java goes.
+priv struct Layout {
+    files: Vec<clot.Download>
+    /// From and to.
+    copies: Vec<(str, str)>
+    /// `bin/java` last: until then nobody takes the directory for a working Java.
+    programs: Vec<str>
+}
+
+/// Downloads a Java with one of these major versions into `java/<name>/`: Mojang's own build,
+/// 100 to 240 MB. An interrupted download goes on with what is still missing.
+pub fn bring_java(dirs: clot.Dirs, majors: Vec<u64>, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    job.report(.Java, 0, 1)
+    let r = runtime(dirs, majors, job)?
+    let home = "java/${file_name(r.name)?}"
+    let .Some(sum) = r.checksum else { fail bad("${r.name} has no checksum") }
+    if sum.kind != "sha1" { fail odd("${r.name} has a checksum of the kind ${sum.kind}") }
+    let list = "meta/$JAVA/${file_name(r.name)?}-files.json"
+    clot.net.fetch(dirs, [clot.Download { url: r.url.clone(), path: list.clone(), sum: .Sha1(sum.hash.clone()), size: 0 }], .Java, job)?
+    let l = layout(clot.store.read("${dirs.data}/$list", clot.store.TEXT_MAX)?, home)?
+    clot.net.fetch(dirs, l.files, .Java, job)?
+    for (from, to) in l.copies {
+        job.check()?
+        let at = "${dirs.data}/$to"
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent(at) ?? dirs.data)?
+            let _ = std.sys.Fs.copy_file("${dirs.data}/$from", at)?
+        } catch { e => fail clot.Fault { kind: .Disk, detail: "$at: ${e.kind}" } }
+    }
+    for p in l.programs { runnable("${dirs.data}/$p")? }
+}
+
+priv const JAVA: str = "net.minecraft.java"
+
+priv fn runtime(dirs: clot.Dirs, majors: Vec<u64>, job: clot.Job) -> Runtime needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web } fails { clot.Fault } {
+    let sums = root(job)?
+    let list = package(dirs, sums, JAVA, job)?
+    for m in majors {
+        let version = "java$m"
+        let .Some(e) = list.versions.find(|v| v.version == version) else { continue }
+        let data = verified(dirs, JAVA, version, e.sha256, job)?
+        let all = std.json.decode_bytes<Runtimes>(data) catch { x => fail bad("$JAVA $version: ${x.format()}") }
+        if all.runtimes.find(|r| r.system == "linux-x64" && r.way == "manifest") is .Some(r) { return r }
+    }
+    fail clot.Fault { kind: .NoJava, detail: std.text.join(majors.map(|m| "$m"), ", ") }
+}
+
+/// Links become copies, so nothing in the directory can point out of it.
+priv fn layout(data: [u8], home: str) -> Layout fails { clot.Fault } {
+    let tree = std.json.decode_bytes<Tree>(data) catch { e => fail bad("$home: ${e.format()}") }
+    let l = Layout { files: [], copies: [], programs: [] }
+    let main = false
+    for (raw, leaf) in tree.files.entries() {
+        let path = clot.store.safe_path(raw)?
+        match leaf.kind {
+            "file" => {
+                let .Some(d) = leaf.downloads else { fail bad("$home/$path has no download") }
+                if d.raw.sha1.is_empty() { fail bad("$home/$path has no checksum") }
+                l.files.push(clot.Download { url: d.raw.url.clone(), path: "$home/$path", sum: .Sha1(d.raw.sha1.clone()), size: d.raw.size })
+                if path == "bin/java" { main = true } else if leaf.executable { l.programs.push("$home/$path") }
+            }
+            "link" => {
+                let to = std.path.normalize("${std.path.parent(path) ?? "."}/${leaf.target}")
+                let .Some(end) = tree.files.get_cloned_str(to) else { fail odd("$home/$path points to ${leaf.target}") }
+                // Manual pages of one language under the name of another.
+                if end.kind == "directory" { continue }
+                if end.kind != "file" { fail odd("$home/$path points to ${leaf.target}") }
+                l.copies.push(("$home/$to", "$home/$path"))
+                if end.executable { l.programs.push("$home/$path") }
+            }
+            "directory" => {}
+            k => fail odd("$home/$path is of the kind $k")
+        }
+    }
+    if !main { fail bad("$home has no bin/java") }
+    l.programs.push("$home/bin/java")
+    l
+}
+
+priv fn runnable(path: str) needs { std.sys.Fs } fails { clot.Fault } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o755)?
+    } catch { e => fail clot.Fault { kind: .Disk, detail: "$path: ${e.kind}" } }
+}

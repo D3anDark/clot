@@ -1,0 +1,329 @@
+namespace clot.jar
+
+struct Entry { name: str, data: Vec<u8> }
+
+fn e(name: str, text: str) -> Entry { Entry { name: name.clone(), data: std.bytes.of_str(text) } }
+
+fn pack(entries: Vec<Entry>) -> Vec<u8> {
+    let a = zip.Archive.new()
+    for x in entries { a.put(x.name, x.data.clone(), .Deflated) catch { _ => assert false } }
+    a.to_bytes()
+}
+
+fn read_jar(dir: str, raw: Vec<u8>) -> Vec<About> needs { std.sys.Fs } fails { clot.Fault, std.sys.IoError } {
+    std.sys.Fs.write("$dir/a.jar", raw)?
+    about("$dir/a.jar")?
+}
+
+fn refused(dir: str, raw: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/a.jar", raw)?
+    try { let _ = about("$dir/a.jar")?; false } catch { clot.Fault { .. } => true }
+}
+
+fn fabric_mod(id: str, more: str) -> Entry { e("fabric.mod.json", "{\"schemaVersion\":1,\"id\":\"$id\",\"version\":\"1.0.0\"$more}") }
+
+fn wants(id: str, range: str) -> Wants { Wants { id: id.clone(), range: range.clone() } }
+
+fn mod(id: str, loader: str) -> About { About { id: id.clone(), name: id.clone(), version: "1.0.0", loaders: [loader.clone()], needs: [], breaks: [], provides: [] } }
+
+fn needing(id: str, loader: str, other: str, range: str) -> About { About { needs: [wants(other, range)], ..mod(id, loader) } }
+
+fn held(file: str, a: About) -> Held { Held { file: file.clone(), mods: [a.clone()], sure: true } }
+
+fn on(l: clot.Loader, game: str) -> Setting { Setting { game: game.clone(), loaders: [l], whole: true, strict: true } }
+
+test "jar reads each kind of metadata" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+
+        // Raw line breaks and tabs inside a string, a byte order mark, one id twice in an array.
+        let lax = "\u{FEFF}{\"id\":\"a\",\"name\":\"A\nmod\",\"description\":\"x\n\ty \\\" z\",\"version\":\"1.2\",\"depends\":{\"minecraft\":[\"1.20\",\"1.20.x\"],\"b\":\"*\"},\"breaks\":{\"c\":\"<2\"},\"provides\":[\"d\"]}"
+        assert read_jar(dir, pack([e("fabric.mod.json", lax)]))? == [About {
+            id: "a", name: "A\nmod", version: "1.2", loaders: ["fabric"], needs: [wants("minecraft", "1.20 || 1.20.x"), wants("b", "*")], breaks: [wants("c", "<2")], provides: ["d"]
+        }]
+        assert read_jar(dir, pack([fabric_mod("a", ",\"environment\":\"server\",\"depends\":{\"b\":\"*\"}")]))?[0].needs.is_empty()
+
+        let q = "{\"schema_version\":1,\"quilt_loader\":{\"id\":\"q\",\"version\":\"$${version}\",\"metadata\":{\"name\":\"Q\"},\"depends\":[\"g:x\",{\"id\":\"minecraft\",\"versions\":[\"1.20\",\"1.21\"]},{\"id\":\"o\",\"optional\":true},{\"id\":\"u\",\"unless\":\"v\"},[{\"id\":\"m\"},{\"id\":\"n\"}],{\"id\":\"r\",\"versions\":{\"any\":[\"1\",\"2\"]}},{\"id\":\"w\",\"versions\":{\"all\":[\">=1\",\"<3-\"]}}],\"provides\":[{\"id\":\"p\"},\"s\"]}}"
+        assert read_jar(dir, pack([e("quilt.mod.json", q)]))? == [About {
+            id: "q", name: "Q", version: "", loaders: ["quilt"], needs: [wants("x", "*"), wants("minecraft", "1.20 || 1.21"), wants("r", "1 || 2"), wants("w", ">=1 <3-")], breaks: [], provides: ["p", "s"]
+        }]
+
+        let toml = "[[mods]]\nmodId=\"f\"\nversion=\"$${file.jarVersion}\"\ndisplayName=\"F\"\n[[mods]]\nmodId=\"g\"\nversion=\"2\"\n[[dependencies.f]]\nmodId=\"forge\"\nmandatory=true\nversionRange=\"[47,)\"\n[[dependencies.f]]\nmodId=\"h\"\nmandatory=false\n[[dependencies.g]]\nmodId=\"f\"\nmandatory=true\nside=\"SERVER\"\n"
+        let manifest = "Manifest-Version: 1.0\r\nimplementation-version: 1.2\r\n .3\r\n"
+        let mods = read_jar(dir, pack([e("META-INF/mods.toml", toml), e("META-INF/MANIFEST.MF", manifest), e("mcmod.info", "[{\"modid\":\"old\"}]")]))?
+        assert mods.len() == 2
+        assert mods[0] == About { id: "f", name: "F", version: "1.2.3", loaders: ["forge"], needs: [wants("forge", "[47,)")], breaks: [], provides: [] }
+        assert mods[1].needs.is_empty()
+
+        let neo = "[[mods]]\nmodId=\"n\"\n[[dependencies.n]]\nmodId=\"a\"\n[[dependencies.n]]\nmodId=\"b\"\ntype=\"optional\"\n[[dependencies.n]]\nmodId=\"c\"\ntype=\"incompatible\"\nversionRange=\"*\"\n"
+        assert read_jar(dir, pack([e("META-INF/neoforge.mods.toml", neo)]))? == [About {
+            id: "n", name: "n", version: "", loaders: ["neoforge"], needs: [wants("a", "")], breaks: [wants("c", "*")], provides: []
+        }]
+
+        let info = "{\"modListVersion\":2,\"modList\":[{\"modid\":\"i\",\"name\":\"Example Mod\",\"version\":\"3\",\"requiredMods\":[\"j@[1,)\"],\"useDependencyInformation\":true}]}"
+        assert read_jar(dir, pack([e("mcmod.info", info)]))? == [About { id: "i", name: "i", version: "3", loaders: ["forge"], needs: [wants("j", "[1,)")], breaks: [], provides: [] }]
+        assert read_jar(dir, pack([e("litemod.json", "{\"name\":\"L\",\"revision\":\"7\"}")]))?[0].version == "7"
+        assert read_jar(dir, pack([e("a.class", "x")]))?.is_empty()
+    }
+}
+
+test "jar counts nested mods as provided, down to a limit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let raw = pack([fabric_mod("m5", "")])
+        for i in [4u64, 3, 2, 1, 0] { raw = pack([fabric_mod("m$i", ""), Entry { name: "META-INF/jars/x.jar", data: raw.clone() }]) }
+        assert read_jar(dir, raw)?[0].provides == ["m1", "m2", "m3"]
+        assert look("$dir/a.jar")?.fault.is_some()
+
+        // A jar that only carries another is no mod itself, yet its content counts.
+        let shell = pack([Entry { name: "META-INF/jarjar/k.jar", data: pack([fabric_mod("k", "")]) }])
+        assert read_jar(dir, shell)?.is_empty()
+        assert look("$dir/a.jar")?.mods[0].provides == ["k"]
+
+        // One broken jar inside does not hide the others.
+        let mixed = pack([fabric_mod("a", ""), e("META-INF/jars/bad.jar", "no jar"), Entry { name: "META-INF/jars/k.jar", data: pack([fabric_mod("k", "")]) }])
+        assert read_jar(dir, mixed)?[0].provides == ["k"]
+        assert look("$dir/a.jar")?.fault.is_some()
+
+        let many: Vec<Entry> = [fabric_mod("a", "")]
+        for i in 0..300 { many.push(Entry { name: "$i.jar", data: pack([fabric_mod("k$i", "")]) }) }
+        assert read_jar(dir, pack(many))?[0].provides.len() == 256
+    }
+}
+
+test "jar weighs every description in a file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        // A new instance has no `mods` yet.
+        assert survey(root, [], "1.20.1", [.Quilt], [])?.is_empty()
+        std.sys.Fs.make_dir_all("$root/mods")?
+        std.sys.Fs.write("$root/mods/a.jar", pack([fabric_mod("a", ""), e("META-INF/mods.toml", "[[mods")]))?
+        assert survey(root, ["a.jar"], "1.20.1", [.Forge], [])?.is_empty()
+        let for_forge = "[[mods]]\nmodId=\"b\"\n[[dependencies.b]]\nmodId=\"minecraft\"\nmandatory=true\nversionRange=\"[1.20.1]\"\n[[dependencies.b]]\nmodId=\"gone\"\nmandatory=true\n"
+        let for_neo = "[[mods]]\nmodId=\"b\"\n[[dependencies.b]]\nmodId=\"minecraft\"\nversionRange=\"[1.21,)\"\n"
+        std.sys.Fs.write("$root/mods/b.jar", pack([e("META-INF/mods.toml", for_forge), e("META-INF/neoforge.mods.toml", for_neo)]))?
+        assert survey(root, ["b.jar"], "1.21.1", [.NeoForge], [])?.is_empty()
+        assert survey(root, ["b.jar"], "1.21.1", [.Forge], [])? == [.WrongVersion { file: "b.jar" }]
+        assert survey(root, ["b.jar"], "1.20.1", [.Forge], [])? == [.Missing { file: "b.jar", needs: "gone", project: "" }]
+    }
+}
+
+test "jar refuses hostile files and never waits or traps" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let good = pack([fabric_mod("a", "")])
+        for bad in ["", "PK", "x".repeat(70_000)] {
+            assert refused(dir, std.bytes.of_str(bad))?
+        }
+        // Every single damaged byte gives an answer or a fault.
+        let faults = 0u64
+        for i in 0..good.len() {
+            let raw = good.clone()
+            raw[i] = raw[i] ^ 0xFF
+            if refused(dir, raw)? { faults += 1 }
+            assert refused(dir, good[0..i].to_vec())?
+        }
+        assert faults > 50
+        // Values of the wrong type never trap.
+        for bad in ["5", "\"x\"", "[1]", "{\"a\":[1,{}]}", "null", "[[],{}]"] {
+            let _ = refused(dir, pack([fabric_mod("a", ",\"provides\":$bad,\"depends\":$bad,\"breaks\":$bad,\"name\":$bad")]))?
+            let _ = refused(dir, pack([e("fabric.mod.json", bad)]))?
+            let _ = refused(dir, pack([e("quilt.mod.json", "{\"quilt_loader\":$bad}")]))?
+            let _ = refused(dir, pack([e("quilt.mod.json", "{\"minecraft\":$bad,\"quilt_loader\":{\"id\":\"a\",\"metadata\":$bad,\"provides\":$bad,\"breaks\":$bad,\"depends\":[$bad,{\"id\":\"a\",\"versions\":$bad}]}}")]))?
+            let _ = refused(dir, pack([e("mcmod.info", bad)]))?
+            let _ = refused(dir, pack([e("mcmod.info", "{\"modList\":$bad}")]))?
+            let _ = refused(dir, pack([e("mcmod.info", "[{\"modid\":\"a\",\"useDependencyInformation\":true,\"requiredMods\":$bad}]")]))?
+            let _ = refused(dir, pack([e("litemod.json", bad)]))?
+        }
+        for bad in ["mods=5", "mods=[1]", "dependencies=5\n[[mods]]\nmodId=\"a\"", "dependencies={a=[1,{modId=5,mandatory=\"x\"}]}\n[[mods]]\nmodId=\"a\""] { let _ = refused(dir, pack([e("META-INF/mods.toml", bad)]))? }
+        let bomb = pack([e("fabric.mod.json", " ".repeat(2_000_000))])
+        assert refused(dir, bomb)?
+        let deep = pack([e("fabric.mod.json", "{\"id\":\"a\",\"x\":".concat("[".repeat(500_000)))])
+        assert refused(dir, deep)?
+        assert try { let _ = about(dir)?; false } catch { f => f.kind == .BadData }
+        assert try { let _ = about("$dir/none.jar")?; false } catch { f => f.kind == .Missing }
+    }
+}
+
+fn says(range: str, version: str, loader: str) -> str {
+    match fits(range, version, loader) {
+        .Some(true) => "yes"
+        .Some(false) => "no"
+        .None => "?"
+    }
+}
+
+test "jar understands the version ranges of the loaders" {
+    for c in [
+        ("*", "1.20.1", "yes"), ("", "1.20.1", "yes"), ("1.20.1", "1.20.1", "yes"), ("1.20", "1.20.1", "no"), ("1.21", "1.21.0", "yes"),
+        ("1.20.x", "1.20.6", "yes"), ("1.20.x", "1.20", "yes"), ("1.20.*", "1.21", "no"), ("1.x", "1.21", "yes"), ("x", "2", "yes"), (">1.20.x", "1.21", "?"),
+        (">=1.20 <1.21", "1.20.4", "yes"), (">=1.20 <1.21", "1.21", "no"), (">=1.20.5-", "1.20.5", "yes"), ("<1.21-", "1.21", "no"), (">1.20-beta.1", "1.20", "yes"),
+        ("~1.20.1", "1.20.6", "yes"), ("~1.20.1", "1.21", "no"), ("~1.20.1", "1.20", "no"), ("^1.20", "1.21.4", "yes"), ("^1.20", "26.1", "no"),
+        ("1.19 || 1.20.1", "1.20.1", "yes"), ("1.19 || 1.20", "1.20.1", "no"), ("=1.20.1+build.3", "1.20.1+build.9", "yes"),
+        ("1.20-rc.1", "1.20-rc.2", "?"), ("23w13a_or_b", "1.20", "?"), ("$${mc}", "1.20", "?"), (">=1.20", "24w14a", "?"), (">= 1.20", "1.20", "?"), ("99999999999999999999999", "1", "?")
+    ] { assert says(c.0, c.1, "fabric") == c.2 }
+    assert says("1.20.1", "1.20.4", "quilt") == "yes"
+    assert says("1.20.1", "1.20", "quilt") == "no"
+    for c in [
+        ("[1.20,1.21)", "1.20.6", "yes"), ("[1.20,1.21)", "1.21", "no"), ("[1.20, 1.21]", "1.21.0", "yes"), ("(1.20,)", "1.20", "no"), ("(,1.20]", "1.19.4", "yes"),
+        ("[1.20.1]", "1.20.1", "yes"), ("[1.20.1]", "1.20.2", "no"), ("[1.16],[1.18,1.19)", "1.18.2", "yes"), ("[1.16],[1.18,1.19)", "1.17", "no"),
+        ("1.20.1", "1.12", "yes"), ("*", "1.12", "yes"), ("[1.20,1.21-beta)", "1.21", "?"), ("[1.20", "1.20", "?"), ("(1.20)", "1.20", "?"), ("[]", "1.20", "?"), ("[1,2,3]", "1", "?"), ("[$${mc},)", "1.20", "?"), ("[1.20,)", "1.20.1-0.5.1", "yes")
+    ] { assert says(c.0, c.1, "forge") == c.2 }
+}
+
+test "jar finds each trouble" {
+    let fabric = on(.Fabric, "1.20.1")
+    let files: Vec<Held> = [
+        held("old.jar", needing("old", "fabric", "minecraft", "<1.20")),
+        held("forge.jar", mod("forge_only", "forge")),
+        held("lone.jar", needing("lone", "fabric", "fabric-api", ">=0.90")),
+        held("d1.jar", mod("twin", "fabric")),
+        held("d2.jar", mod("Twin", "fabric")),
+        held("foe.jar", About { breaks: [wants("twin", "<2"), wants("lone", ">1.0.0")], ..mod("foe", "fabric") }),
+        held("fine.jar", needing("fine", "fabric", "fabricloader", ">=99")),
+        held("wants_old.jar", needing("wants_old", "fabric", "old", "*"))
+    ]
+    let found = judge(files, fabric)
+    assert found == [
+        .WrongVersion { file: "old.jar" }, .WrongLoader { file: "forge.jar" }, .Duplicate { files: ["d1.jar", "d2.jar"] },
+        .Missing { file: "lone.jar", needs: "fabric-api", project: "" }, .Incompatible { file: "foe.jar", other: "d1.jar" }
+    ]
+    assert judge(files, Setting { game: "1.20.1", loaders: [], whole: true, strict: true }).is_empty()
+}
+
+test "jar stays silent when it cannot know" {
+    let lone = held("lone.jar", needing("lone", "fabric", "gone", "*"))
+    let odd = held("odd.jar", needing("odd", "fabric", "minecraft", "whatever"))
+    let old = held("old.jar", needing("old", "fabric", "minecraft", "1.19"))
+    assert judge([lone.clone(), old.clone()], Setting { whole: false, ..on(.Fabric, "1.20.1") }) == [.WrongVersion { file: "old.jar" }]
+    assert judge([lone.clone(), old.clone()], Setting { strict: false, ..on(.Fabric, "1.20.1") }).is_empty()
+    assert judge([odd.clone()], on(.Fabric, "1.20.1")).is_empty()
+    assert judge([old.clone()], on(.Fabric, "24w14a")).is_empty()
+    // Quilt runs mods for Fabric, but not the other way round.
+    assert judge([held("a.jar", mod("a", "fabric"))], on(.Quilt, "1.20.1")).is_empty()
+    assert judge([held("a.jar", mod("a", "quilt"))], on(.Fabric, "1.20.1")) == [.WrongLoader { file: "a.jar" }]
+    // NeoForge ran mods for Forge at first.
+    assert judge([held("a.jar", mod("a", "forge"))], on(.NeoForge, "1.20.1")).is_empty()
+    assert judge([held("a.jar", mod("a", "forge"))], on(.NeoForge, "1.21.1")) == [.WrongLoader { file: "a.jar" }]
+    // A file for several loaders counts as the one for this loader, whose words are the only ones heard.
+    let both = Held { file: "both.jar", sure: true, mods: [needing("a", "fabric", "gone", "*"), needing("a", "neoforge", "minecraft", "[1.21,)")] }
+    assert judge([both.clone()], on(.NeoForge, "1.21.1")).is_empty()
+    // The part for this loader may be the unreadable one.
+    assert judge([Held { sure: false, ..held("a.jar", mod("a", "forge")) }, Held { sure: false, ..old.clone() }], on(.Fabric, "1.20.1")).is_empty()
+    assert judge([held("1.jar", mod("a-b", "fabric")), held("2.jar", mod("a_b", "fabric"))], on(.Fabric, "1.20.1")).is_empty()
+    // A nested copy is no duplicate, and it meets a need.
+    let carrier = held("c.jar", About { provides: ["gone"], ..mod("c", "fabric") })
+    assert judge([carrier, lone, held("gone.jar", mod("gone", "fabric"))], on(.Fabric, "1.20.1")).is_empty()
+    // Forge 1.12 knows mods by their code only.
+    assert judge([held("a.jar", needing("a", "forge", "gone", "")), held("b.jar", About { name: "B", ..mod("a", "forge") })], on(.Forge, "1.12.2")).is_empty()
+}
+
+test "jar expects Fabric mods to run where Sinytra Connector is" {
+    let connector = held("connector.jar", About { provides: ["connector"], loaders: [], ..mod("", "") })
+    let guest = held("g.jar", About { breaks: [wants("n", "*")], ..needing("g", "fabric", "minecraft", "1.19") })
+    let host = held("n.jar", needing("n", "neoforge", "fabric_api", "[0.1,)"))
+    let api = held("api.jar", mod("fabric-api", "fabric"))
+    assert judge([connector.clone(), guest.clone(), host, api], on(.NeoForge, "1.21.1")).is_empty()
+    assert judge([guest.clone()], on(.NeoForge, "1.21.1")) == [.WrongLoader { file: "g.jar" }]
+    assert judge([connector.clone(), guest.clone()], on(.Fabric, "1.19")).is_empty()
+}
+
+test "jar looks through 300 mods of an instance in time" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        std.sys.Fs.make_dir_all("$root/mods")?
+        let classes: Vec<Entry> = []
+        for i in 0..500 { classes.push(e("com/example/some/package/Class$i.class", "x".repeat(200))) }
+        let names: Vec<str> = []
+        for i in 0..300 {
+            let inside = pack([fabric_mod("inner$i", ""), e("a.class", "y".repeat(20_000))])
+            let all = classes.clone()
+            all.push(fabric_mod("m$i", ",\"depends\":{\"minecraft\":\">=1.20 <1.21\",\"m${(i + 1) % 300}\":\"*\",\"inner${(i + 7) % 300}\":\">=1\",\"gone\":\"*\"}"))
+            all.push(Entry { name: "META-INF/jars/inner.jar", data: inside })
+            std.sys.Fs.write("$root/mods/$i.jar", pack(all))?
+            names.push("$i.jar")
+        }
+        let from = std.sys.Clock.now()
+        let found = survey(root, names, "1.20.1", [.Fabric], [])?
+        let ms = std.sys.Clock.now().saturating_sub(from) / 1_000_000
+        std.sys.Stdio.eprintln("survey of 300 jars: $ms ms")
+        assert found.len() == 300
+        assert found[0] == .Missing { file: "0.jar", needs: "gone", project: "" }
+        assert ms < 5000
+
+        // What cannot be read hides nothing but the missing ones, and names from an index stay inside.
+        names.push("absent.jar")
+        names.push("../../etc/passwd")
+        std.sys.Fs.write("$root/mods/wrong.jar", pack([e("mcmod.info", "[{\"modid\":\"w\"}]")]))?
+        names.push("wrong.jar")
+        assert survey(root, names, "1.20.1", [.Fabric], [])? == [.WrongLoader { file: "wrong.jar" }]
+    }
+}
+
+test "troubles of an instance come from the mods that are on in it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let part = clot.Part { uid: clot.Loader.uid(.Fabric), version: "0.16.0", auto: false, on: true, patch: "" }
+        let id = clot.store.create(dirs, "a", "1.21.1", .Forest, [part])?.id
+        std.sys.Fs.write("${t.path()}/a.jar", pack([fabric_mod("a", ",\"depends\":{\"b\":\"*\"}")]))?
+        clot.content.add_file(dirs, id, .Mod, "${t.path()}/a.jar")?
+        assert troubles(dirs, id)? == [clot.Trouble.Missing { file: "a.jar", needs: "b", project: "" }]
+        clot.content.switch_addon(dirs, id, .Mod, "a.jar", false)?
+        assert troubles(dirs, id)?.is_empty()
+    }
+}
+
+test "jar tells of a present mod or loader in the wrong version" {
+    let asks: Vec<(str, str, bool)> = [
+        (">=0.19.5", "0.18.4", true), (">=0.18.4", "0.18.4", false), ("~0.18.2", "0.18.4", false), ("~0.17.2", "0.18.4", true),
+        ("^1.2.0", "1.9.0", false), ("^1.2.0", "2.0.0", true), ("0.17.x", "0.18.4", true), ("0.18.x", "0.18.4", false),
+        ("0.17.x || >=0.18.4", "0.18.4", false), ("0.16.x || 0.17.x", "0.18.4", true), (">=1.2.x", "0.1", false), ("newest", "0.1", false), (">=2", "mc1.0", false)
+    ]
+    for (range, have, told) in asks {
+        let runs: Vec<(str, str)> = [("fabricloader", have.clone())]
+        let loader = judge([held("a.jar", needing("a", "fabric", "fabricloader", range))], Setting { runs, whole: false, ..on(.Fabric, "1.21.11") })
+        let want: Vec<clot.Trouble> = if told { [.Unmet { file: "a.jar", needs: "fabricloader", range: range.clone(), have: have.clone() }] } else { [] }
+        assert (range.clone(), loader) == (range.clone(), want)
+        let other = held("b.jar", About { version: have.clone(), ..mod("b-b", "fabric") })
+        let a = held("a.jar", needing("a", "fabric", "b-b", range))
+        let wrong: Vec<clot.Trouble> = if told { [.Unmet { file: "a.jar", needs: "b-b", range: range.clone(), have: have.clone() }] } else { [] }
+        assert (range.clone(), judge([a.clone(), other.clone()], on(.Fabric, "1.21.11"))) == (range.clone(), wrong)
+        // A copy inside another jar may be the right one, and so may one in a jar that cannot be read.
+        assert judge([a.clone(), other.clone(), held("c.jar", About { provides: ["b-b"], ..mod("c", "fabric") })], on(.Fabric, "1.21.11")).is_empty()
+        assert judge([a, other], Setting { whole: false, ..on(.Fabric, "1.21.11") }).is_empty()
+    }
+    let forge: Vec<(str, str)> = [("forge", "47.2.0")]
+    let modern = Setting { runs: forge, ..on(.Forge, "1.20.1") }
+    assert judge([held("a.jar", needing("a", "forge", "forge", "[47.3,)"))], modern) == [.Unmet { file: "a.jar", needs: "forge", range: "[47.3,)", have: "47.2.0" }]
+    assert judge([held("a.jar", needing("a", "forge", "forge", "[46,48)"))], modern).is_empty()
+    assert judge([held("a.jar", needing("a", "forge", "forge", "[50"))], modern).is_empty()
+}
+
+test "jar passes over files no loader reads" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        std.sys.Fs.make_dir_all("$root/mods")?
+        let names: Vec<str> = ["a.jar", "a.jar.bak", "a.jar.old", "b.zip"]
+        for n in names { std.sys.Fs.write("$root/mods/$n", pack([fabric_mod("a", "")]))? }
+        assert survey(root, names, "1.20.1", [.Fabric], [])?.is_empty()
+        // Old Forge read archives of this name as well.
+        let old = pack([e("mcmod.info", "[{\"modid\":\"i\",\"name\":\"I\",\"version\":\"1\"}]")])
+        for n in ["o.jar", "o.zip"] { std.sys.Fs.write("$root/mods/$n", old)? }
+        assert survey(root, ["o.jar", "o.zip"], "1.7.10", [.Forge], [])? == [.Duplicate { files: ["o.jar", "o.zip"] }]
+        assert survey(root, ["o.jar", "o.zip"], "1.20.1", [.Forge], [])?.is_empty()
+    }
+}

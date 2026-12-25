@@ -1,0 +1,270 @@
+namespace clot.meta
+
+/// Checksum of the one byte "x", which every pretend jar holds.
+priv const X: str = "11f6ad8ec52a2984abaafd7c3b516503785c2072"
+
+priv fn sample(name: str) -> Component needs { std.sys.Fs } fails { std.json.Bad } {
+    std.json.decode<Component>(std.sys.Fs.read_text("src/meta/samples/$name.json") ?? "")?
+}
+
+test "an old version puts its natives apart" {
+    provide { std.sys.SystemFs } {
+        let r = merge("i", [sample("lwjgl-2.9.4")?, sample("minecraft-1.8.9")?])?
+        assert r.main_class == "net.minecraft.client.main.Main"
+        assert r.kind == "release"
+        assert r.classpath == [
+            "libraries/net/java/jinput/jinput/2.0.5/jinput-2.0.5.jar"
+            "libraries/net/java/jutils/jutils/1.0.0/jutils-1.0.0.jar"
+            "libraries/org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar"
+            "libraries/org/lwjgl/lwjgl/lwjgl_util/2.9.4-nightly-20150209/lwjgl_util-2.9.4-nightly-20150209.jar"
+            "libraries/com/mojang/netty/1.8.8/netty-1.8.8.jar"
+            "libraries/com/mojang/minecraft/1.8.9/minecraft-1.8.9-client.jar"
+        ]
+        assert r.natives == [
+            "libraries/net/java/jinput/jinput-platform/2.0.5/jinput-platform-2.0.5-natives-linux.jar"
+            "libraries/org/lwjgl/lwjgl/lwjgl-platform/2.9.4-nightly-20150209/lwjgl-platform-2.9.4-nightly-20150209-natives-linux.jar"
+        ]
+        assert r.java_majors == [8]
+        assert r.game_args[0..2] == ["--username", "$${auth_player_name}"]
+        assert r.files.len() == 9
+        assert r.files[0].path == "assets/indexes/1.8.json"
+    }
+}
+
+test "a new version keeps natives on the class path" {
+    provide { std.sys.SystemFs } {
+        let r = merge("i", [sample("lwjgl-3.4.3")?, sample("minecraft-26.4.1")?])?
+        assert r.classpath == [
+            "libraries/org/lwjgl/lwjgl-natives-linux/3.4.3-mojang/lwjgl-natives-linux-3.4.3-mojang.jar"
+            "libraries/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang.jar"
+            "libraries/at/yawk/lz4/lz4-java/1.12.1-mojang/lz4-java-1.12.1-mojang.jar"
+            "libraries/com/mojang/jtracy-natives-linux/1.14.42/jtracy-natives-linux-1.14.42.jar"
+            "libraries/com/mojang/minecraft/26.4.1/minecraft-26.4.1-client.jar"
+        ]
+        assert r.natives.is_empty()
+        assert r.jvm_args == ["-XX:StackShadowPages=32", "-XX:+UnlockDiagnosticVMOptions", "-XX:-UseBASE64Intrinsics"]
+        assert r.traits[0] == "XR:Initial"
+        assert r.java_majors == [25]
+    }
+}
+
+test "the last fitting rule decides" {
+    let cases: Vec<(str, bool)> = [
+        ("[]", true)
+        ("[{\"action\":\"allow\"}]", true)
+        ("[{\"action\":\"allow\"},{\"action\":\"disallow\",\"os\":{\"name\":\"linux\"}}]", false)
+        ("[{\"action\":\"disallow\"},{\"action\":\"allow\",\"os\":{\"name\":\"linux\"}}]", true)
+        ("[{\"action\":\"allow\",\"os\":{\"name\":\"linux-arm64\"}}]", false)
+        ("[{\"action\":\"disallow\",\"os\":{\"name\":\"osx\"}}]", false)
+    ]
+    for (text, want) in cases { assert (text.clone(), allows(std.json.decode<Vec<Rule>>(text)?)) == (text.clone(), want) }
+}
+
+test "the higher library version wins" {
+    provide { std.sys.SystemFs } {
+        for (a, b, want) in [("1.10", "1.9", true), ("1.9", "1.10", false), ("1.0", "1.0", false), ("1.0.1", "1.0", true), ("1.0", "1.0-rc1", true), ("1.0-rc1", "1.0", false), ("2.0-beta9", "2.0-beta10", false)] {
+            assert newer(a, b) == want
+        }
+        let main = sample("minecraft-1.8.9")?
+        let other = sample("lwjgl-2.9.4")?
+        let up = main.libraries[0].clone()
+        up.name = "com.mojang:netty:1.8.10"
+        other.libraries = [up]
+        let r = merge("i", [main, other])?
+        assert r.classpath == ["libraries/com/mojang/netty/1.8.10/netty-1.8.10.jar", "libraries/com/mojang/minecraft/1.8.9/minecraft-1.8.9-client.jar"]
+    }
+}
+
+test "data the launcher cannot honor is refused" {
+    provide { std.sys.SystemFs } {
+        let lw = sample("lwjgl-2.9.4")?
+        lw.libraries[0].extract = Option.Some(Extract { exclude: ["META-INF/", "a/"] })
+        let old = sample("minecraft-1.8.9")?
+        let kind = try { let _ = merge("i", [old, lw])?; clot.FaultKind.Busy } catch { f => f.kind }
+        assert kind == .Refused
+        for text in ["{\"objects\":{},\"virtual\":true}", "{\"objects\":{},\"map_to_resources\":true}"] {
+            let k = try { let _ = objects(std.bytes.of_str(text), "legacy")?; clot.FaultKind.Busy } catch { f => f.kind }
+            assert k == .Refused
+        }
+        let k = try { let _ = objects(std.bytes.of_str("{\"objects\":{\"a\":{\"hash\":\"../../x\",\"size\":1}}}"), "1")?; clot.FaultKind.Busy } catch { f => f.kind }
+        assert k == .BadData
+    }
+}
+
+priv fn sum256(text: str) -> str {
+    let s = std.crypto.Sha256.new()
+    s.update(std.bytes.of_str(text))
+    std.enc.hex_str(s.finish())
+}
+
+priv fn sum1(text: str) -> str {
+    let s = std.crypto.Sha1.new()
+    s.update(std.bytes.of_str(text))
+    std.enc.hex_str(s.finish())
+}
+
+/// A whole pretend site with one version "1.0 Pre 1". `note` changes the version file and all sums above it, "broken" is "one" with a wrong version file.
+priv fn site(note: str) needs { http.ClientStubCtrl } {
+    let assets = "{\"objects\":{\"a\":{\"hash\":\"$X\",\"size\":1}}}"
+    let mark = if note == "broken" { "one" } else { note.clone() }
+    let main = "{\"uid\":\"net.minecraft\",\"version\":\"1.0 Pre 1\",\"order\":-2,\"type\":\"snapshot\",\"note\":\"$mark\",\"mainClass\":\"M\",\"minecraftArguments\":\"--a $${b}\",\"compatibleJavaMajors\":[8],\"requires\":[{\"uid\":\"org.lwjgl3\",\"suggests\":\"3\"}],\"assetIndex\":{\"id\":\"1\",\"url\":\"https://piston-meta.mojang.com/1.json\",\"sha1\":\"${sum1(assets)}\",\"size\":${assets.len()}},\"mainJar\":{\"name\":\"m:game:1:client\",\"downloads\":{\"artifact\":{\"url\":\"https://piston-data.mojang.com/client.jar\",\"sha1\":\"$X\",\"size\":1}}},\"libraries\":[]}"
+    let lwjgl = "{\"uid\":\"org.lwjgl3\",\"version\":\"3\",\"order\":-1,\"libraries\":[{\"name\":\"o:l:3\",\"downloads\":{\"artifact\":{\"url\":\"https://libraries.minecraft.net/l.jar\",\"sha1\":\"$X\",\"size\":1}}}]}"
+    let games = "{\"versions\":[{\"version\":\"0.9\",\"type\":\"release\",\"releaseTime\":\"2020-01-01T01:00:00+02:00\",\"sha256\":\"00\"},{\"version\":\"1.0 Pre 1\",\"type\":\"snapshot\",\"releaseTime\":\"2020-01-01T00:30:00+00:00\",\"sha256\":\"${sum256(main)}\"}]}"
+    let lwjgls = "{\"versions\":[{\"version\":\"3\",\"releaseTime\":\"2020-01-01T00:00:00+00:00\",\"sha256\":\"${sum256(lwjgl)}\"}]}"
+    let root = "{\"packages\":[{\"uid\":\"net.minecraft\",\"sha256\":\"${sum256(games)}\"},{\"uid\":\"org.lwjgl3\",\"sha256\":\"${sum256(lwjgls)}\"}]}"
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get("/v1/index.json", 200, root)
+    http.ClientStubCtrl.on_get("/v1/net.minecraft/index.json", 200, games)
+    http.ClientStubCtrl.on_get("/v1/net.minecraft/1.0%20Pre%201.json", 200, if note == "broken" { "{}" } else { main.clone() })
+    http.ClientStubCtrl.on_get("/v1/org.lwjgl3/index.json", 200, lwjgls)
+    http.ClientStubCtrl.on_get("/v1/org.lwjgl3/3.json", 200, lwjgl)
+    http.ClientStubCtrl.on_get("/1.json", 200, assets)
+    http.ClientStubCtrl.on_get("/client.jar", 200, "x")
+    http.ClientStubCtrl.on_get("/l.jar", 200, "x")
+    http.ClientStubCtrl.on_get("/11/$X", 200, "x")
+}
+
+priv fn only(version: str) -> Vec<clot.Part> { [clot.Part { uid: GAME, version: version.clone() }] }
+
+priv fn tried(dir: str, version: str, job: clot.Job) -> Result<clot.Game, clot.FaultKind> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } {
+    try { Result.Ok(install(clot.Dirs { data: dir.clone(), share: "/nowhere" }, "i", only(version), job)?) } catch { f => Result.Err(f.kind) }
+}
+
+test "an installed version needs no connection, whatever the lists say later" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let key = key_of("i", only("1.0 Pre 1"))
+        let record = record_path(dirs, key)
+        assert tried(dirs.data, "1.0 Pre 1", job) == Result.Err(clot.FaultKind.Offline)
+
+        site("one")
+        http.ClientStubCtrl.clear_requests()
+        let .Ok(first) = tried(dirs.data, "1.0 Pre 1", job) else { assert false; return }
+        assert http.ClientStubCtrl.request_count() == 9
+        assert first == clot.Game { version: "1.0 Pre 1", kind: "snapshot", main_class: "M", classpath: ["libraries/o/l/3/l-3.jar", "libraries/m/game/1/game-1-client.jar"], natives: [], jvm_args: [], game_args: ["--a", "$${b}"], asset_index: "1", java_majors: [8], traits: [] }
+        for p in first.classpath { assert std.sys.Fs.read_text("${dirs.data}/$p")? == "x" }
+        assert std.sys.Fs.read_text("${dirs.data}/assets/objects/11/$X")? == "x"
+        assert tried(dirs.data, "1.0 Pre 1", job) == Result.Ok(first.clone())
+        assert http.ClientStubCtrl.request_count() == 9
+        assert tried(dirs.data, "7", job) == Result.Err(clot.FaultKind.Missing)
+        // Only a listed version becomes a file name, and that only as one segment.
+        assert tried(dirs.data, "../7", job) == Result.Err(clot.FaultKind.Missing)
+        let kind = try { let _ = verified(dirs, GAME, "../7", "", job)?; "" } catch { f => "${f.kind}" }
+        assert kind == "FaultKind.Refused"
+
+        site("two")
+        let list = versions(dirs, job)?
+        assert list.len() == 2 && list[0].id == "1.0 Pre 1" && list[1].kind == "release"
+        http.ClientStubCtrl.clear_routes()
+        assert versions(dirs, job)? == list
+        assert tried(dirs.data, "1.0 Pre 1", job) == Result.Ok(first.clone())
+
+        // Without the record the list on disk names a version file that never arrived.
+        std.sys.Fs.write_atomic(record, std.bytes.of_str("{\"version\":"))?
+        assert tried(dirs.data, "1.0 Pre 1", job) == Result.Err(clot.FaultKind.Offline)
+        site("two")
+        assert tried(dirs.data, "1.0 Pre 1", job) == Result.Ok(first.clone())
+        assert saved(record, key) is .Some(_)
+        // A record from before the class path order changed.
+        let old = std.sys.Fs.read_text(record)?.replace("\"key\":\"$LAYOUT", "\"key\":\"1")
+        std.sys.Fs.write_atomic(record, old)?
+        assert saved(record, key) is .None
+    }
+}
+
+/// The site turns right after three requests.
+priv layer Healing: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if http.ClientStubCtrl.request_count() == 3 { site("one") }
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+test "a version file with a wrong checksum is asked for again and never kept" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        let dir = t.path().clone()
+        site("broken")
+        assert tried(dir, "1.0 Pre 1", job) == Result.Err(clot.FaultKind.BadData)
+        assert http.ClientStubCtrl.request_count() == 2 + TRIES
+        assert !std.sys.Fs.exists("$dir/meta/net.minecraft/1.0 Pre 1.json")?
+        assert !std.sys.Fs.exists("$dir/meta/installed")?
+        http.ClientStubCtrl.clear_requests()
+        provide { Healing, clot.net.ViaHttp } { assert tried(dir, "1.0 Pre 1", job) is .Ok(_) }
+    }
+}
+
+test "a stopped install leaves no record" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        let dir = t.path().clone()
+        site("one")
+        http.ClientStubCtrl.set_chunk_size(1)
+        let seen = false
+        let ended = scope {
+            let work = fork { tried(dir, "1.0 Pre 1", job) }
+            for _ in 0..1_000_000 {
+                if http.ClientStubCtrl.request_count() >= 3 { seen = true; break }
+                std.tasks.fiber_yield()
+            }
+            job.cancel.store(true, .Release)
+            work.join_ok()
+        }
+        assert seen && ended == Result.Err(clot.FaultKind.Canceled)
+        for d in ["meta", "meta/net.minecraft", "meta/org.lwjgl3", "meta/installed", "assets/indexes", "libraries"] {
+            for e in std.sys.Fs.list("$dir/$d") ?? [] { assert !e.name.contains(".part") && !e.name.contains(".tmp") }
+        }
+        assert !std.sys.Fs.exists("$dir/meta/installed")?
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a site that answers nonsense leaves the saved version list" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let answers: Vec<(u16, str)> = [(404, "x"), (200, "<html>login</html>"), (503, "x")]
+        for (status, body) in answers {
+            site("one")
+            let list = versions(dirs, job)?
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.set_default_reply(Option.Some(http.StubReply.Ok { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) }))
+            let now: Result<Vec<clot.Version>, clot.FaultKind> = try { Result.Ok(versions(dirs, job)?) } catch { f => Result.Err(f.kind) }
+            assert (status, now) == (status, Result.Ok(list))
+        }
+        job.cancel.store(true, .Release)
+        let stopped = try { let _ = versions(dirs, job)?; false } catch { f => f.kind == .Canceled }
+        assert stopped
+        job.cancel.store(false, .Release)
+        std.sys.Fs.remove_tree("${dirs.data}/meta")?
+        let bare: Option<clot.FaultKind> = try { let _ = versions(dirs, job)?; Option.None } catch { f => Option.Some(f.kind) }
+        assert bare == Option.Some(clot.FaultKind.Offline)
+    }
+}
+
+test "a checksum of metadata may be in upper case" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        http.ClientStubCtrl.on_get("/v1/u/1.json", 200, "x")
+        assert verified(clot.Dirs { data: t.path().clone(), share: "/nowhere" }, "u", "1", sum256("x").upper(), job)? == b"x".to_vec()
+    }
+}

@@ -1,0 +1,579 @@
+namespace clot
+
+/// Why something did not work. Every module fails with this one type.
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    /// No connection, and nothing usable on disk.
+    Offline
+    /// A file or an answer that does not have the expected shape, size or checksum.
+    BadData
+    /// Reading or writing failed.
+    Disk
+    /// The named thing does not exist.
+    Missing
+    /// The input breaks a rule: a bad name, an unsafe path, too large.
+    Refused
+    /// No installed Java fits this version.
+    NoJava
+    /// The player pressed Cancel.
+    Canceled
+    /// The instance already runs.
+    Busy
+}
+
+/// `detail` names the file, address or rule. It never holds a token.
+@derive(Eq, Show)
+pub struct Fault {
+    pub kind: FaultKind
+    pub detail: str
+}
+
+/// `data` is the player's data directory, `share` the bundled files. Both absolute.
+///
+/// Under `data`: `instances/<id>/{instance.cfg,mmc-pack.json,minecraft/}`, `libraries/`,
+/// `assets/{indexes,objects}/`, `java/<name>/`, `meta/`, `runs/<run>/`, `accounts.json`,
+/// `instgroups.json`, `clot.cfg` (common settings, Prism's format and key names), `shared/` (common game options).
+pub struct Dirs {
+    pub data: str
+    pub share: str
+}
+
+/// Work the player can watch and cancel. `out` is bounded: progress uses `try_send` and may be
+/// dropped when it is full. Loops look at `cancel` between files and between chunks. The window
+/// clears `cancel` when it sends `Cmd.Play` and sets it for Cancel and when it closes.
+pub struct Job {
+    pub out: std.sync.Channel<Event>
+    pub cancel: std.sync.Atomic<bool>
+}
+
+/// `room` bounds the events the window has not read yet.
+pub fn Job.new(room: u64) -> Job {
+    Job { out: std.sync.Channel.new<Event>(room), cancel: std.sync.Atomic.new(false) }
+}
+
+/// Drops unread events.
+pub fn Job.close(move j: Job) {
+    let Job { out, cancel } = move j
+    std.sync.Channel.release(move out)
+    let _ = std.sync.Atomic.into_inner(move cancel)
+}
+
+/// Fails with `.Canceled` once the player canceled.
+pub fn Job.check(j: Job) fails { Fault } {
+    if j.cancel.load(.Acquire) { fail Fault { kind: .Canceled, detail: "" } }
+}
+
+/// Reports progress; a full channel drops the report.
+pub fn Job.report(j: Job, step: Step, done: u64, total: u64) {
+    let _ = j.out.try_send(.Progress { step, done, total })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Metadata, Libraries, Assets, Java, Mods, Starting }
+
+@derive(Eq, Show)
+pub enum Sum { None, Sha1(str), Sha256(str), Sha512(str), Md5(str) }
+
+/// One file to have on disk. `path` is relative to `Dirs.data`; `size` 0 means unknown.
+@derive(Eq, Show)
+pub struct Download {
+    pub url: str
+    pub path: str
+    pub sum: Sum
+    pub size: u64
+    /// Any server with a public name will do, not only those Clot knows. For packs whose authors host files themselves.
+    pub any: bool = false
+}
+
+/// One game version from the list. `kind` is `release`, `snapshot`, `old_beta` and so on.
+@derive(Eq, Show)
+pub struct Version {
+    pub id: str
+    pub kind: str
+    pub released: str
+}
+
+/// A mod loader that can be added to an instance.
+@derive(Copy, Eq, Show)
+pub enum Loader { Fabric, Quilt, Forge, NeoForge }
+
+/// The name of its component, as in `mmc-pack.json`.
+pub fn Loader.uid(l: Loader) -> str {
+    match l {
+        .Fabric => "net.fabricmc.fabric-loader"
+        .Quilt => "org.quiltmc.quilt-loader"
+        .Forge => "net.minecraftforge"
+        .NeoForge => "net.neoforged"
+    }
+}
+
+/// One component of an instance, in the order of `mmc-pack.json`.
+@derive(Eq, Show)
+pub struct Part {
+    pub uid: str
+    pub version: str
+    /// Present only because another component needs it.
+    pub auto: bool = false
+    /// False for a part the player turned off.
+    pub on: bool = true
+    /// The instance's own description of the component, which replaces the one from the site.
+    pub patch: str = ""
+}
+
+/// A version with everything it needs already on disk. Paths are relative to `Dirs.data`.
+@derive(Eq, Show)
+pub struct Game {
+    pub version: str
+    pub kind: str
+    pub main_class: str
+    /// In class path order, with the game's own jar last.
+    pub classpath: Vec<str>
+    /// Jars whose contents are unpacked beside the run (old versions only).
+    pub natives: Vec<str>
+    pub jvm_args: Vec<str>
+    /// The game's arguments with `${...}` placeholders still in place.
+    pub game_args: Vec<str>
+    pub asset_index: str
+    pub java_majors: Vec<u64>
+    pub traits: Vec<str>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Biome { Forest, Snow, Desert, Nether, End }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Material { World, Speed, Tech, Magic, Interface, Library }
+
+@derive(Eq, Show)
+pub struct Instance {
+    /// The directory name.
+    pub id: str
+    pub name: str
+    pub version: str
+    pub biome: Biome
+    pub seed: u64
+    /// One entry per mod whose material is known.
+    pub mods: Vec<Material>
+    pub played_s: u64
+    /// Unix time in milliseconds, 0 when never played.
+    pub last_played_ms: u64
+}
+
+/// What a file added to an instance is. `Pack` exists only on a site, as something to install.
+@derive(Copy, Eq, Hash, Show)
+pub enum Kind { Mod, Resources, Shader, Pack }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Site { None, Modrinth, CurseForge, Ftb, AtLauncher, Technic }
+
+/// One mod, resource pack or shader of an instance.
+@derive(Eq, Show)
+pub struct Addon {
+    pub kind: Kind
+    /// The name in its directory, without `.disabled`.
+    pub file: str
+    pub on: bool
+    /// From the index or the file itself, else `file`.
+    pub name: str
+    pub version: str
+    pub size: u64
+    pub site: Site
+    /// The site's ids, empty without a site.
+    pub project: str
+    pub version_id: str
+    /// Nothing until the site named a category.
+    pub material: Option<Material>
+    /// Came with the modpack, so an update of the pack may replace it.
+    pub pack: bool
+}
+
+/// What would keep the game from starting, found before it does. `file` is an `Addon.file`.
+@derive(Eq, Show)
+pub enum Trouble {
+    WrongVersion { file: str }
+    WrongLoader { file: str }
+    /// `project` is the id on Modrinth, when it is known.
+    Missing { file: str, needs: str, project: str }
+    Duplicate { files: Vec<str> }
+    Incompatible { file: str, other: str }
+    /// `needs` is there, a mod or the loader, but its version `have` is not in `range`.
+    Unmet { file: str, needs: str, range: str, have: str }
+}
+
+/// A page of search results starts at `from`. With an instance only what fits its version and loader is found.
+@derive(Eq, Show)
+pub struct Query {
+    pub kind: Kind
+    pub text: str
+    pub instance: str
+    pub from: u64
+    pub site: Site = .Modrinth
+}
+
+/// One project on a site.
+@derive(Eq, Show)
+pub struct Hit {
+    pub project: str
+    pub slug: str
+    pub kind: Kind
+    pub title: str
+    pub author: str
+    pub summary: str
+    /// Empty without a picture.
+    pub icon: str
+    pub downloads: u64
+    pub material: Option<Material>
+    /// A large picture of what it looks like in the game, empty without one.
+    pub picture: str = ""
+    /// The page to open in a browser, empty when unknown.
+    pub page: str = ""
+}
+
+/// A file the player has to download with a browser, and the directory of the game it belongs to.
+@derive(Eq, Show)
+pub struct Manual {
+    pub name: str
+    /// Empty when the site does not say it.
+    pub sha1: str
+    pub page: str
+    pub folder: str
+}
+
+/// One version of a project. `channel` is `release`, `beta` or `alpha`.
+@derive(Eq, Show)
+pub struct Release {
+    pub id: str
+    pub number: str
+    pub channel: str
+    pub released: str
+    pub games: Vec<str>
+    pub loaders: Vec<str>
+}
+
+/// A newer version of an addon.
+@derive(Eq, Show)
+pub struct Update {
+    pub kind: Kind
+    pub file: str
+    pub from: str
+    pub to: str
+    pub version_id: str
+    /// The player told Prism to leave it as it is, or it came with a pack Prism installed.
+    pub locked: bool = false
+}
+
+/// The modpack an instance was made from. The ids are empty for one from a file.
+@derive(Eq, Show)
+pub struct Pack {
+    pub name: str
+    pub version: str
+    pub project: str
+    pub version_id: str
+}
+
+/// What an update of a modpack did. Paths are relative to the game directory.
+@derive(Eq, Show)
+pub struct PackReport {
+    pub added: Vec<str>
+    pub removed: Vec<str>
+    /// Changed by the player and by the pack: the player's file stayed.
+    pub kept: Vec<str>
+    /// Optional files, which the player can add.
+    pub optional: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Survival, Creative, Adventure, Spectator, Hardcore }
+
+@derive(Eq, Show)
+pub struct World {
+    /// The directory under `saves/`.
+    pub dir: str
+    pub name: str
+    pub version: str
+    pub mode: Mode
+    pub last_played_ms: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct Server { pub name: str, pub address: str }
+
+@derive(Eq, Show)
+pub struct Shot { pub file: str, pub taken_ms: u64, pub size: u64 }
+
+/// `uuid` is 32 lowercase hex digits without dashes. `token` never reaches a command line or a log.
+@derive(Eq)
+pub struct Account {
+    pub name: str
+    pub uuid: str
+    pub token: str
+}
+
+@derive(Eq, Show)
+pub struct Java {
+    pub path: str
+    pub major: u64
+}
+
+@derive(Eq, Show)
+pub struct EnvVar {
+    pub name: str
+    pub value: str
+}
+
+/// What one start uses: the instance's value where its gate (`OverrideMemory` and so on) is on,
+/// else the common one. Names of the keys are Prism's.
+@derive(Eq, Show)
+pub struct Settings {
+    /// `JavaPath`. Empty picks one that fits the version.
+    pub java: str = ""
+    /// `IgnoreJavaCompatibility`: use `java` even when its version does not fit.
+    pub any_java: bool = false
+    /// `JvmArgs`, already split.
+    pub jvm_args: Vec<str>
+    pub min_mib: u64 = 0
+    /// 0 leaves the size to Clot.
+    pub max_mib: u64 = 0
+    pub maximized: bool = false
+    pub width: u64 = 854
+    pub height: u64 = 480
+    pub env: Vec<EnvVar>
+    pub gamemode: bool = false
+    pub mangohud: bool = false
+    pub discrete_gpu: bool = false
+    pub zink: bool = false
+    /// Empty where the game brings its own library.
+    pub openal: str = ""
+    pub glfw: str = ""
+    pub sdl: str = ""
+    pub online_fixes: bool = false
+    /// `RecordGameTime`.
+    pub count_time: bool = true
+    /// `JoinServerOnLaunchAddress` and `JoinWorldOnLaunch`, empty when off.
+    pub server: str = ""
+    pub world: str = ""
+    /// `PreLaunchCommand`, `WrapperCommand`, `PostExitCommand`. Empty until the player approved them.
+    pub before: str = ""
+    pub wrapper: str = ""
+    pub after: str = ""
+}
+
+/// A command or a variable that has to be shown before it may run. `key` is the setting it comes from,
+/// and with the key `Env` the text is `NAME=value`.
+@derive(Eq, Show)
+pub struct Ask { pub key: str, pub text: str }
+
+/// One group of the instance list, as in `instgroups.json`.
+@derive(Eq, Show)
+pub struct Group {
+    pub name: str
+    pub hidden: bool
+    pub ids: Vec<str>
+}
+
+/// The kinds of game options that instances can share.
+@derive(Copy, Eq, Hash, Show)
+pub enum Topic { Volume, Controls, Camera, Accessibility, Chat, Language, Performance }
+
+/// Which game options follow the player from instance to instance.
+@derive(Eq, Show)
+pub struct Sharing {
+    pub on: bool
+    pub topics: Vec<Topic>
+    /// Instances that keep their own options.
+    pub apart: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Starting, Running, Exited { code: i64 }, Lost }
+
+/// One started game. `run` is the directory name under `runs/`.
+@derive(Eq, Show)
+pub struct Run {
+    pub run: str
+    pub instance: str
+    pub phase: Phase
+    pub started_ms: u64
+}
+
+/// New log lines and the place to continue from. `reset` tells the window to drop older lines.
+@derive(Eq, Show)
+pub struct LogChunk {
+    pub lines: Vec<str>
+    pub next: u64
+    pub reset: bool
+}
+
+/// Language of the window.
+@derive(Copy, Eq, Show)
+pub enum Lang { En, Pl }
+
+/// One change of an instance. With an empty id only `Set` works, on the common settings.
+pub enum Change {
+    /// A key of `instance.cfg`.
+    Set { key: str, value: str }
+    /// Lets these commands run, when they are still the ones that wait.
+    Approve { seen: Vec<Ask> }
+    Rename(str)
+    /// "" takes it out of its group.
+    Group(str)
+    /// Another game version or loader.
+    Base { version: str, loader: Option<Loader>, loader_version: str }
+    Enable { uid: str, on: bool }
+    Drop(str)
+}
+
+/// From the window to the worker.
+pub enum Cmd {
+    /// Names, instances, groups and games that still run.
+    Load
+    /// The version list, from the network when there is one.
+    Versions
+    /// Saves a name if it is new and picks it.
+    PickName(str)
+    /// Saves the theme for the next start.
+    KeepNight(bool)
+    Create { name: str, version: str, biome: Biome, loader: Option<Loader>, loader_version: str }
+    /// Starts nothing and answers `Held` while commands wait for approval, unless `without` them.
+    Play { id: str, without: bool, join: Join }
+    Stop(str)
+    /// Read the log of this instance from this place.
+    Tail { instance: str, from: u64 }
+    /// Ask how the started games are doing.
+    Runs
+    /// The settings and components of an instance, or the common settings with "".
+    Open(str)
+    Change { id: str, change: Change }
+    Copy { id: str, name: str }
+    /// Moves an instance to the trash.
+    Trash(str)
+    HideGroup { name: str, hidden: bool }
+    RenameGroup { from: str, to: str }
+    Sharing
+    /// `source` is the instance whose options start the profile, or "".
+    Share { sharing: Sharing, source: str }
+    /// The versions of a loader that fit a game version.
+    Loaders { loader: Loader, version: str }
+    /// Where another launcher keeps its instances.
+    Homes
+    Shelf(str)
+    Import { home: str, ids: Vec<str> }
+    Do(Errand)
+}
+
+/// Where a started game goes at once. `Settings` leaves it to the settings of the instance.
+@derive(Eq, Show)
+pub enum Join { Settings, World(str), Server(str) }
+
+/// Work on what an instance holds: mods and packs, worlds, servers, screenshots. What changes the add-ons is
+/// answered with `Addons` too.
+@derive(Eq, Show)
+pub enum Errand {
+    Addons(str)
+    Search(Query)
+    /// `instance` narrows the versions to those that fit it; "" gives all.
+    Releases { site: Site, project: str, kind: Kind, instance: str }
+    Updates(str)
+    /// `version_id` "" takes the newest that fits.
+    Add { id: str, site: Site, project: str, version_id: str }
+    Update { id: str, what: Vec<Update> }
+    Switch { id: str, kind: Kind, file: str, on: bool }
+    /// Moves an add-on to the trash.
+    Drop { id: str, kind: Kind, file: str }
+    /// A new instance from a pack of a site.
+    GetPack { site: Site, project: str, version_id: str, name: str }
+    /// A new instance from a `.mrpack` on this disk.
+    OpenPack { file: str, name: str }
+    UpdatePack { id: str, version_id: str }
+    /// Finishes a pack update that was cut off, or takes it back.
+    FinishPack(str)
+    AbandonPack(str)
+    /// The files a pack made from this instance could hold.
+    PackFiles(str)
+    SavePack { id: str, files: Vec<str>, to: str }
+    Worlds(str)
+    DropWorld { id: str, dir: str }
+    Servers(str)
+    SaveServers { id: str, list: Vec<Server> }
+    Shots(str)
+    DropShot { id: str, file: str }
+    /// Shows a screenshot, or with "" the directory of them, in the program of the desktop.
+    OpenShot { id: str, file: str }
+    /// Shows the files of the instance in the program of the desktop.
+    OpenFolder(str)
+    /// Shows a page of a site in the browser.
+    OpenPage(str)
+    /// Keeps the player's key for CurseForge. Never show or log it.
+    FlameKey(str)
+    /// Each picture is answered on its own. `edge` is the longer side in pixels.
+    Pictures { list: Vec<Picture>, edge: u64 }
+}
+
+@derive(Eq, Show)
+pub enum Picture { Icon(str), Cover(str), World { id: str, dir: str }, Shot { id: str, file: str } }
+
+@derive(Eq, Show)
+pub enum Answer {
+    /// `unfinished` says that a pack update was cut off.
+    Addons { id: str, list: Vec<Addon>, troubles: Vec<Trouble>, pack: Option<Pack>, unfinished: bool }
+    Found { query: Query, hits: Vec<Hit>, total: u64 }
+    Releases { project: str, instance: str, list: Vec<Release> }
+    Updates { id: str, list: Vec<Update> }
+    /// The files that came, dependencies included.
+    Added { id: str, files: Vec<str> }
+    /// Files of a new pack, or of an added mod, that only a browser may fetch.
+    ByHand { id: str, list: Vec<Manual> }
+    /// Lines about files that stayed as they were.
+    Updated { id: str, stayed: Vec<str> }
+    PackUpdated { id: str, report: PackReport }
+    PackFiles { id: str, list: Vec<str> }
+    /// `notes` are what the file could not hold.
+    Saved { id: str, to: str, notes: Vec<str> }
+    Worlds { id: str, list: Vec<World> }
+    Servers { id: str, list: Vec<Server> }
+    Shots { id: str, list: Vec<Shot> }
+    /// The key is kept. `ring` is false when it lies in a file, because there is no keyring.
+    KeyKept { ring: bool }
+    /// RGBA, 4 bytes per pixel, straight alpha, top row first. Without pixels there is no such picture.
+    Picture { of: Picture, edge: u64, w: u64, h: u64, px: Vec<u8> }
+    /// A lasting errand ended well. Its other answers came before.
+    Done(Errand)
+}
+
+/// Whether `e` is a job with the bar and its Cancel.
+pub fn Errand.lasts(e: Errand) -> bool {
+    match e {
+        .Add { .. } | .Update { .. } | .GetPack { .. } | .OpenPack { .. } | .UpdatePack { .. } | .FinishPack(_) | .AbandonPack(_) | .SavePack { .. } => true
+        .Addons(_) | .Search(_) | .Releases { .. } | .Updates(_) | .Switch { .. } | .Drop { .. } | .PackFiles(_) => false
+        .Worlds(_) | .DropWorld { .. } | .Servers(_) | .SaveServers { .. } | .Shots(_) | .DropShot { .. } | .OpenShot { .. } | .OpenFolder(_) | .OpenPage(_) | .FlameKey(_) | .Pictures { .. } => false
+    }
+}
+
+/// From the worker to the window.
+pub enum Event {
+    Instances(Vec<Instance>)
+    Versions(Vec<Version>)
+    /// Saved offline names, the picked one first.
+    Names(Vec<str>)
+    Created(str)
+    Progress { step: Step, done: u64, total: u64 }
+    Started(Run)
+    Runs(Vec<Run>)
+    Log { instance: str, chunk: LogChunk }
+    /// `own` are the keys the instance sets itself, gates included. `common` is what counts without them.
+    Sheet { id: str, own: Vec<EnvVar>, common: Vec<EnvVar>, parts: Vec<Part>, asks: Vec<Ask> }
+    /// The game did not start: its commands wait for approval.
+    Held(str)
+    Copied { from: str, id: str }
+    Trashed(str)
+    Groups(Vec<Group>)
+    Sharing(Sharing)
+    Loaders { loader: Loader, version: str, list: Vec<Version> }
+    Homes(Vec<str>)
+    Shelf { home: str, list: Vec<Instance> }
+    Imported(Vec<str>)
+    Did(Answer)
+    /// The command that failed comes back, so the window knows what to undo.
+    Failed { cmd: Cmd, fault: Fault }
+}

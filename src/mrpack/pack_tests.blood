@@ -1,0 +1,69 @@
+namespace clot.mrpack
+
+priv fn sum(body: str) -> str { std.enc.hex_str(std.crypto.sha512(std.bytes.of_str(body))) }
+
+/// What the site of the tests knows: `P1` is version `P1` of project `P`. Everything of `P` is about speed.
+priv fn site(sums: Vec<str>) -> Result<Vec<clot.modrinth.Found>, clot.Fault> {
+    let out: Vec<clot.modrinth.Found> = []
+    for body in ["P1", "P2", "P3", "Q1", "Q2", "O1"] {
+        if !sums.contains(sum(body)) { continue }
+        let project = body[0..1].clone()
+        out.push(clot.modrinth.Found {
+            note: clot.content.Note { kind: .Mod, file: "x.jar", name: "Mod $project", side: "both", url: "https://cdn.modrinth.com/data/$project/versions/$body/x.jar", sha512: sum(body), size: 2, site: .Modrinth, project: project.clone(), version_id: body.clone(), number: "1", channel: "release", loaders: ["fabric"], games: ["1.20.1"] },
+            material: if project == "P" { .Some(.Speed) } else { .None },
+        })
+    }
+    .Ok(out)
+}
+
+priv fn offline(_sums: Vec<str>) -> Result<Vec<clot.modrinth.Found>, clot.Fault> { .Err(clot.Fault { kind: .Offline, detail: "no site" }) }
+
+/// What `clot.content.install` promises, with an index entry of one line.
+priv fn put_in(dirs: clot.Dirs, id: str, n: clot.content.Note, instead: str) -> Result<(), clot.Fault> needs { std.sys.Fs, std.sys.Random } {
+    try {
+        let dir = "${clot.content.root(dirs, id)?}/${clot.content.folder(n.kind)?}"
+        let off = !instead.is_empty() && is_there("$dir/$instead.disabled")?
+        clot.content.place(dirs, n.sha512, "$dir/${n.file}${if off { ".disabled" } else { "" }}")?
+        if n.site == .Modrinth { clot.store.write("$dir/.index/${n.project}.toml", "${n.file} ${n.version_id}")? }
+    }
+}
+
+/// `files` holds the path, the body and more fields for each file, `inner` what lies in the archive.
+priv fn pack_at(path: str, version: str, loader: str, files: Vec<(str, str, str)>, inner: Vec<(str, str)>) needs { std.sys.Fs, http.ClientStubCtrl } fails { std.sys.IoError, zip.Error } {
+    let list: Vec<str> = []
+    for (at, body, rest) in files {
+        let url = "/data/${body[0..1]}/versions/$body/${std.path.file_name(at) ?? ""}"
+        http.ClientStubCtrl.on_get(url, 200, body)
+        list.push("{'path':'$at','hashes':{'sha1':'','sha512':'${sum(body)}'},'downloads':['https://cdn.modrinth.com$url'],'fileSize':${body.len()}$rest}")
+    }
+    let a = zip.Archive.new()
+    a.put("modrinth.index.json", std.bytes.of_str(js("{'formatVersion':1,'game':'minecraft','versionId':'$version','name':'Mill','dependencies':{'minecraft':'1.20.1','fabric-loader':'$loader'},'files':[${std.text.join(list, ",")}]}")), .Deflated)?
+    for (at, body) in inner { a.put(at, std.bytes.of_str(body), .Deflated)? }
+    std.sys.Fs.write(path, a.to_bytes())?
+}
+
+/// Every file below `dir` with its text, except what a crash may leave behind.
+priv fn tree(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    leaves(dir, "", mut out)?
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+priv fn leaves(dir: str, at: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("$dir/$at") catch { e => if e.kind == .NotFound { return } else { fail e } } {
+        if e.name == WORK || e.name.ends_with(".tmp") || e.name == ".lock" { continue }
+        if e.kind == .Dir { leaves(dir, "$at${e.name}/", mut out)? } else { out.push("$at${e.name}: ${std.sys.Fs.read_text("$dir/$at${e.name}") ?? "?"}") }
+    }
+}
+
+priv fn game_of(t: std.r#test.TempDir, id: str) -> str { "${t.path()}/instances/$id/minecraft" }
+
+priv const NOBODY: clot.Pack = clot.Pack { name: "", version: "", project: "", version_id: "" }
+
+priv fn said(r: Result<str, clot.Fault>) -> str {
+    match r {
+        .Ok(id) => id.clone()
+        .Err(f) => std.text.replace("${f.kind}", "FaultKind.", "")
+    }
+}

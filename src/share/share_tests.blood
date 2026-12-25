@@ -1,0 +1,366 @@
+namespace clot.share
+
+/// The server of the tests, a real one on 127.0.0.1. It knows one code. A file `next` with "STATUS TEXT" replaces
+/// one answer. `log` gets every request, and the arguments of the curl that asked. It ends with its input.
+priv const STUB: str = """
+import datetime, http.server, os, sys, threading
+at, store, key = sys.argv[1], {}, 'ab' * 32
+def asked_by():
+    out = []
+    for p in os.listdir('/proc'):
+        try:
+            if p.isdigit() and open(f'/proc/{p}/stat').read().rsplit(')', 1)[1].split()[1] == str(os.getppid()):
+                line = open(f'/proc/{p}/cmdline').read().replace(chr(0), ' ').strip()
+                if line.startswith('curl'): out.append(line)
+        except OSError: pass
+    return sorted(set(out))
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def say(self, status, body, kind='application/json'):
+        self.send_response(status)
+        self.send_header('content-type', kind)
+        if status == 429: self.send_header('retry-after', '60')
+        if status == 302: self.send_header('location', '/v1/packs/AS26BF')
+        if status != 204: self.send_header('content-length', str(len(body)))
+        self.end_headers()
+        if status != 204: self.wfile.write(body)
+    def do(self):
+        n = int(self.headers.get('content-length', 0))
+        body = self.rfile.read(n)
+        with open(at + '/log', 'a') as f: f.write(f"{self.command} {self.path} {self.headers.get('content-type')} {n} {asked_by()}" + chr(10))
+        code = self.path[10:]
+        if os.path.exists(at + '/next'):
+            status, text = open(at + '/next').read().split(' ', 1)
+            os.remove(at + '/next')
+            return self.say(int(status), text.encode())
+        if self.command == 'POST':
+            if self.path != '/v1/packs' or self.headers.get('content-type') != 'application/x-modrinth-modpack+zip': return self.say(400, b'{"error":"bad_request"}')
+            store['AS26BF'] = body
+            when = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=7)
+            return self.say(201, ('{"code":"AS26BF","key":"%s","expires":"%s"}' % (key, when.strftime('%Y-%m-%dT%H:%M:%S.000Z'))).encode())
+        if code not in store: return self.say(404, b'{"error":"missing"}')
+        if self.command == 'GET': return self.say(200, store[code], 'application/x-modrinth-modpack+zip')
+        if self.headers.get('authorization') != 'Bearer ' + key: return self.say(403, b'{"error":"forbidden"}')
+        del store[code]
+        self.say(204, b'')
+    do_GET = do_POST = do_DELETE = do
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+threading.Thread(target=s.serve_forever, daemon=True).start()
+print(s.server_address[1], flush=True)
+sys.stdin.read()
+os._exit(0)
+"""
+
+priv fn stub_in(dir: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(std.sys.Command { args: ["-I", "-c", STUB.clone(), dir.clone()], ..std.sys.command("python3") }, std.sys.SpawnOptions { own_group: true, stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+}
+
+priv fn address_of(mut c: std.sys.IoChild) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    while !out.to_str()?.contains("\n") { if c.read_stdout_within(mut out, 10_000_000_000)? == 0 { break } }
+    "http://127.0.0.1:${out.to_str()?.trim()}"
+}
+
+/// The clock some time after now.
+priv layer After(ms: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + ms * 1_000_000 } }
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn why(r: Result<(), clot.Fault>) -> str {
+    match r {
+        .Ok(_) => "fine"
+        .Err(f) => "${std.text.replace("${f.kind}", "FaultKind.", "")}: ${f.detail}"
+    }
+}
+
+priv fn lay(path: str, body: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.Fs.write(path, body.to_vec())?
+}
+
+/// A pack with these entries beside a valid index with `links`.
+priv fn packed(links: str, more: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    a.put("modrinth.index.json", "{\"formatVersion\":1,\"game\":\"minecraft\",\"versionId\":\"1\",\"name\":\"Mill\",\"dependencies\":{\"minecraft\":\"1.20.1\"},\"files\":[$links]}", .Deflated)?
+    for (path, body) in more { a.put(path, body, .Deflated)? }
+    a.to_bytes()
+}
+
+priv fn link_to(path: str) -> str { "{\"path\":\"$path\",\"hashes\":{\"sha1\":\"\",\"sha512\":\"${hash("P1")}\"},\"downloads\":[\"https://cdn.modrinth.com/data/P/versions/P1/p.jar\"],\"fileSize\":2}" }
+
+priv const HAND: str = "[update]\n[update.curseforge]\nfile-id = 5\nproject-id = 77\n"
+
+/// An instance with a mod Modrinth knows, one it does not, configs, a script and a program in disguise.
+priv fn mill(dirs: clot.Dirs) -> str needs { std.sys.Fs, std.sys.Random, http.ClientStubCtrl } fails { clot.Fault, std.sys.IoError, std.NotFound } {
+    let id = clot.store.create(dirs, "Mill", "1.20.1", .Snow, [])?.id
+    let top = clot.content.root(dirs, id)?
+    lay("$top/mods/p.jar", "P1")?
+    lay("$top/mods/own.jar.disabled", "own")?
+    lay("$top/mods/.index/own.pw.toml", "filename = \"own.jar\"\nname = \"Own Mod\"\nside = \"both\"\n[download]\nurl = \"\"\nhash-format = \"sha512\"\nhash = \"${hash("own")}\"\n$HAND")?
+    lay("$top/config/a.txt", "one")?
+    lay("$top/config/tool.txt", "#!/bin/sh")?
+    lay("$top/kubejs/x.js", "js")?
+    lay("$top/options.txt", "mine")?
+    http.ClientStubCtrl.on_get("/v2/version_files", 200, "{\"${hash("P1")}\":{\"id\":\"P1\",\"project_id\":\"P\",\"version_number\":\"1\",\"version_type\":\"release\",\"date_published\":\"2026-01-01T00:00:00Z\",\"game_versions\":[\"1.20.1\"],\"loaders\":[\"fabric\"],\"files\":[{\"hashes\":{\"sha512\":\"${hash("P1")}\"},\"url\":\"https://cdn.modrinth.com/data/P/versions/P1/p.jar\",\"filename\":\"p.jar\",\"primary\":true,\"size\":2}],\"dependencies\":[]}}")
+    http.ClientStubCtrl.on_get("/v2/projects", 200, "[{\"id\":\"P\",\"slug\":\"p\",\"project_type\":\"mod\",\"title\":\"P\",\"categories\":[],\"client_side\":\"required\",\"server_side\":\"required\"}]")
+    http.ClientStubCtrl.on_get("/data/P/versions/P1/p.jar", 200, "P1")
+    id
+}
+
+test "a code is read however it is written" {
+    for text in ["AS26BF", "as2-6bf", " As2 6bF ", "a-s-2-6-b-f"] { assert normalize(text)? == "AS26BF" }
+    assert normalize("oil-OIL")? == "011011"
+    assert shown("AS26BF") == "AS2-6BF" && shown("nonsense") == "nonsense"
+    for text in ["", "AS26B", "AS26BFF", "AS26BU", "AS26B/", "../../", "AS26\u{142}"] { assert why(try { let _ = normalize(text)?; }).starts_with("Refused: a code has") }
+}
+
+test "a program is known by its name or its first bytes" {
+    for path in ["mods/a.JAR", "mods/a.jar.disabled", "a.jar.disabled.disabled", "x/a.exe. ", "a.sh", "a.zip"] { assert ends_in(path, RUNS) }
+    for path in ["a.json", "jar", "a.jar.txt", "kubejs/x.js"] { assert !ends_in(path, RUNS) }
+    for hex in ["504b0304", "504b0506", "7f454c4602", "4d5a", "23212f", "cafebabe", "cffaedfe"] { assert runs(std.enc.hex_decode_vec(hex)?) }
+    for text in ["", "P", "PK is a word", "# comment", "{}"] { assert !runs(std.bytes.of_str(text)) }
+}
+
+test "there is no server until one is set" {
+    provide { std.sys.Env.Empty } { assert why(try { let _ = server()?; }) == "Missing: no server for codes is set up yet. You can still save the pack to a file" }
+    for (set, good) in [("https://codes.example", true), ("https://codes.example/", true), ("http://127.0.0.1:8787", true), ("http://codes.example", false), ("http://localhost:1", false), ("https://a.example/path", false), ("https://u@a.example", false), ("file:///etc/passwd", false)] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("CLOT_SHARE_SERVER", set.clone())])?) } { assert (try { !server()?.is_empty() } catch { clot.Fault { .. } => false }) == good }
+    }
+}
+
+test "a pack goes to the server and comes back as the same instance" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.with_prefix("clot-share")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let id = mill(dirs)?
+        let b = prepare(dirs, id, clot.mrpack.pack_files(dirs, id)?, job)?
+        assert b.files.map(|f| f.path.clone()) == ["config/a.txt", "kubejs/x.js", "mods/p.jar"]
+        assert b.files[2].url == "https://cdn.modrinth.com/data/P/versions/P1/p.jar" && b.files[0].size == 3
+        assert b.manual == [Manual { name: "tool.txt", sha512: hash("#!/bin/sh"), page: "" }, Manual { name: "Own Mod", sha512: hash("own"), page: "https://www.curseforge.com/projects/77" }]
+        assert b.scripts == ["kubejs/x.js"] && b.largest.is_empty() && b.name == "Mill"
+        assert why(try { let _ = prepare(dirs, id, ["options.txt"], job)?; }).starts_with("Refused")
+
+        let child = stub_in(t.path())?
+        defer std.sys.IoChild.abort(move child)
+        let to = address_of(mut child)?
+        provide { clot.net.Curl } {
+            let sent = send(dirs, to, b, job)?
+            let days = (sent.expires_ms - now_ms()) / 86_400_000
+            assert sent.code == "AS26BF" && (days == 6 || days == 7)
+            assert mine(dirs)? == [Mine { code: "AS26BF", name: "Mill", expires_ms: sent.expires_ms }]
+            assert std.sys.Fs.stat(list_at(dirs))?.mode & 0o777 == 0o600
+            provide { After(691_200_000) } { assert mine(dirs)?.is_empty() }
+        }
+        let got = provide { clot.net.Curl } { fetch(dirs, to, "as2-6bf", job)? }
+        assert got.files == b.files && got.manual == b.manual && got.scripts == b.scripts && got.sha512 == b.sha512
+        assert got.look == .Some((clot.Biome.Snow, clot.store.instance(dirs, id)?.seed))
+        assert clot.store.instances(dirs)?.len() == 1
+
+        let new = accept(dirs, got, "", job)?
+        let i = clot.store.instance(dirs, new)?
+        assert i.name == "Mill" && i.biome == .Snow && i.seed == clot.store.instance(dirs, id)?.seed
+        let top = clot.content.root(dirs, new)?
+        assert std.sys.Fs.read_text("$top/config/a.txt")? == "one" && std.sys.Fs.read_text("$top/mods/p.jar")? == "P1"
+        assert !std.sys.Fs.exists("$top/config/tool.txt")? && !std.sys.Fs.exists("$top/mods/own.jar.disabled")?
+
+        provide { clot.net.Curl } {
+            withdraw(dirs, to, "AS2-6BF", job)?
+            assert mine(dirs)?.is_empty() && std.sys.Fs.stat(list_at(dirs))?.mode & 0o777 == 0o600
+            assert why(try { let _ = fetch(dirs, to, "AS26BF", job)?; }).starts_with("Missing: no pack behind this code")
+            assert why(try withdraw(dirs, to, "AS26BF", job)).starts_with("Missing: AS2-6BF is not a code of yours")
+        }
+        let log = std.sys.Fs.read_text("${t.path()}/log")?
+        assert log.contains("POST /v1/packs application/x-modrinth-modpack+zip ${b.size} ") && log.contains("DELETE /v1/packs/AS26BF")
+        // Neither the key nor the path of the pack is in the process list.
+        for line in log.trim().lines() { assert line.ends_with(" ['curl -q --config -']") }
+        assert std.sys.Fs.list("${dirs.data}/instances")?.filter(|e| e.name.starts_with(".")).is_empty()
+    }
+}
+
+test "only what was shown is sent and installed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.Curl } {
+        let t = std.r#test.TempDir.with_prefix("clot-share")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let id = clot.store.create(dirs, "Mill", "1.20.1", .Snow, [])?.id
+        let top = clot.content.root(dirs, id)?
+        lay("$top/config/a.txt", "one")?
+        let b = prepare(dirs, id, ["config/a.txt"], job)?
+        let child = stub_in(t.path())?
+        defer std.sys.IoChild.abort(move child)
+        let to = address_of(mut child)?
+        let raw = std.sys.Fs.read(b.path)?
+        lay(b.path, packed("", [("overrides/config/b", std.bytes.of_str("other"))])?)?
+        assert why(try { let _ = send(dirs, to, b, job)?; }) == "Refused: the pack changed after it was shown. Start again"
+        assert !std.sys.Fs.exists("${t.path()}/log")? && mine(dirs)?.is_empty()
+        lay(b.path, raw)?
+        let _ = send(dirs, to, b, job)?
+        let got = fetch(dirs, to, "AS26BF", job)?
+        lay(got.path, packed("", [])?)?
+        assert why(try { let _ = accept(dirs, got, "", job)?; }) == "Refused: the pack changed after it was shown. Start again"
+        assert clot.store.instances(dirs)?.len() == 1
+
+        // Too big: the files are named, and nothing can be sent.
+        let noise = std.sys.Random.bytes(1_100_000)?
+        noise[0] = 'x'
+        lay("$top/config/big.bin", noise)?
+        let big = prepare(dirs, id, ["config/a.txt", "config/big.bin"], job)?
+        assert big.path.is_empty() && big.size > PACK_MAX && big.largest.map(|f| f.path.clone()) == ["config/big.bin", "config/a.txt"]
+        assert why(try { let _ = send(dirs, to, big, job)?; }).starts_with("Refused: the pack is larger than 1 MB")
+        assert !std.sys.Fs.exists("${dirs.data}/share/out.mrpack")?
+    }
+}
+
+test "a hostile pack is refused before anything is kept" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemProcess, clot.net.Curl } {
+        let t = std.r#test.TempDir.with_prefix("clot-share")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let child = stub_in(t.path())?
+        defer std.sys.IoChild.abort(move child)
+        let to = address_of(mut child)?
+        let text = std.bytes.of_str("x")
+        let many: Vec<(str, Vec<u8>)> = []
+        for i in 0..ENTRIES { many.push(("overrides/$i", [])) }
+        let strange = std.bytes.of_str("{\"biome\":\"end\",\"seed\":1,\"manual\":[{\"name\":\"x\",\"sha512\":\"${hash("x")}\",\"page\":\"https://evil.example/\"}]}")
+        let half: Vec<u8> = Vec.filled(20_000_000, 0u8)
+        let cases: Vec<(Vec<u8>, str)> = [
+            (packed("", [("overrides/mods/a.jar", text.clone())])?, "the pack holds a program"),
+            (packed("", [("overrides/mods/a.jar.disabled", text.clone())])?, "the pack holds a program"),
+            (packed("", [("overrides/config/a.txt", std.bytes.of_str("PK\u{3}\u{4}"))])?, "the pack holds a program"),
+            (packed("", [("client-overrides/a", std.bytes.of_str("#!/bin/sh"))])?, "the pack holds a program"),
+            (packed(link_to("config/a.exe"), [])?, "the pack holds a program"),
+            (packed(link_to("config/a.jar"), [])?, "the pack holds a program: config/a.jar"),
+            (packed(link_to("config/a.txt"), [])?, "may not link config/a.txt"),
+            (packed(link_to("kubejs/a.js"), [])?, "may not link kubejs/a.js"),
+            (packed("", [("overrides/servers.dat", text.clone())])?, "may not bring servers.dat"),
+            (packed("", [("overrides/./Saves/w/level.dat", text.clone())])?, "may not bring Saves"),
+            (packed(link_to("options.txt"), [])?, "may not bring options.txt"),
+            (packed(link_to("mods/a.jar").replace("https://cdn.modrinth.com/", "https://github.com/"), [])?, "does not come from Modrinth"),
+            (packed(link_to("mods/a.jar").replace("p.jar\"]", "p.jar\",\"https://github.com/a/b/p.jar\"]"), [])?, "does not come from Modrinth: https://github.com/a/b/p.jar"),
+            (packed("", [("overrides/../../x", text.clone())])?, "unsafe path"),
+            (packed("", [("readme.txt", text.clone())])?, "may not hold readme.txt"),
+            (packed("", [("overrides/a", half.clone()), ("overrides/b", half.clone())])?, "too much in it"),
+            (packed("", many)?, "too much in it"),
+            (packed("", [(EXTRA, strange)])?, "leads to https://evil.example/"),
+            (packed("", [(EXTRA, std.bytes.of_str("{"))])?, "cannot be read"),
+            (std.bytes.of_str("not a zip"), "not a pack"),
+        ]
+        for (raw, reason) in cases {
+            lay("${t.path()}/bad", raw)?
+            // Put there the way any other client could.
+            let _ = clot.net.call(clot.net.Ask { url: "$to/v1/packs", max: 4096, pack: "${t.path()}/bad" }, job)?
+            let said = why(try { let _ = fetch(dirs, to, "AS26BF", job)?; })
+            std.r#test.assert_msg((said.starts_with("Refused: ") || said.starts_with("BadData: ")) && said.contains(reason), "$reason: $said")
+            assert !std.sys.Fs.exists("${dirs.data}/share/in.mrpack")?
+        }
+        lay("${t.path()}/bad", packed("", [])?)?
+        let _ = clot.net.call(clot.net.Ask { url: "$to/v1/packs", max: 4096, pack: "${t.path()}/bad" }, job)?
+        let plain = fetch(dirs, to, "AS26BF", job)?
+        assert plain.look is .None && plain.manual.is_empty() && plain.name == "Mill"
+        // More than the limit ends the transfer.
+        lay("${t.path()}/bad", Vec.filled(PACK_MAX + 1, 120u8))?
+        let _ = clot.net.call(clot.net.Ask { url: "$to/v1/packs", max: 4096, pack: "${t.path()}/bad" }, job)?
+        assert why(try { let _ = fetch(dirs, to, "AS26BF", job)?; }).contains("over $PACK_MAX bytes")
+    }
+}
+
+test "every answer of the server has its words, and a key is never lost" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemProcess, clot.net.Curl } {
+        let t = std.r#test.TempDir.with_prefix("clot-share")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let child = stub_in(t.path())?
+        defer std.sys.IoChild.abort(move child)
+        let to = address_of(mut child)?
+        for (next, words) in [("404 {\"error\":\"missing\"}", "Missing: no pack behind this code"), ("400 {\"error\":\"bad_code\"}", "Refused: the server for codes does not accept"), ("413 {\"error\":\"too_big\"}", "Refused: the pack is larger than 1 MB"), ("429 {\"error\":\"slow_down\"}", "Offline: too many tries. Wait a minute"), ("503 {\"error\":\"full\"}", "Offline: the server for codes is full"), ("502 <html>bad gateway</html>", "Offline: the server for codes has a problem (502)"), ("302 ", "Offline: the server for codes has a problem (302)")] {
+            lay("${t.path()}/next", std.bytes.of_str(next))?
+            let said = why(try { let _ = fetch(dirs, to, "AS26BF", job)?; })
+            std.r#test.assert_msg(said.starts_with(words), said)
+        }
+        // Nothing listens on port 1.
+        assert why(try { let _ = fetch(dirs, "http://127.0.0.1:1", "AS26BF", job)?; }).starts_with("Offline: the server for codes does not answer")
+
+        lay("${t.path()}/a", packed("", [])?)?
+        let b = Bundle { path: "${t.path()}/a", sha512: hash(std.sys.Fs.read("${t.path()}/a")?), name: "Mill", size: 9, files: [], manual: [], scripts: [], largest: [] }
+        for next in ["201 {}", "201 {\"code\":\"../../\",\"key\":\"${hash("")[0..64]}\",\"expires\":\"2099-01-01T00:00:00Z\"}", "201 {\"code\":\"AS26BF\",\"key\":\"short\",\"expires\":\"2099-01-01T00:00:00Z\"}", "201 {\"code\":\"AS26BF\",\"key\":\"${hash("")[0..64]}\",\"expires\":\"soon\"}"] {
+            lay("${t.path()}/next", std.bytes.of_str(next))?
+            assert why(try { let _ = send(dirs, to, b, job)?; }).starts_with("BadData: the server for codes gave an answer")
+        }
+        let _ = send(dirs, to, b, job)?
+        // A new code the server does not see yet stays, with its key; so does one it refuses to delete.
+        for (next, words) in [("404 {}", "Offline: the server does not see this new code yet"), ("403 {}", "Refused: the server for codes does not accept the key")] {
+            lay("${t.path()}/next", std.bytes.of_str(next))?
+            assert why(try withdraw(dirs, to, "AS26BF", job)).starts_with(words) && mine(dirs)?.len() == 1
+        }
+        provide { After(600_000) } {
+            lay("${t.path()}/next", "404 {}")?
+            withdraw(dirs, to, "AS26BF", job)?
+        }
+        assert mine(dirs)?.is_empty()
+
+        let full: Vec<Kept> = []
+        for i in 0..KEPT { full.push(Kept { code: "AS26BF", key: "", name: "$i", made_ms: 0, expires_ms: std.u64.MAX }) }
+        keep(dirs, full)?
+        std.sys.Fs.remove("${t.path()}/log")?
+        assert why(try { let _ = send(dirs, to, b, job)?; }).starts_with("Refused: you have 200 codes") && mine(dirs)?.len() == 200
+        // An unreadable list is not written over.
+        lay(list_at(dirs), "[{")?
+        assert why(try { let _ = send(dirs, to, b, job)?; }).starts_with("BadData: ") && std.sys.Fs.read_text(list_at(dirs))? == "[{"
+        assert !std.sys.Fs.exists("${t.path()}/log")?
+        job.cancel.store(true, .Release)
+        assert why(try { let _ = fetch(dirs, to, "AS26BF", job)?; }).starts_with("Canceled")
+    }
+}
+
+/// Another window gets a pack of its own as soon as this one has its directory to install in.
+priv layer Meanwhile(data: str): std.sys.Random needs { std.sys.Random, std.sys.Fs } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if !(std.sys.Fs.list("$data/instances") ?? []).is_empty() { std.sys.Fs.write("$data/share/in.mrpack", std.bytes.of_str("newer")) ?? () }
+        std.sys.Random.bytes(n)?
+    }
+}
+
+test "a pack that was shown survives a bad one, a broken installation and another window" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.Curl } {
+        let t = std.r#test.TempDir.with_prefix("clot-share")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let child = stub_in(t.path())?
+        defer std.sys.IoChild.abort(move child)
+        let to = address_of(mut child)?
+        lay("${t.path()}/good", packed(link_to("mods/p.jar"), [])?)?
+        lay("${t.path()}/bad", packed("", [("overrides/servers.dat", std.bytes.of_str("x"))])?)?
+        let _ = clot.net.call(clot.net.Ask { url: "$to/v1/packs", max: 4096, pack: "${t.path()}/good" }, job)?
+        let got = fetch(dirs, to, "AS26BF", job)?
+        let _ = clot.net.call(clot.net.Ask { url: "$to/v1/packs", max: 4096, pack: "${t.path()}/bad" }, job)?
+        assert why(try { let _ = fetch(dirs, to, "AS26BF", job)?; }).contains("may not bring servers.dat")
+        assert hash(std.sys.Fs.read(got.path)?) == got.sha512
+
+        // The mod cannot be downloaded: no instance, no leftovers, and the pack is there for another try.
+        http.ClientStubCtrl.on_get("/data/P/versions/P1/p.jar", 404, "")
+        let broken = why(provide { clot.net.ViaHttp } { try { let _ = accept(dirs, got, "", job)?; } })
+        std.r#test.assert_msg(broken == "Missing: https://cdn.modrinth.com/data/P/versions/P1/p.jar", broken)
+        assert std.sys.Fs.list("${dirs.data}/instances")?.is_empty() && std.sys.Fs.exists(got.path)?
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp, Meanwhile(dirs.data.clone()) } {
+            http.ClientStubCtrl.on_get("/data/P/versions/P1/p.jar", 200, "P1")
+            let _ = accept(dirs, got, "", job)?
+        }
+        assert std.sys.Fs.read_text(got.path)? == "newer"
+    }
+}

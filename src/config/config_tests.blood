@@ -1,0 +1,253 @@
+namespace clot.config
+
+priv fn dirs_in(tmp: std.r#test.TempDir) -> clot.Dirs { clot.Dirs { data: tmp.path().clone(), share: "" } }
+
+const HEAD: str = "[General]\nConfigVersion=1.3\n"
+
+priv fn cfg(dirs: clot.Dirs, id: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    clot.store.write(if id.is_empty() { "${dirs.data}/clot.cfg" } else { "${dirs.data}/instances/$id/instance.cfg" }, text)?
+}
+
+priv fn text_of(dirs: clot.Dirs, id: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    std.text.from_utf8_lossy(clot.store.read(if id.is_empty() { "${dirs.data}/clot.cfg" } else { "${dirs.data}/instances/$id/instance.cfg" }, 100000)?)
+}
+
+priv fn refusal(dirs: clot.Dirs, id: str, key: str, value: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    try { set(dirs, id, key, value)?; "" } catch { f => "${f.kind}" }
+}
+
+// Prism's Commandline_test.cpp.
+test "arguments split as in Prism" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("a b c", ["a", "b", "c"])
+        ("a \"b c\" d", ["a", "b c", "d"])
+        ("-Dorg.lwjgl.glfw.libname=C:\\Users\\user\\glfw3.dll", ["-Dorg.lwjgl.glfw.libname=C:\\Users\\user\\glfw3.dll"])
+        ("-Dorg.lwjgl.glfw.libname=\"C:\\Users\\test user\\glfw3.dll\"", ["-Dorg.lwjgl.glfw.libname=C:\\Users\\test user\\glfw3.dll"])
+        ("\"-Dorg.lwjgl.glfw.libname=C:\\Users\\test user\\glfw3.dll\"", ["-Dorg.lwjgl.glfw.libname=C:\\Users\\test user\\glfw3.dll"])
+        ("-Dfoo='C:\\Users\\test user\\glfw3.dll'", ["-Dfoo=C:\\Users\\test user\\glfw3.dll"])
+        ("-Dfoo=\"say \\\"hi\\\" now\"", ["-Dfoo=say \"hi\" now"])
+        ("-Dfoo=\"C:\\\\path\\\\file.dll\"", ["-Dfoo=C:\\path\\file.dll"])
+        ("  ż\t'' \"x y", ["ż", "x y"])
+        ("", [])
+    ]
+    for (line, want) in cases { assert split(line) == want }
+}
+
+test "without files everything has Prism's default" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = dirs_in(tmp)
+        assert settings(dirs, "")? == clot.Settings { jvm_args: [], env: [] }
+        assert values(dirs, "")?.is_empty()
+        cfg(dirs, "one", HEAD)?
+        assert settings(dirs, "one")? == clot.Settings { jvm_args: [], env: [] }
+        for id in ["none", "../one", "a/b", ".", ".."] {
+            assert (try settings(dirs, id)) is .Err(_)
+        }
+    }
+}
+
+test "an instance's value counts only while its gate is on" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = dirs_in(tmp)
+        let common = "JavaPath=/c/java\nMinMemAlloc=512\nMaxMemoryAlloc=2048\nUseZink=true\nOnlineFixes=true\nRecordGameTime=false\nEnv=\"{\\\"A\\\":\\\"1\\\",\\\"B=\\\":\\\"2\\\",\\\"C\\\":3}\"\nJoinServerOnLaunch=true\nJoinServerOnLaunchAddress=c.example\n"
+        cfg(dirs, "", "$HEAD$common")?
+        cfg(dirs, "one", "${HEAD}JavaPath=/i/java\nMaxMemAlloc=4096\nMCWindowWidth=1000\nLaunchMaximized=true\nRecordGameTime=true\n")?
+        let s = settings(dirs, "one")?
+        assert s.java == "/c/java" && s.min_mib == 512 && s.max_mib == 2048 && s.width == 854 && !s.maximized
+        assert s.zink && s.online_fixes && !s.count_time && s.server.is_empty()
+        assert s.env == [clot.EnvVar { name: "A", value: "1" }]
+        cfg(dirs, "one", "${HEAD}OverrideJavaLocation=true\nOverrideMemory=true\nOverrideWindow=true\nOverrideGameTime=true\nOverridePerformance=true\nUseZink=false\nJoinServerOnLaunch=true\nJoinWorldOnLaunch=My world\nJavaPath=/i/java\nMaxMemAlloc=4096\nMCWindowWidth=1000\nMinecraftWinHeight=70000\nLaunchMaximized=true\nRecordGameTime=true\n")?
+        s = settings(dirs, "one")?
+        // A gate that is on leaves the keys the instance does not set to the common file.
+        assert s.java == "/i/java" && s.min_mib == 512 && s.max_mib == 4096 && s.width == 1000 && s.height == 480 && s.maximized
+        assert !s.zink && s.count_time && s.world == "My world" && s.server.is_empty()
+        assert settings(dirs, "")?.java == "/c/java"
+    }
+}
+
+test "values are those of one file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = dirs_in(tmp)
+        cfg(dirs, "one", "${HEAD}name=One\nOverrideLaunchCmd=1\nPreLaunchCmd=\"echo \\\"hi\\\"\"\nJavaPath=/j\n")?
+        let want: Vec<clot.EnvVar> = [
+            clot.EnvVar { name: "JavaPath", value: "/j" }
+            clot.EnvVar { name: "OverrideCommands", value: "true" }
+            clot.EnvVar { name: "PreLaunchCommand", value: "echo \"hi\"" }
+        ]
+        assert values(dirs, "one")? == want
+    }
+}
+
+test "setting a key keeps the rest of the file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = dirs_in(tmp)
+        cfg(dirs, "one", "${HEAD}; mine\nname=One\n\n[Other]\nMaxMemAlloc=1\n")?
+        set(dirs, "one", "MaxMemAlloc", "4096")?
+        assert text_of(dirs, "one")? == "${HEAD}; mine\nname=One\nMaxMemAlloc=4096\nOverrideMemory=1\n\n[Other]\nMaxMemAlloc=1\n"
+        assert settings(dirs, "one")?.max_mib == 4096
+        set(dirs, "one", "OverrideMemory", "false")?
+        assert settings(dirs, "one")?.max_mib == 0
+        assert text_of(dirs, "one")?.contains("MaxMemAlloc=4096\n")
+
+        let odd = "a \\ \"b\" ;c=d, ż {}"
+        set(dirs, "", "JvmArgs", odd)?
+        assert text_of(dirs, "")?.starts_with(HEAD)
+        assert values(dirs, "")? == [clot.EnvVar { name: "JvmArgs", value: odd }]
+        set(dirs, "one", "Env", "{\"PATH_X\":\"/a \\\"b\\\"\"}")?
+        assert settings(dirs, "one")?.env == [clot.EnvVar { name: "PATH_X", value: "/a \"b\"" }]
+
+        set(dirs, "one", "JoinWorldOnLaunch", "World")?
+        set(dirs, "one", "JoinServerOnLaunchAddress", "a.example:1")?
+        assert settings(dirs, "one")?.server == "a.example:1"
+        set(dirs, "one", "JoinWorldOnLaunch", "World")?
+        let s = settings(dirs, "one")?
+        assert s.world == "World" && s.server.is_empty()
+    }
+}
+
+test "what cannot be set" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = dirs_in(tmp)
+        cfg(dirs, "one", HEAD)?
+        let long = "x".repeat(VALUE_MAX + 1)
+        for (key, value) in [
+            ("name", "x"), ("", ""), ("UseZink", "yes"), ("MaxMemAlloc", "7"), ("MaxMemAlloc", "-1"), ("MaxMemAlloc", "1048577"), ("MinecraftWinWidth", "0")
+            ("MinecraftWinWidth", "65537"), ("JavaPath", "bin/java"), ("JavaPath", "/a\nb"), ("CustomGLFWPath", "libglfw.so"), ("JvmArgs", "a\0"), ("JvmArgs", long)
+            ("Env", "[]"), ("Env", "{\"a\":1}"), ("Env", "{\"a=b\":\"1\"}"), ("Env", "{\"a\":\"\\u0000\"}"), ("WrapperCommand", "a\r")
+        ] {
+            assert refusal(dirs, "one", key, value) == "FaultKind.Refused"
+        }
+        assert text_of(dirs, "one")? == HEAD
+        assert refusal(dirs, "", "OverrideMemory", "true") == "FaultKind.Refused"
+        assert refusal(dirs, "", "JoinWorldOnLaunch", "x") == "FaultKind.Refused"
+        assert refusal(dirs, "none", "UseZink", "true") == "FaultKind.Missing"
+        assert refusal(dirs, "../instances/one", "UseZink", "true") == "FaultKind.Refused"
+        // A file that cannot be read is not replaced.
+        std.sys.Fs.make_dir_all("${dirs.data}/clot.cfg")?
+        assert refusal(dirs, "", "UseZink", "true") == "FaultKind.BadData"
+    }
+}
+
+test "a file in the old format never gets a text it would change" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = dirs_in(tmp)
+        cfg(dirs, "one", "name=One\nMinecraftWinWidth=900\n")?
+        set(dirs, "one", "UseZink", "true")?
+        set(dirs, "one", "UseZink", "false")?
+        set(dirs, "one", "MinecraftWinWidth", "901")?
+        let s = settings(dirs, "one")?
+        assert !s.zink && s.width == 901
+        let before = text_of(dirs, "one")?
+        if refusal(dirs, "one", "JavaPath", "/a b") == "" { assert settings(dirs, "one")?.java == "/a b" } else { assert text_of(dirs, "one")? == before }
+    }
+}
+
+test "values no program can take" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = dirs_in(tmp)
+        for value in ["a\\x0z", "x".repeat(VALUE_MAX + 1)] {
+            cfg(dirs, "", "${HEAD}JvmArgs=\"$value\"\n")?
+            let kind = try { settings(dirs, "")?; "" } catch { f => "${f.kind}" }
+            assert kind == "FaultKind.BadData"
+        }
+        for value in ["", "{", "[]", "3", "{\\\"a\\\":{}}"] {
+            cfg(dirs, "", "${HEAD}Env=\"$value\"\n")?
+            assert settings(dirs, "")?.env.is_empty()
+        }
+        cfg(dirs, "", "\u{feff}=\n[[]\"\\")?
+        assert settings(dirs, "")? == clot.Settings { jvm_args: [], env: [] }
+    }
+}
+
+test "a Java that Prism picked is not the player's" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = dirs_in(tmp)
+        cfg(dirs, "one", "${HEAD}OverrideJavaLocation=true\nAutomaticJava=true\nJavaPath=/gone/java\n")?
+        assert settings(dirs, "one")?.java.is_empty()
+        set(dirs, "", "JavaPath", "/c/java")?
+        assert settings(dirs, "one")?.java == "/c/java"
+        set(dirs, "one", "JavaPath", "/i/java")?
+        assert settings(dirs, "one")?.java == "/i/java" && text_of(dirs, "one")?.contains("AutomaticJava=0\n")
+    }
+}
+
+test "imported variables wait with the commands" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = dirs_in(tmp)
+        set(dirs, "", "WrapperCommand", "nice")?
+        cfg(dirs, "one", "${HEAD}Env=\"{\\\"PATH\\\":\\\"bin\\\"}\"\n")?
+        assert asks(dirs, "one")?.is_empty()
+        // The gate wakes variables the player has not seen.
+        set(dirs, "one", "OverrideEnv", "true")?
+        let want = [clot.Ask { key: "WrapperCommand", text: "nice" }, clot.Ask { key: "Env", text: "PATH=bin" }]
+        assert asks(dirs, "one")? == want && left_out(dirs, "one")? == ["nice"]
+        let s = settings(dirs, "one")?
+        assert s.wrapper.is_empty() && s.env.len() == 1
+        // Neither does a command the player sets speak for them.
+        set(dirs, "one", "PostExitCommand", "after")?
+        assert settings(dirs, "one")?.after.is_empty()
+        // The question has grown by that command, so the answer to the old one is worth nothing.
+        assert !approve(dirs, "one", want.to_vec())? && asks(dirs, "one")?.len() == 3
+        assert approve(dirs, "one", asks(dirs, "one")?)?
+        s = settings(dirs, "one")?
+        assert asks(dirs, "one")?.is_empty() && s.wrapper == "nice" && s.after == "after"
+        // The player's own need no question.
+        set(dirs, "one", "Env", "{\"PATH\":\"/secret\"}")?
+        assert asks(dirs, "one")?.is_empty() && settings(dirs, "one")?.wrapper == "nice"
+        for e in std.sys.Fs.list("${dirs.data}/approved")? { assert !std.sys.Fs.read_text("${dirs.data}/approved/${e.name}")?.contains("secret") }
+        // Without a command there is nothing to ask about.
+        cfg(dirs, "two", "${HEAD}OverrideEnv=true\nEnv=\"{\\\"A\\\":\\\"1\\\"}\"\n")?
+        set(dirs, "", "WrapperCommand", "")?
+        assert asks(dirs, "two")?.is_empty() && settings(dirs, "two")?.env.len() == 1
+    }
+}
+
+test "imported commands wait for the player" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = dirs_in(tmp)
+        cfg(dirs, "one", "${HEAD}PreLaunchCommand=before\nWrapperCommand=wrap\n")?
+        assert asks(dirs, "one")?.is_empty()
+        // Setting one wakes the others; those still wait.
+        set(dirs, "one", "PostExitCommand", "after")?
+        let s = settings(dirs, "one")?
+        assert s.after == "after" && s.before.is_empty() && s.wrapper.is_empty()
+        let want = [clot.Ask { key: "PreLaunchCommand", text: "before" }, clot.Ask { key: "WrapperCommand", text: "wrap" }]
+        assert asks(dirs, "one")? == want
+        // An approval of a list that has changed meanwhile approves nothing, not even what stayed.
+        assert !approve(dirs, "one", want[..1].to_vec())? && !approve(dirs, "one", [])? && asks(dirs, "one")? == want
+        assert approve(dirs, "one", want.to_vec())?
+        s = settings(dirs, "one")?
+        assert asks(dirs, "one")?.is_empty() && s.before == "before" && s.wrapper == "wrap"
+
+        // A changed text, another instance and another key are new questions.
+        cfg(dirs, "one", "${HEAD}OverrideCommands=true\nPreLaunchCommand=before!\nWrapperCommand=before\n")?
+        assert asks(dirs, "one")?.len() == 2
+        cfg(dirs, "two", "${HEAD}OverrideCommands=true\nPreLaunchCommand=before\n")?
+        assert asks(dirs, "two")?.len() == 1 && settings(dirs, "two")?.before.is_empty()
+
+        // One in the common file is approved for every instance at once.
+        cfg(dirs, "three", HEAD)?
+        set(dirs, "", "WrapperCommand", "nice")?
+        assert asks(dirs, "three")?.is_empty() && settings(dirs, "three")?.wrapper == "nice"
+    }
+}

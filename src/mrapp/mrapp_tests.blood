@@ -1,0 +1,289 @@
+namespace clot.mrapp
+
+priv fn sample(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.compress.gzip.Error } {
+    std.compress.gzip.decompress(std.sys.Fs.read("src/mrapp/samples/$name.gz")?, 1 << 24)?
+}
+
+priv fn put(path: str, data: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } { clot.store.write(path, data)? }
+
+/// Every path below `dir` with its mode, time and content, to see that nothing changed.
+priv fn all_of(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    for e in std.sys.Fs.list(dir)? {
+        let st = std.sys.Fs.lstat("$dir/${e.name}")?
+        out.push("${e.name} ${st.mode} ${st.modified.ns}\n")
+        match e.kind {
+            .Dir => out.push(all_of("$dir/${e.name}")?)
+            .File => out.push(std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read("$dir/${e.name}")?)))
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn names(dir: str) -> str needs { std.sys.Fs } {
+    std.text.join((std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return "none" }).map(|e| e.name.clone()), " ")
+}
+
+priv fn kind_of(r: std.Result<(), clot.Fault>) -> str {
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => std.text.replace("${e.kind}", "FaultKind.", "")
+    }
+}
+
+/// A home of the App with the database of one time, `logged` with all of it in the log.
+priv fn app(home: str, kind: str, logged: bool) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault, std.sys.IoError, std.compress.gzip.Error } {
+    for id in ["Old Mill", "smithy", "loose", "half", "odd"] { put("$home/profiles/$id/options.txt", id)? }
+    put("$home/profiles/Old Mill/mods/lamp.jar", "lamp")?
+    // Its content of the site is one file with several names.
+    std.sys.Fs.link_os(std.path.OsPath.from_str("$home/profiles/Old Mill/mods/lamp.jar"), std.path.OsPath.from_str("$home/lamp"))?
+    std.sys.Fs.make_dir_all("$home/profiles/barn")?
+    put("$home/barn/options.txt", "not an instance")?
+    std.sys.Fs.symlink("../barn", "$home/profiles/away")?
+    std.sys.Fs.write("$home/app.db", if logged { sample("$kind.db")? } else { sample("$kind-closed.db")? })?
+    if logged { std.sys.Fs.write("$home/app.db-wal", sample("$kind.db-wal")?)? }
+}
+
+priv fn change(home: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw("$home/app.db")?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "the instances of the App are listed from every form of its database" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-mrapp")?
+        defer std.r#test.TempDir.close(move tmp)?
+        for kind in ["old", "mid", "new"] {
+            for logged in [true, false] {
+                let home = "${tmp.path()}/$kind-$logged"
+                app(home, kind, logged)?
+                let before = all_of(home)?
+                let seen = instances(home)?
+                let ids = seen.map(|i| i.id.clone())
+                // The link, the way out, the missing directory and what the App itself locks are not there.
+                assert ids == if kind == "new" { ["barn", "half", "loose", "Old Mill", "smithy"] } else { ["barn", "half", "loose", "odd", "Old Mill", "smithy"] }
+                let mill = seen[ids.len() - 2]
+                assert "${mill.name} ${mill.version} ${mill.played_s} ${mill.last_played_ms}" == "Old Mill 1.20.1 90 1700000000000"
+                assert seen[ids.len() - 1].name.char_count() == 64
+                assert all_of(home)? == before
+            }
+        }
+    }
+}
+
+test "an import brings the files, the settings and the group" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-mrapp")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let job = clot.Job.new(1)
+        defer clot.Job.close(move job)
+        let proc = "${tmp.path()}/proc"
+        std.sys.Fs.make_dir_all(proc)?
+        for kind in ["old", "mid", "new"] {
+            let home = "${tmp.path()}/$kind"
+            let dirs = clot.Dirs { data: "${tmp.path()}/data-$kind", share: "" }
+            app(home, kind, true)?
+            let before = all_of(home)?
+            assert import_from(dirs, home, ["Old Mill", "barn", "smithy"], job, proc)? == ["Old Mill", "barn", "smithy"]
+            assert all_of(home)? == before
+
+            let root = "${dirs.data}/instances"
+            let mill = "$root/Old Mill"
+            assert names(root) == "Old Mill barn smithy"
+            assert names(mill) == "instance.cfg minecraft mmc-pack.json"
+            assert names("$mill/minecraft") == "mods options.txt"
+            assert std.sys.Fs.read_text("$mill/minecraft/mods/lamp.jar")? == "lamp"
+            assert std.sys.Fs.lstat("$mill/minecraft/mods/lamp.jar")?.nlink == 1
+            // The settings can hold secrets.
+            assert std.sys.Fs.stat("$mill/instance.cfg")?.mode & 0o777 == 0o600
+            assert clot.store.parts(dirs, "Old Mill")?.map(|p| "${p.uid} ${p.version}") == ["net.minecraft 1.20.1", "net.fabricmc.fabric-loader 0.15.0"]
+            assert clot.store.parts(dirs, "barn")?.map(|p| "${p.uid} ${p.version}") == ["net.minecraft 1.21"]
+            assert clot.store.parts(dirs, "smithy")?.map(|p| "${p.uid} ${p.version}") == ["net.minecraft 1.20.1", "net.minecraftforge 47.2.0"]
+            assert clot.library.groups(dirs)? == [clot.Group { name: "Farm", hidden: false, ids: ["Old Mill", "smithy"] }]
+            let known = clot.store.instance(dirs, "Old Mill")?
+            assert "${known.name} ${known.version} ${known.played_s} ${known.last_played_ms}" == "Old Mill 1.20.1 90 1700000000000"
+
+            let s = clot.config.settings(dirs, "Old Mill")?
+            assert s.java == "/opt/java 17/bin/java" && s.max_mib == 4096 && s.width == 1280 && s.height == 720
+            assert s.jvm_args == ["-Dname=Old Mill", "-Dodd=a\"b\\c'd", "-Dplain=ü"]
+            // Nothing of the App runs or reaches the game before the player agrees.
+            assert s.env.is_empty() && s.before.is_empty() && s.wrapper.is_empty() && s.after.is_empty()
+            assert clot.config.left_out(dirs, "Old Mill")? == ["echo pre", "gamemoderun", "echo post"]
+            assert clot.config.approve(dirs, "Old Mill", clot.config.asks(dirs, "Old Mill")?)?
+            assert clot.config.settings(dirs, "Old Mill")?.wrapper == "gamemoderun"
+            let cfg = std.sys.Fs.read("$mill/instance.cfg")?
+            std.sys.Fs.write("$mill/instance.cfg", clot.ini.with_text(cfg, "OverrideEnv", "true"))?
+            let env = clot.config.settings(dirs, "Old Mill")?.env
+            assert env.len() == 2 && env[0].name == "MILL" && env[0].value == "wheel \"1\"" && env[1].value.len() == 300
+            let pack = clot.ini.ini_of(cfg)
+            assert clot.ini.value_of(pack, cfg, "ManagedPackID") == .Some("AAAAAAAA") && clot.ini.value_of(pack, cfg, "ManagedPackVersionID") == .Some("BBBBBBBB")
+            // No text of an account anywhere.
+            for f in ["instance.cfg", "mmc-pack.json"] { assert !std.sys.Fs.read_text("$mill/$f")?.contains("canary") }
+        }
+    }
+}
+
+test "an import copies all instances or none" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-mrapp")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let job = clot.Job.new(1)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: "${tmp.path()}/data", share: "" }
+        let home = "${tmp.path()}/app"
+        let proc = "${tmp.path()}/proc"
+        app(home, "old", false)?
+        put("$proc/42/comm", "java\n")?
+        std.sys.Fs.symlink("$home/profiles/smithy", "$proc/42/cwd")?
+        for p in [
+            ("loose", "Refused"), ("half", "Refused"), ("odd", "Refused"), ("away", "Refused"), ("../barn", "Refused"),
+            ("gone", "Missing"), ("none", "Missing"), ("smithy", "Busy"),
+        ] {
+            assert kind_of(try { let _ = import_from(dirs, home, ["barn", p.0.clone()], job, proc)? }) == p.1
+        }
+        assert !std.sys.Fs.exists(dirs.data)?
+        put("$home/profiles/barn/one.txt", "1")?
+        provide { FullDisk } { assert kind_of(try { let _ = import_from(dirs, home, ["barn", "Old Mill"], job, proc)? }) == "Disk" }
+        assert names("${dirs.data}/instances") == ""
+        job.cancel.store(true, .Release)
+        assert kind_of(try { let _ = import_from(dirs, home, ["barn"], job, proc)? }) == "Canceled"
+        assert names("${dirs.data}/instances") == ""
+        job.cancel.store(false, .Release)
+        assert import_from(dirs, home, ["barn", "barn"], job, proc)? == ["barn", "barn(1)"]
+    }
+}
+
+test "the instances are found in a directory of the player's choice" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-mrapp")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = "${tmp.path()}/app"
+        app(home, "new", false)?
+        for dir in ["there", "before"] { std.sys.Fs.make_dir_all("${tmp.path()}/$dir/profiles")? }
+        std.sys.Fs.make_dir_all("${tmp.path()}/there/profiles/barn")?
+        std.sys.Fs.make_dir_all("${tmp.path()}/before/profiles/smithy")?
+        change(home, "UPDATE settings SET custom_dir = '${tmp.path()}/there'")?
+        assert instances(home)?.map(|i| i.id.clone()) == ["barn"]
+        // Until its next start the App has not moved anything.
+        change(home, "UPDATE settings SET prev_custom_dir = '${tmp.path()}/before'")?
+        assert instances(home)?.map(|i| i.id.clone()) == ["smithy"]
+        change(home, "UPDATE settings SET prev_custom_dir = 'there'")?
+        assert kind_of(try { let _ = instances(home)? }) == "BadData"
+    }
+}
+
+test "one bad instance does not hide the others" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-mrapp")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let job = clot.Job.new(1)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: "${tmp.path()}/data", share: "" }
+        let home = "${tmp.path()}/app"
+        app(home, "old", false)?
+        change(home, "UPDATE profiles SET game_version = '' WHERE path = 'loose'")?
+        change(home, "UPDATE profiles SET override_custom_env_vars = x'cc0a' WHERE path = 'barn'")?
+        change(home, "UPDATE profiles SET override_hook_pre_launch = 'a' || char(10) || 'b' WHERE path = 'smithy'")?
+        change(home, "UPDATE profiles SET last_played = -5, submitted_time_played = 9223372036854775807 WHERE path = 'Old Mill'")?
+        let seen = instances(home)?
+        assert seen.map(|i| i.id.clone()) == ["barn", "half", "odd", "Old Mill", "smithy"]
+        assert seen[3].played_s == 0 && seen[3].last_played_ms == 0
+        assert kind_of(try { let _ = import_from(dirs, home, ["barn"], job, tmp.path())? }) == "BadData"
+        assert kind_of(try { let _ = import_from(dirs, home, ["smithy"], job, tmp.path())? }) == "Refused"
+    }
+}
+
+test "a damaged or unfinished database is a fault without its content" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-mrapp")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = "${tmp.path()}/app"
+        assert kind_of(try { let _ = instances(home)? }) == "Missing"
+        assert kind_of(try { let _ = instances("app")? }) == "Refused"
+        app(home, "old", false)?
+        put("$home/app.db-journal", "x")?
+        assert kind_of(try { let _ = instances(home)? }) == "Busy"
+        std.sys.Fs.remove("$home/app.db-journal")?
+        let whole = std.sys.Fs.read("$home/app.db")?
+        for n in [0u64, 50, 4096, whole.len() / 2] {
+            std.sys.Fs.write("$home/app.db", whole[..n].to_vec())?
+            let .Err(f) = (try instances(home)) else { fail bad("$n bytes were enough") }
+            assert f.kind == .BadData && !f.detail.contains("canary")
+        }
+        std.sys.Fs.write("$home/app.db", std.bytes.of_str("canary ".repeat(2000)))?
+        let .Err(f) = (try instances(home)) else { fail bad("no database") }
+        assert f.kind == .BadData && !f.detail.contains("canary")
+    }
+}
+
+/// Another process that begins a new log between any two looks at its header.
+priv layer Restless: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if len == 32 { into.push_bytes(std.sys.Fs.read("/proc/sys/kernel/random/uuid")?) }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "a database that never rests is busy" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-mrapp")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = "${tmp.path()}/app"
+        app(home, "old", true)?
+        provide { Restless } { assert kind_of(try { let _ = instances(home)? }) == "Busy" }
+        assert instances(home)?.len() == 6
+    }
+}
+
+/// A disk that is full once the first file was copied.
+priv layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        if r#from.ends_with("lamp.jar") { fail std.sys.io_of(28, "") }
+        std.sys.Fs.copy_file_with(r#from, to, opts)?
+    }
+    ..
+}
+
+test "the App is found where it keeps its data" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-mrapp")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let user = "${tmp.path()}/user"
+        let data = "$user/.local/share"
+        std.sys.Fs.make_dir_all("$data/ModrinthApp")?
+        assert homes_in(user, data).is_empty()
+        put("$data/ModrinthApp/app.db", "")?
+        let flatpak = "$user/.var/app/com.modrinth.ModrinthApp/data/ModrinthApp"
+        put("$flatpak/app.db", "")?
+        assert homes_in(user, data) == [flatpak, "$data/ModrinthApp"]
+    }
+}
+
+priv fn spell(raw: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    let end = value(raw, 0, raw.len(), 0, mut out) catch { clot.Fault { .. } => return "bad" }
+    if end == raw.len() { std.text.from_utf8_lossy(out) } else { "rest" }
+}
+
+test "binary JSON is read within its bounds" {
+    assert spell([0xeb, 0, 0, 0, 0]) == "[]"
+    assert spell([0xcb, 13, 0x00, 0x01, 0x3a, 97, 34, 98, 0x23, 49, 50, 0x5c, 0x17, 107, 0x27, 0xc3]) == "bad"
+    assert spell([0xcb, 14, 0x00, 0x01, 0x3a, 97, 34, 98, 0x23, 49, 50, 0x5c, 0x17, 107, 0x27, 0xc3]) == "bad"
+    assert spell([0xcb, 14, 0x00, 0x01, 0x3a, 97, 34, 98, 0x23, 49, 50, 0x4c, 0x17, 107, 0x17, 122]) == "[null,true,\"a\\\"b\",12,{\"k\":\"z\"}]"
+    assert spell([]) == "bad"
+    assert spell([0x0f]) == "bad"
+    assert spell([0xf7, 255, 255, 255, 255, 255, 255, 255, 255, 1]) == "bad"
+    assert spell([0x19, 0]) == "bad"
+    for n in [DEPTH, DEPTH + 1] {
+        let deep: Vec<u8> = []
+        for i in 0..n {
+            deep.push(0xcb)
+            deep.push((2 * (n - i) - 1).to_u8())
+        }
+        deep.push(0x0b)
+        assert (spell(deep) == "bad") == (n > DEPTH)
+    }
+}

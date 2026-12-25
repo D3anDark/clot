@@ -1,0 +1,75 @@
+namespace clot.auth
+
+test "a name breaks the rule it should" {
+    assert name_error("Tnze") == .None
+    assert name_error("a_9") == .None
+    assert name_error("ABCDEFGHIJKLMNOP") == .None
+    assert name_error("") == .Some(.TooShort)
+    assert name_error("ab") == .Some(.TooShort)
+    assert name_error("ABCDEFGHIJKLMNOPQ") == .Some(.TooLong)
+    for bad in ["with space", "a-bc", "zażółć", "abc\n", "a:b"] { assert name_error(bad) == .Some(.BadCharacter) }
+}
+
+test "the offline profile matches the server's" {
+    let a = offline("Tnze")?
+    assert a.uuid == "c7b9eece2f2e325c8da86fc8f3d0edb0"
+    assert a.token == "0"
+    let refused = false
+    try { let _ = offline("no")? } catch { clot.Fault { kind, .. } => refused = kind == .Refused }
+    assert refused
+}
+
+test "picked names come first, once, and stay within the limit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = clot.Dirs { data: tmp.path(), share: "" }
+        assert names(dirs)?.is_empty()
+        pick(dirs, "Alex")?
+        pick(dirs, "Steve")?
+        pick(dirs, "Alex")?
+        assert names(dirs)? == ["Alex", "Steve"]
+        for i in 0..NAMES_MAX { pick(dirs, "player_$i")? }
+        let all = names(dirs)?
+        assert all.len() == NAMES_MAX
+        assert all[0] == "player_31"
+        assert !all.contains("Alex")
+    }
+}
+
+test "a damaged file is reported and kept" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dirs = clot.Dirs { data: tmp.path(), share: "" }
+        let path = "${dirs.data}/accounts.json"
+        std.sys.Fs.write_atomic(path, "{\"names\":")?
+        let bad = false
+        try { pick(dirs, "Alex")? } catch { clot.Fault { kind, .. } => bad = kind == .BadData }
+        assert bad
+        assert std.sys.Fs.read_text(path)? == "{\"names\":"
+    }
+}
+
+priv fn pick_some(data: str, who: str) needs { std.sys.Fs, std.sys.Random } {
+    for i in 0..8 { pick(clot.Dirs { data: data.clone(), share: "" }, "${who}_$i") ?? () }
+}
+
+test "names picked at once are all kept" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let data = "${tmp.path()}/not/there/yet"
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let a = fork { pick_some(data, "one") }
+                let b = fork { pick_some(data, "two") }
+                let c = fork { pick_some(data, "six") }
+                std.tasks.Task.join_ok(move a)
+                std.tasks.Task.join_ok(move b)
+                std.tasks.Task.join_ok(move c)
+            }
+        }
+        assert names(clot.Dirs { data, share: "" })?.len() == 24
+    }
+}

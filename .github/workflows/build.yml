@@ -1,0 +1,61 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "design/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Without these headers Blood leaves the window out and does not fail. Mesa draws in the tests.
+      # The C code of pkg/ui uses #embed, which Clang 18 does not know.
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y clang-20 lld-20 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libharfbuzz-dev libfontconfig-dev libfreetype-dev mesa-vulkan-drivers
+          sudo ln -sf clang-20 /usr/bin/clang
+          packaging/blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" pkg fetch
+          tools/toolchain
+          tools/share
+          echo "BLOOD_CC=$PWD/build/toolchain/bin/cc" >> "$GITHUB_ENV"
+      - run: blood check
+      - run: blood test --timeout 90
+      - run: blood lint
+      - run: packaging/linux.sh
+      - name: Run the package
+        run: |
+          export CLOT_DATA="$RUNNER_TEMP/data" APPIMAGE_EXTRACT_AND_RUN=1
+          id="$(timeout 60 build/Clot-x86_64.AppImage create Test 26.4.1)"
+          timeout 60 build/Clot-x86_64.AppImage list | grep "^$id"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/Clot-x86_64.AppImage
+          archive: false
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: screens
+          path: build/tmp/*.png
+          retention-days: 7

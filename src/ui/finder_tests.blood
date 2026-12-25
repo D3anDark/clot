@@ -1,0 +1,546 @@
+namespace clot.screens
+
+fn a_hit(at: u64, title: str) -> clot.Hit {
+    clot.Hit { project: "p$at", slug: "s$at", kind: .Mod, title: title.clone(), author: "jelly", summary: "What it does", icon: "https://cdn.modrinth.com/$at.png", downloads: 1000 * at, material: .None }
+}
+
+fn a_release(id: str, channel: str) -> clot.Release {
+    clot.Release { id: id.clone(), number: "1.$id", channel: channel.clone(), released: "2026-07-01T10:00:00Z", games: ["26.4.1"], loaders: ["fabric"] }
+}
+
+/// What the page asked for since the last call, pictures left out.
+priv fn find_asks(mut s: State) -> Vec<clot.Errand> {
+    let out: Vec<clot.Errand> = []
+    for e in s.effects { if e is .Send(c) && c is .Do(what) && !(what is .Pictures { .. }) { out.push(what.clone()) } }
+    s.effects.clear()
+    out
+}
+
+priv fn find_at(mut s: State, ms: u64) -> Vec<clot.Errand> {
+    s.tick(ms, 1000000)
+    find_asks(mut s)
+}
+
+priv fn find_query(kind: clot.Kind, text: str, instance: str, from: u64) -> clot.Query { clot.Query { kind, text: text.clone(), instance: instance.clone(), from } }
+
+/// A page of results that starts at `from`, of a list of `total`.
+fn found_page(q: clot.Query, n: u64, total: u64) -> clot.Event { .Did(.Found { query: q.clone(), hits: [a_hit(q.from + i, "Mod ${q.from + i}") for i in 0..n], total }) }
+
+/// Find for "b" with its loader known and the first page here.
+fn finding() -> State {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Mods))
+    s.apply(parts_sheet("b", "custom.optifine"))
+    s.finder_enter("b")
+    s.tick(1, 1000000)
+    s.apply(found_page(find_query(.Mod, "", "b", 0), 20, 45))
+    s.effects.clear()
+    s
+}
+
+/// Find with the project p3 open and its releases here.
+fn choosing() -> State {
+    let s = finding()
+    s.update(.Finder(.Open("p3")))
+    s.tick(2, 1000000)
+    s.apply(.Did(.Releases { project: "p3", instance: "b", list: [a_release("9", "beta"), a_release("8", "release")] }))
+    s.effects.clear()
+    s
+}
+
+fn finding_packs() -> State {
+    let s = loaded()
+    s.update(.Finder(.Packs))
+    s.tick(1, 1000000)
+    s.apply(found_page(find_query(.Pack, "", "", 0), 20, 45))
+    s.effects.clear()
+    s
+}
+
+test "find opens with the most downloaded and knows what the instance has" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Mods))
+    s.apply(parts_sheet("b", "custom.optifine"))
+    s.effects.clear()
+    s.finder_enter("b")
+    assert s.finder.fits == "Minecraft 26.4.1, Fabric" && s.focus_due
+    assert find_at(mut s, 1) == [.Addons("b"), .Search(find_query(.Mod, "", "b", 0))]
+    let one = clot.Addon { kind: .Mod, file: "a.jar", on: true, name: "A", version: "1", size: 1, site: .Modrinth, project: "p2", version_id: "v", material: .None, pack: false }
+    s.apply(.Did(.Addons { id: "a", list: [one], troubles: [], pack: .None, unfinished: false }))
+    assert s.finder.have.is_empty()
+    assert s.finder_waits()
+}
+
+test "typing asks after a pause, one question at a time, and an old answer is dropped" {
+    let s = finding()
+    s.now_ms = 1000
+    s.update(.Finder(.Text("so")))
+    assert find_at(mut s, 1200).is_empty()
+    s.update(.Finder(.Text("sod")))
+    assert find_at(mut s, 1499).is_empty()
+    assert find_at(mut s, 1500) == [.Search(find_query(.Mod, "sod", "b", 0))]
+    s.update(.Finder(.Text("sodium")))
+    assert find_at(mut s, 3000).is_empty()
+    s.apply(found_page(find_query(.Mod, "sod", "b", 0), 3, 3))
+    // What was found before stays until its successor comes.
+    assert s.finder.hits.len() == 20
+    assert find_at(mut s, 3001) == [.Search(find_query(.Mod, "sodium", "b", 0))]
+    s.apply(found_page(find_query(.Mod, "sod", "b", 0), 3, 3))
+    assert s.finder.hits.len() == 20
+    s.apply(found_page(find_query(.Mod, "sodium", "b", 0), 2, 2))
+    assert s.finder.hits.len() == 2 && s.finder.total == 2
+    // A space changes no question, and Enter does not wait.
+    s.update(.Finder(.Text("sodium ")))
+    assert find_at(mut s, 9000).is_empty()
+    s.update(.Finder(.Text("iris")))
+    s.update(.Finder(.Ask))
+    assert find_at(mut s, 9001) == [.Search(find_query(.Mod, "iris", "b", 0))]
+}
+
+test "a long text is cut between two letters" {
+    let s = finding()
+    s.update(.Finder(.Text(std.text.repeat("ż", 200))))
+    assert s.finder.text.len() == ASK_MOST
+}
+
+test "more results come near the end, never twice and never without end" {
+    let s = finding()
+    assert find_at(mut s, 5).is_empty()
+    s.page = 700.0
+    assert find_at(mut s, 6) == [.Search(find_query(.Mod, "", "b", 20))]
+    assert find_at(mut s, 7).is_empty()
+    // The site moved one project from the first page to the second.
+    s.apply(.Did(.Found { query: find_query(.Mod, "", "b", 20), hits: [a_hit(19, "Mod 19"), a_hit(20, "Mod 20")], total: 45 }))
+    assert s.page == 700.0 && s.finder.hits.len() == 21 && s.finder.next == 40
+    assert find_at(mut s, 8) == [.Search(find_query(.Mod, "", "b", 40))]
+    s.apply(found_page(find_query(.Mod, "", "b", 40), 5, 45))
+    s.page = 1600.0
+    assert find_at(mut s, 9).is_empty()
+    s.finder.total = 81307
+    s.finder.next = FOUND_MOST
+    assert find_at(mut s, 10).is_empty()
+}
+
+test "a failed page keeps the results and waits for the player" {
+    let s = finding()
+    s.page = 700.0
+    let _ = find_at(mut s, 6)
+    s.apply(fault(.Do(.Search(find_query(.Mod, "", "b", 20))), .Offline))
+    assert s.trouble is .None && s.finder.why is .Some(_) && s.finder.hits.len() == 20
+    assert find_at(mut s, 900000).is_empty() && !s.finder_waits()
+    s.update(.Finder(.Again))
+    assert find_at(mut s, 900001) == [.Search(find_query(.Mod, "", "b", 20))]
+    // Never sent, because the worker had too much to do.
+    s.unsent(.Do(.Search(find_query(.Mod, "", "b", 20))))
+    assert s.finder.why is .Some(w) && w.kind == .Busy && s.trouble is .None
+    // An old question fails alone.
+    s.update(.Finder(.Again))
+    let _ = find_at(mut s, 900002)
+    s.update(.Finder(.Kind(.Shader)))
+    s.apply(fault(.Do(.Search(find_query(.Mod, "", "b", 20))), .Offline))
+    assert s.finder.why is .None
+    assert find_at(mut s, 900003) == [.Search(find_query(.Shader, "", "b", 0))]
+}
+
+test "leaving in the middle keeps one question on the way and the results of each place apart" {
+    let s = finding()
+    s.update(.Finder(.Text("old")))
+    assert find_at(mut s, 1000).len() == 1
+    s.finder_enter("")
+    assert s.finder.hits.is_empty() && s.finder.kind == .Pack && s.finder.text.is_empty()
+    assert find_at(mut s, 1001).is_empty()
+    s.apply(found_page(find_query(.Mod, "old", "b", 0), 3, 3))
+    assert s.finder.hits.is_empty()
+    assert find_at(mut s, 1002) == [.Search(find_query(.Pack, "", "", 0))]
+    s.update(.Back)
+    assert s.screen != .Find && !s.finder_waits()
+    s.apply(found_page(find_query(.Pack, "", "", 0), 4, 4))
+    assert find_at(mut s, 1003).is_empty()
+    s.update(.Finder(.Packs))
+    assert s.finder.hits.len() == 4 && find_at(mut s, 1004).is_empty()
+}
+
+test "back closes the project first, at the same place of the list, and the same place finds all again" {
+    let s = finding()
+    s.update(.Finder(.Text("mod")))
+    let _ = find_at(mut s, 1000)
+    s.apply(found_page(find_query(.Mod, "mod", "b", 0), 20, 20))
+    s.page = 400.0
+    s.update(.Finder(.Open("p7")))
+    assert s.page == 0.0 && find_at(mut s, 1001) == [.Releases { site: .Modrinth, project: "p7", kind: .Mod, instance: "b" }]
+    s.update(.Back)
+    assert s.screen == .Find && s.finder.open is .None && s.page == 400.0
+    let _ = find_at(mut s, 1002)
+    s.update(.Back)
+    assert s.screen == .Instance
+    // The Mods tab under Find asks for its own list on the way back.
+    s.effects.clear()
+    s.finder_enter("b")
+    assert s.finder.text == "mod" && s.finder.hits.len() == 20 && s.page == 400.0
+    assert find_at(mut s, 1003) == [.Addons("b")]
+    // A project that is gone from the list opens nothing.
+    s.update(.Finder(.Open("p99")))
+    assert s.finder.open is .None
+}
+
+test "another project than the asked one gets no releases, and a failed list can be asked again" {
+    let s = finding()
+    s.update(.Finder(.Open("p3")))
+    assert find_at(mut s, 2).len() == 1
+    s.update(.Back)
+    s.update(.Finder(.Open("p4")))
+    // One question at a time here too.
+    assert find_at(mut s, 3).is_empty()
+    s.apply(.Did(.Releases { project: "p3", instance: "b", list: [a_release("9", "release")] }))
+    assert s.finder.releases is .None
+    let ask: clot.Errand = .Releases { site: .Modrinth, project: "p4", kind: .Mod, instance: "b" }
+    assert find_at(mut s, 4) == [ask.clone()]
+    s.apply(fault(.Do(ask.clone()), .Offline))
+    assert s.trouble is .None && s.finder.releases_why is .Some(_) && find_at(mut s, 5).is_empty()
+    s.update(.Finder(.ReleasesAgain))
+    assert find_at(mut s, 6) == [ask.clone()]
+    s.unsent(.Do(ask.clone()))
+    assert s.finder.releases_why is .Some(_)
+}
+
+test "install brings the newest stable one that fits, or the chosen one, and tells what came" {
+    let s = choosing()
+    // The keyboard waits on Back: a second Enter in the list must not install.
+    assert s.finder_field(ui.Id.root()) == ui.Id.root().child("head").child("back")
+    s.update(.Finder(.Pick("9")))
+    assert s.finder_release() is .Some(r) && r.id == "9"
+    s.update(.Finder(.Pick("")))
+    s.update(.Finder(.Install))
+    s.update(.Finder(.Install))
+    let what: clot.Errand = .Add { id: "b", site: .Modrinth, project: "p3", version_id: "8" }
+    assert s.finder_problem() is .Some(_)
+    assert find_at(mut s, 3) == [what.clone()]
+    s.apply(.Did(.Added { id: "b", files: ["three.jar", "library.jar"] }))
+    s.apply(.Did(.Done(what.clone())))
+    // The worker sends the new list by itself.
+    assert find_at(mut s, 4).is_empty()
+    assert s.finder.added == .Some(("p3", ["three.jar", "library.jar"])) && s.finder.have.contains("p3") && s.finder.adding is .None
+    s.update(.Finder(.Install))
+    assert find_at(mut s, 5).is_empty()
+}
+
+test "nothing installs beside another installation or a running game" {
+    let s = choosing()
+    s.ask(.Add { id: "a", site: .Modrinth, project: "x", version_id: "y" })
+    let _ = find_at(mut s, 3)
+    s.update(.Finder(.Install))
+    assert find_at(mut s, 4).is_empty()
+    let r = choosing()
+    r.apply(.Started(a_run("r1", "b", .Running)))
+    r.effects.clear()
+    r.update(.Finder(.Install))
+    assert find_at(mut r, 4).is_empty()
+}
+
+test "a failed installation is told where the player is, and the list is read again" {
+    let what: clot.Errand = .Add { id: "b", site: .Modrinth, project: "p3", version_id: "8" }
+    let s = choosing()
+    s.update(.Finder(.Install))
+    let _ = find_at(mut s, 3)
+    s.apply(fault(.Do(what.clone()), .Offline))
+    assert s.finder.add_why is .Some(_) && s.trouble is .None && find_at(mut s, 4) == [.Addons("b")]
+    // The player canceled it, so there is nothing to tell.
+    s.update(.Finder(.Install))
+    let _ = find_at(mut s, 5)
+    s.apply(fault(.Do(what.clone()), .Canceled))
+    assert s.finder.add_why is .None && s.trouble is .None && !s.working()
+    // Elsewhere the strip tells it.
+    s.update(.Finder(.Install))
+    let _ = find_at(mut s, 6)
+    s.update(.Back)
+    s.update(.Back)
+    s.apply(fault(.Do(what.clone()), .Disk))
+    assert s.trouble is .Some(_) && s.finder.add_why is .None && s.finder.adding is .None
+    let u = choosing()
+    u.update(.Finder(.Install))
+    let _ = find_at(mut u, 3)
+    u.unsent(.Do(what))
+    assert u.finder.adding is .None && !u.working() && u.trouble is .Some(_)
+}
+
+test "a pack takes a name and becomes an instance" {
+    let s = finding_packs()
+    s.finder.hits[2].title = std.text.repeat("ż", NAME_LIMIT + 9)
+    s.update(.Finder(.Open("p2")))
+    assert std.text.char_count(s.finder.name) == NAME_LIMIT
+    assert find_at(mut s, 2) == [.Releases { site: .Modrinth, project: "p2", kind: .Mod, instance: "" }]
+    s.apply(.Did(.Releases { project: "p2", instance: "", list: [a_release("5", "release")] }))
+    s.update(.Finder(.Name("a\u{1}b")))
+    s.update(.Finder(.Install))
+    s.update(.Finder(.Name(" Winter ")))
+    s.update(.Finder(.Install))
+    let what: clot.Errand = .GetPack { site: .Modrinth, project: "p2", version_id: "5", name: "Winter" }
+    assert find_at(mut s, 3) == [what.clone()]
+    s.apply(fault(.Do(what.clone()), .BadData))
+    assert s.finder.add_why is .Some(_) && s.trouble is .None
+    s.update(.Finder(.Install))
+    assert s.finder.add_why is .None
+    let _ = find_at(mut s, 4)
+    s.unsent(.Do(what))
+    assert !s.working() && s.trouble is .Some(_)
+}
+
+test "a pasted path loses its quotes and its address" {
+    assert pasted_path("  '/home/x/My pack.mrpack' \n") == "/home/x/My pack.mrpack"
+    assert pasted_path("\"/a.mrpack\"") == "/a.mrpack" && pasted_path("file:///a/%C5%BC%20b.mrpack") == "/a/ż b.mrpack"
+    // Only an address has codes; a file may be named so.
+    assert pasted_path("/a/100%25.mrpack") == "/a/100%25.mrpack" && pasted_path("file:///a/5%.mrpack") == "/a/5%.mrpack"
+    assert pasted_path("\"").len() == 1 && pasted_path("  ").is_empty()
+}
+
+test "a file opens as a pack, in packs only, and its failure stands beside the field" {
+    let s = finding_packs()
+    s.update(.Finder(.OpenFile))
+    assert find_at(mut s, 2).is_empty()
+    s.update(.Finder(.File("file:///a/my%20pack.mrpack")))
+    s.update(.Finder(.OpenFile))
+    let what: clot.Errand = .OpenPack { file: "/a/my pack.mrpack", name: "" }
+    assert find_at(mut s, 3) == [what.clone()] && s.work_name(what) == "my pack.mrpack"
+    s.apply(fault(.Do(what.clone()), .Missing))
+    assert s.finder.add_why is .Some(_) && s.trouble is .None && !s.finder.file.is_empty()
+    s.update(.Finder(.OpenFile))
+    let _ = find_at(mut s, 4)
+    s.apply(.Did(.Done(what.clone())))
+    let _ = find_at(mut s, 5)
+    assert s.finder.file.is_empty()
+    let i = finding()
+    i.update(.Finder(.File("/a.mrpack")))
+    i.update(.Finder(.OpenFile))
+    assert find_at(mut i, 3).is_empty()
+}
+
+test "without a mod loader no mod is asked for, other kinds are" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Mods))
+    s.apply(.Sheet { id: "b", own: [], common: [], asks: [], parts: [clot.Part { uid: "net.minecraft", version: "26.4.1" }] })
+    // What the Mods tab asked for.
+    s.effects.clear()
+    s.finder_enter("b")
+    assert find_at(mut s, 1) == [.Addons("b")] && s.loaderless() && !s.finder_waits()
+    s.update(.Finder(.Kind(.Resources)))
+    assert find_at(mut s, 2) == [.Search(find_query(.Resources, "", "b", 0))]
+}
+
+test "downloads read as a person says them" {
+    let said: Vec<(u64, str, str)> = [(0, "0", "0"), (999, "999", "999"), (1000, "1 k", "1 tys."), (12340, "12.3 k", "12,3 tys."), (999949, "1 M", "1 mln"), (999950, "1 M", "1 mln"), (12345678, "12.3 M", "12,3 mln"), (307518343, "308 M", "308 mln"), (2500000000, "2.5 B", "2,5 mld")]
+    for t in said {
+        assert count_text(.En, t.0) == t.1
+        assert count_text(.Pl, t.0) == t.2
+    }
+    assert count_text(.En, 18446744073709551615).ends_with(" B")
+    assert total_text(.En, .Mod, 81307) == "81,307 mods" && total_text(.En, .Pack, 1) == "1 modpack"
+    assert total_text(.Pl, .Shader, 1003) == "1\u{a0}003 shadery" && total_text(.Pl, .Mod, 5) == "5 modów"
+}
+
+test "a title that is no name for an instance does not stop a mod" {
+    let s = choosing()
+    s.finder.name = "a\nb"
+    s.update(.Finder(.Install))
+    assert s.finder.adding is .Some(_)
+}
+
+test "an empty name of a pack means its title, within the limit" {
+    let s = finding_packs()
+    s.finder.hits[2].title = std.text.repeat("ż", NAME_LIMIT + 9)
+    s.update(.Finder(.Open("p2")))
+    s.apply(.Did(.Releases { project: "p2", instance: "", list: [a_release("5", "release")] }))
+    s.update(.Finder(.Name("  ")))
+    s.update(.Finder(.Install))
+    assert s.finder.adding == .Some(.GetPack { site: .Modrinth, project: "p2", version_id: "5", name: std.text.repeat("ż", NAME_LIMIT) })
+}
+
+test "another version of the instance keeps the question and drops its results" {
+    let s = finding()
+    s.finder.text = "so"
+    let i = s.find("b") ?? 0
+    s.instances[i].version = "26.4.2"
+    s.finder_enter("b")
+    assert s.finder.text == "so" && s.finder.hits.is_empty() && s.finder.fits.starts_with("Minecraft 26.4.2")
+    s.effects.clear()
+    assert find_at(mut s, 9).contains(.Search(find_query(.Mod, "so", "b", 0)))
+}
+
+test "find closes with its instance, also under the settings" {
+    let s = finding()
+    s.apply(.Instances([an_instance("a", "Alpha", 5)]))
+    assert s.screen == .Home && s.finder.hits.is_empty()
+    let _ = find_at(mut s, 5)
+    assert find_at(mut s, 6).is_empty() && !s.finder_waits()
+    let last = choosing()
+    last.apply(.Instances([]))
+    assert last.screen == .Home && last.finder.open is .None
+    let under = choosing()
+    under.update(.Go(.Settings))
+    under.apply(.Instances([an_instance("a", "Alpha", 5)]))
+    under.update(.Back)
+    assert under.screen == .Home
+    let moved = finding()
+    moved.apply(.Trashed("b"))
+    assert moved.screen == .Home
+    // Packs belong to no instance.
+    let packs = finding_packs()
+    packs.apply(.Instances([]))
+    assert packs.screen == .Find && packs.finder.hits.len() == 20
+}
+
+test "results stay while the loader of the same instance is read again" {
+    let s = finding()
+    s.page = 400.0
+    let _ = find_at(mut s, 4)
+    s.update(.Back)
+    // The list the Mods tab asked for on the way back.
+    s.effects.clear()
+    s.sheet_state = .Loading
+    s.finder_enter("b")
+    assert s.finder.hits.len() == 20 && s.page == 400.0 && s.finder.fits == "Minecraft 26.4.1, Fabric"
+    s.sheet_state = .Ready
+    assert find_at(mut s, 5) == [.Addons("b")] && s.finder.hits.len() == 20
+}
+
+test "another loader found on the way drops what fitted the old one" {
+    let s = finding()
+    s.update(.Finder(.Text("so")))
+    s.sheet_state = .Loading
+    let _ = find_at(mut s, 1000)
+    s.sheet.parts = [clot.Part { uid: "net.minecraft", version: "26.4.1" }, clot.Part { uid: "org.quiltmc.quilt-loader", version: "1" }]
+    s.sheet_state = .Ready
+    assert find_at(mut s, 1001).is_empty()
+    assert s.finder.fits == "Minecraft 26.4.1, Quilt" && s.finder.hits.is_empty() && s.finder.text == "so"
+    // The answer under way fitted the old loader.
+    s.apply(found_page(find_query(.Mod, "so", "b", 0), 3, 3))
+    assert s.finder.hits.is_empty()
+    assert find_at(mut s, 1002) == [.Search(find_query(.Mod, "so", "b", 0))]
+}
+
+test "releases asked for the old version are not offered for the new one" {
+    let s = finding()
+    s.update(.Finder(.Open("p3")))
+    let ask: clot.Errand = .Releases { site: .Modrinth, project: "p3", kind: .Mod, instance: "b" }
+    assert find_at(mut s, 2) == [ask.clone()]
+    let i = s.find("b") ?? 0
+    s.instances[i].version = "26.4.2"
+    let _ = find_at(mut s, 3)
+    s.apply(.Did(.Releases { project: "p3", instance: "b", list: [a_release("9", "release")] }))
+    assert s.finder.releases is .None
+    assert find_at(mut s, 4) == [ask]
+    s.apply(.Did(.Releases { project: "p3", instance: "b", list: [a_release("10", "release")] }))
+    assert s.finder_release() is .Some(r) && r.id == "10"
+}
+
+test "a canceled file keeps its path, and so does one typed meanwhile" {
+    let s = finding_packs()
+    s.update(.Finder(.File("/a.mrpack")))
+    s.update(.Finder(.OpenFile))
+    s.update(.Cancel)
+    let _ = find_at(mut s, 3)
+    assert s.finder.adding is .None && s.finder.file == "/a.mrpack"
+    s.update(.Finder(.OpenFile))
+    let _ = find_at(mut s, 4)
+    s.update(.Finder(.File("/b.mrpack")))
+    s.apply(.Did(.Done(.OpenPack { file: "/a.mrpack", name: "" })))
+    let _ = find_at(mut s, 5)
+    assert s.finder.adding is .None && s.finder.file == "/b.mrpack"
+}
+
+test "long words of the player and of the site stay within bounds" {
+    let s = finding_packs()
+    s.update(.Finder(.Name(std.text.repeat("ż", 5000))))
+    assert s.finder.name.len() <= PATH_MOST
+    let r = a_release("9", "beta")
+    r.games = [std.text.repeat("ż", 5000)]
+    assert release_note(s, r).len() <= NOTE_MOST
+}
+
+test "nothing found is said once, and an empty text is not blamed" {
+    let s = finding()
+    s.finder.hits = []
+    s.finder.total = 0
+    assert found_none(s) == "Nothing on Modrinth fits Minecraft 26.4.1, Fabric."
+    s.finder.text = "zzz"
+    assert found_none(s) == "Nothing found that fits Minecraft 26.4.1, Fabric. Try fewer or other words."
+}
+
+test "another site asks its own question, and an answer of the first one is dropped" {
+    let s = finding_packs()
+    s.update(.Finder(.Text("sky")))
+    let first = find_at(mut s, 1000)
+    assert first == [.Search(find_query(.Pack, "sky", "", 0))]
+    s.update(.Finder(.Site(.Ftb)))
+    assert s.finder.site == .Ftb && s.finder.hits.is_empty() && s.finder.total == 0
+    s.apply(found_page(find_query(.Pack, "sky", "", 0), 3, 3))
+    assert s.finder.hits.is_empty()
+    let q = find_query(.Pack, "sky", "", 0)
+    q.site = .Ftb
+    assert find_at(mut s, 2000) == [.Search(q.clone())]
+    s.apply(found_page(q, 2, 2))
+    assert s.finder.hits.len() == 2
+    // Only Modrinth and CurseForge tell the downloads.
+    assert counts(.Modrinth) && counts(.CurseForge) && !counts(.Ftb) && !counts(.AtLauncher) && !counts(.Technic)
+}
+
+test "releases asked of one site are not offered on another" {
+    let s = finding_packs()
+    s.update(.Finder(.Open("p3")))
+    assert find_at(mut s, 2).len() == 1
+    s.update(.Finder(.Site(.Technic)))
+    assert s.finder.open is .None
+    s.apply(.Did(.Releases { project: "p3", instance: "", list: [a_release("8", "release")] }))
+    assert s.finder.releases is .None && s.finder.listing is .None
+}
+
+test "a site is offered only for what it has" {
+    let s = finding()
+    s.update(.Finder(.Site(.Ftb)))
+    assert s.finder.site == .Modrinth && s.finder.hits.len() == 20
+    s.update(.Finder(.Site(.CurseForge)))
+    s.update(.Finder(.Kind(.Shader)))
+    assert s.finder.site == .CurseForge
+    let p = finding_packs()
+    p.update(.Finder(.Site(.AtLauncher)))
+    p.finder_enter("b")
+    assert p.finder.site == .Modrinth && p.finder.kind == .Mod
+}
+
+test "CurseForge asks for a key, keeps it once and goes on with the search" {
+    let s = finding()
+    s.update(.Finder(.Site(.CurseForge)))
+    let q = find_query(.Mod, "", "b", 0)
+    q.site = .CurseForge
+    assert find_at(mut s, 100) == [.Search(q.clone())]
+    s.apply(.Failed { cmd: .Do(.Search(q.clone())), fault: clot.Fault { kind: .Refused, detail: "CurseForge needs a key of your own: https://console.curseforge.com/" } })
+    assert s.keyless()
+    s.update(.Finder(.KeepKey))
+    assert find_at(mut s, 101).is_empty()
+    s.update(.Finder(.Key(" secret ")))
+    s.update(.Finder(.KeepKey))
+    s.update(.Finder(.KeepKey))
+    assert find_at(mut s, 102) == [.FlameKey("secret")]
+    // A key that could not be kept stays in the field with the reason beside it.
+    s.apply(.Failed { cmd: .Do(.FlameKey("secret")), fault: clot.Fault { kind: .Refused, detail: "this is not a CurseForge key" } })
+    assert !s.finder.keeping && s.finder.key == " secret " && s.finder.key_why is .Some(_) && s.trouble is .None
+    s.update(.Finder(.KeepKey))
+    assert find_at(mut s, 103) == [.FlameKey("secret")]
+    s.apply(.Did(.KeyKept { ring: false }))
+    assert s.finder.key.is_empty() && !s.keyless() && s.finder.bare_key
+    assert find_at(mut s, 104) == [.Search(q)]
+    // Another site forgets what was typed.
+    s.update(.Finder(.Key("half")))
+    s.update(.Finder(.Site(.Modrinth)))
+    assert s.finder.key.is_empty() && !s.finder.bare_key
+}
+
+test "files to download by hand are told on their instance until closed" {
+    let s = loaded()
+    s.apply(.Did(.ByHand { id: "b", list: [] }))
+    assert s.by_hand is .Some(left) && left.0 == "b"
+    s.update(.Mods(.Heard(.ByHand)))
+    assert s.by_hand is .None
+}

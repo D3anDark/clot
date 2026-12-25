@@ -1,0 +1,94 @@
+namespace clot.content
+
+priv const OWN: str = "clot-content.json"
+
+/// A file the modpack put there and what it was then, so an update sees what the player changed.
+@derive(Eq, std.Json)
+pub struct Placed {
+    pub path: str
+    pub sha512: str
+    /// Where it lies since the player updated it, if that changed its name. The rest stays what the pack brought.
+    pub now: str = ""
+}
+
+/// The material of a project, `world`, `speed`, `tech`, `magic`, `interface` or `library`.
+@derive(Eq, std.Json)
+pub struct Known { pub project: str, pub material: str }
+
+/// What only Clot knows about the content of an instance. Prism rewrites its own index whole, so this lives beside it.
+@derive(Eq, std.Json)
+pub struct Own {
+    pub name: str
+    pub version: str
+    pub project: str
+    pub version_id: str
+    /// Everything the pack placed, relative to the game directory, never with `.disabled`.
+    pub files: Vec<Placed>
+    pub known: Vec<Known>
+}
+
+priv fn refused(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }
+
+priv fn disk(e: std.sys.IoError, path: str) -> clot.Fault { clot.Fault { kind: .Disk, detail: "$path: ${e.kind}" } }
+
+/// The directory the game runs in, chosen as Prism does.
+pub fn root(dirs: clot.Dirs, id: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    let home = clot.store.home(dirs, id)?
+    try {
+        let hidden = std.sys.Fs.exists("$home/.minecraft")? && !std.sys.Fs.exists("$home/minecraft")?
+        "$home/${if hidden { ".minecraft" } else { "minecraft" }}"
+    } catch { e => fail disk(e, home) }
+}
+
+/// Where the game looks for this kind of file.
+pub fn folder(kind: clot.Kind) -> str fails { clot.Fault } {
+    match kind {
+        .Mod => "mods"
+        .Resources => "resourcepacks"
+        .Shader => "shaderpacks"
+        .Pack => fail refused("a modpack is not a file of an instance")
+    }
+}
+
+/// A single file name, safe to join to a directory. Names come from indexes, archives and the command line.
+pub fn plain(name: str) -> str fails { clot.Fault } {
+    if clot.store.safe_path(name)? != name || name.contains("/") { fail refused("not a file name: $name") }
+    name.clone()
+}
+
+/// A directory whose files Clot may change. Through a link it could change another instance or launcher.
+pub fn own_dir(path: str) needs { std.sys.Fs } fails { clot.Fault } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        e => fail disk(e, path)
+    }
+    if st.kind != .Dir { fail refused("$path is ${if st.kind == .Symlink { "a link" } else { "not a directory" }}, so nothing in it was changed") }
+}
+
+pub fn own(dirs: clot.Dirs, id: str) -> Own needs { std.sys.Fs } fails { clot.Fault } {
+    let path = "${clot.store.home(dirs, id)?}/$OWN"
+    let raw = clot.store.read(path, 32_000_000) catch {
+        f => {
+            if f.kind != .Missing { fail f }
+            return Own { name: "", version: "", project: "", version_id: "", files: [], known: [] }
+        }
+    }
+    try { std.json.decode<Own>(raw.to_str()?)? } catch { _ => fail clot.Fault { kind: .BadData, detail: path } }
+}
+
+/// Puts a list of the pack that cannot be read aside as `.bad`, or it would stop every change for good. A pack update
+/// then takes the list from the archive of the old version. The caller holds the instance.
+pub fn mend(dirs: clot.Dirs, id: str) needs { std.sys.Fs } fails { clot.Fault } {
+    let _ = own(dirs, id) catch {
+        f => {
+            if f.kind != .BadData { fail f }
+            let path = "${clot.store.home(dirs, id)?}/$OWN"
+            std.sys.Fs.rename(path, "$path.bad") catch { e => fail disk(e, path) }
+            return
+        }
+    }
+}
+
+pub fn save_own(dirs: clot.Dirs, id: str, o: Own) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    clot.store.write("${clot.store.home(dirs, id)?}/$OWN", std.json.encode(o))?
+}

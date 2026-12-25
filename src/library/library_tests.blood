@@ -1,0 +1,733 @@
+namespace clot.library
+
+// Prism has no tests for groups, components or instance import. The cases of its FileSystem_test
+// that cover a copy (tree, hidden files, links) are kept here, and the rest follows its sources.
+
+priv fn dirs_in(tmp: std.r#test.TempDir) -> clot.Dirs { clot.Dirs { data: "${tmp.path()}/data", share: "" } }
+
+priv fn put_file(path: str, data: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } { clot.store.write(path, data)? }
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+priv fn names(dir: str) -> str needs { std.sys.Fs } {
+    std.text.join((std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return "none" }).map(|e| e.name.clone()), " ")
+}
+
+/// Every path below `dir` with its text, to see that nothing changed.
+priv fn all_of(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    for e in std.sys.Fs.list(dir)? {
+        let st = std.sys.Fs.lstat("$dir/${e.name}")?
+        out.push("${e.name} ${st.mode} ${st.modified.ns}\n")
+        match e.kind {
+            .Dir => out.push(all_of("$dir/${e.name}")?)
+            .File => out.push(std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read("$dir/${e.name}")?)))
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn kind_of(r: std.Result<(), clot.Fault>) -> str {
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => std.text.replace("${e.kind}", "FaultKind.", "")
+    }
+}
+
+priv const CFG: str = "[General]\nConfigVersion=1.3\nInstanceType=OneSix\nname=Old Mill\nnotes=\"a, b\"\nuuid=00112233445566778899aabbccddeeff\ntotalTimePlayed=90\nlastTimePlayed=30\nlastLaunchTime=1700000000000\n[UI]\nx=1\n"
+
+priv const PACK: str = """
+{
+    "components": [
+        { "cachedName": "LWJGL 3", "cachedVersion": "3.3.1", "dependencyOnly": true, "uid": "org.lwjgl3", "version": "3.3.1" },
+        { "cachedConflicts": [], "cachedName": "Minecraft", "cachedRequires": [ { "suggests": "3.3.1", "uid": "org.lwjgl3" } ], "cachedVersion": "1.20.1", "important": true, "odd": 1.50, "uid": "net.minecraft", "version": "1.20.1" },
+        { "dependencyOnly": true, "uid": "net.fabricmc.intermediary", "version": "1.20.1" },
+        { "cachedVersion": "0.15.0", "uid": "net.fabricmc.fabric-loader", "version": "0.15.0" },
+        { "uid": "my.jar", "disabled": false, "version": "1" }
+    ],
+    "extra": { "kept": [ 1, null ] },
+    "formatVersion": 1
+}
+"""
+
+priv fn make(dir: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    put_file("$dir/instance.cfg", CFG)?
+    put_file("$dir/mmc-pack.json", PACK)?
+    put_file("$dir/minecraft/options.txt", "fov:0.5\n")?
+}
+
+test "groups are read as Prism reads them" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        assert groups(dirs)?.is_empty()
+        put_file("${dirs.data}/instgroups.json", r#"{"formatVersion":"1","groups":{"A":{"hidden":true,"icon":"x","instances":["one","two"]},"":{"instances":["z"]},"B":{"instances":["two",5,"three"]},"C":7,"D":{}},"ungrouped":{"hidden":true}}"#)?
+        let got = groups(dirs)?
+        assert got.len() == 3
+        assert got[0] == clot.Group { name: "", hidden: true, ids: [] }
+        assert got[1] == clot.Group { name: "A", hidden: true, ids: ["one"] }
+        assert got[2] == clot.Group { name: "B", hidden: false, ids: ["two", "three"] }
+        put_file("${dirs.data}/instgroups.json", r#"{"formatVersion":1,"groups":{}}"#)?
+        assert groups(dirs)?.is_empty()
+    }
+}
+
+test "a damaged group file is refused and stays as it is" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        let path = "${dirs.data}/instgroups.json"
+        for raw in ["", "{", "[]", "{}", r#"{"formatVersion":"2","groups":{}}"#, r#"{"formatVersion":"1","groups":[]}"#] {
+            put_file(path, raw)?
+            assert kind_of(try set_group(dirs, "one", "A")) == "BadData"
+            assert kind_of(try hide_group(dirs, "", true)) == "BadData"
+            assert kind_of(try rename_group(dirs, "A", "B")) == "BadData"
+            assert text_at(path)? == raw
+        }
+    }
+}
+
+test "groups change without losing what Clot does not know" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        let path = "${dirs.data}/instgroups.json"
+        let raw = r#"{"formatVersion":"1","groups":{"A":{"hidden":true,"icon":"x","instances":["gone","one"],"new":1.50},"B":{"instances":["two"]},"C":7},"later":[1]}"#
+        put_file(path, raw)?
+        // Nothing to change, so not a byte does.
+        set_group(dirs, "one", "A")?
+        set_group(dirs, "nine", "")?
+        hide_group(dirs, "A", true)?
+        hide_group(dirs, "", false)?
+        rename_group(dirs, "A", " A ")?
+        assert text_at(path)? == raw
+
+        set_group(dirs, "one", "B")?
+        hide_group(dirs, "", true)?
+        let now = std.json.encode(std.json.Value.parse(text_at(path)?)?)
+        assert now == r#"{"formatVersion":"1","groups":{"A":{"hidden":true,"icon":"x","instances":["gone"],"new":1.50},"B":{"instances":["two","one"]},"C":7},"later":[1],"ungrouped":{"hidden":true}}"#
+        // The last instance takes the group along.
+        set_group(dirs, "gone", "New")?
+        hide_group(dirs, "", false)?
+        now = std.json.encode(std.json.Value.parse(text_at(path)?)?)
+        assert now == r#"{"formatVersion":"1","groups":{"B":{"instances":["two","one"]},"C":7,"New":{"hidden":false,"icon":"","instances":["gone"]}},"later":[1]}"#
+
+        rename_group(dirs, "B", "Packs")?
+        hide_group(dirs, "Packs", true)?
+        rename_group(dirs, "Packs", "New")?
+        assert groups(dirs)? == [clot.Group { name: "New", hidden: true, ids: ["gone", "two", "one"] }]
+
+        assert kind_of(try rename_group(dirs, "none", "X")) == "Missing"
+        assert kind_of(try hide_group(dirs, "none", true)) == "Missing"
+        assert kind_of(try rename_group(dirs, "New", " ")) == "Refused"
+        assert kind_of(try set_group(dirs, "one", "a\nb")) == "Refused"
+        assert kind_of(try set_group(dirs, "../one", "A")) == "Refused"
+    }
+}
+
+test "a group file keeps what an edit cannot hold" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        let path = "${dirs.data}/instgroups.json"
+        put_file(path, r#"{"formatVersion":"1","groups":{},"ungrouped":{"later":5}}"#)?
+        hide_group(dirs, "", true)?
+        assert flat(path)? == r#"{"formatVersion":"1","groups":{},"ungrouped":{"later":5,"hidden":true}}"#
+        hide_group(dirs, "", false)?
+        assert flat(path)? == r#"{"formatVersion":"1","groups":{},"ungrouped":{"later":5}}"#
+
+        // Half a surrogate pair, as text and as a key. Reading still works.
+        for odd in [r#""x":["a\ud800b"]"#, r#""\udc00":1"#] {
+            let raw = "{\"formatVersion\":\"1\",\"groups\":{\"A\":{\"instances\":[\"one\"]}},$odd}"
+            put_file(path, raw)?
+            assert groups(dirs)?.len() == 1
+            assert kind_of(try set_group(dirs, "one", "B")) == "BadData"
+            assert kind_of(try hide_group(dirs, "A", true)) == "BadData"
+            assert kind_of(try rename_group(dirs, "A", "B")) == "BadData"
+            assert text_at(path)? == raw
+        }
+        let dir = "${dirs.data}/instances/mill"
+        make(dir)?
+        let raw = PACK.replace("\"kept\"", r#""\ud800""#)
+        put_file("$dir/mmc-pack.json", raw)?
+        assert instance_at(dir, "mill")?.version == "1.20.1"
+        assert kind_of(try drop_part(dirs, "mill", "my.jar")) == "BadData"
+        assert text_at("$dir/mmc-pack.json")? == raw
+    }
+}
+
+test "a new group makes the file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        set_group(dirs, "one", "")?
+        assert names(dirs.data) == ""
+        set_group(dirs, "one", "Zażółć")?
+        assert groups(dirs)? == [clot.Group { name: "Zażółć", hidden: false, ids: ["one"] }]
+    }
+}
+
+test "a rename touches one line" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        let dir = "${dirs.data}/instances/mill"
+        make(dir)?
+        rename(dirs, "mill", "Old Mill")?
+        assert text_at("$dir/instance.cfg")? == CFG
+        for name in ["Zażółć \"x\" \\ 1", "a;b=c, d", "@home"] {
+            rename(dirs, "mill", " $name ")?
+            assert clot.store.instance(dirs, "mill")?.name == name
+        }
+        rename(dirs, "mill", "Old Mill")?
+        assert text_at("$dir/instance.cfg")?.replace("\"Old Mill\"", "Old Mill") == CFG
+        assert names("${dirs.data}/instances") == "mill"
+        for name in ["", "  ", "a\nb"] { assert kind_of(try rename(dirs, "mill", name)) == "Refused" }
+        assert kind_of(try rename(dirs, "none", "x")) == "Missing"
+        assert kind_of(try rename(dirs, "..", "x")) == "Refused"
+        // The older format, and one that an open quote swallows.
+        put_file("$dir/instance.cfg", "InstanceType=OneSix\nname=a\nnotes=b\n")?
+        for name in ["New Żuraw", "a;b=c, d", "#1 \\ \"q\""] {
+            rename(dirs, "mill", name)?
+            assert clot.store.instance(dirs, "mill")?.name == name
+        }
+        rename(dirs, "mill", "c")?
+        assert text_at("$dir/instance.cfg")? == "InstanceType=OneSix\nname=c\nnotes=b\n"
+        put_file("$dir/instance.cfg", "InstanceType=OneSix")?
+        rename(dirs, "mill", "c")?
+        assert text_at("$dir/instance.cfg")? == "InstanceType=OneSix\nname=c\n"
+        put_file("$dir/instance.cfg", "[General]\nConfigVersion=1.3\nnotes=\"b\n")?
+        assert kind_of(try rename(dirs, "mill", "x")) == "BadData"
+        assert text_at("$dir/instance.cfg")? == "[General]\nConfigVersion=1.3\nnotes=\"b\n"
+    }
+}
+
+test "a copy has everything but the play time" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let job = clot.Job.new(1)
+        defer clot.Job.close(move job)
+        let dirs = dirs_in(tmp)
+        let root = "${dirs.data}/instances"
+        let from = "$root/mill"
+        make(from)?
+        set_group(dirs, "mill", "Farm")?
+        put_file("$from/minecraft/.hidden", "h")?
+        put_file("$from/minecraft/run.sh", "#!/bin/sh\n")?
+        put_file("$from/minecraft/deep/er/x", "x")?
+        // An `instance.cfg` further down is a file like any other.
+        put_file("$from/minecraft/instance.cfg", "inner")?
+        std.sys.Fs.make_dir_all("$from/minecraft/empty")?
+        let long = "n".repeat(255)
+        put_file("${tmp.path()}/long", "l")?
+        std.sys.Fs.rename("${tmp.path()}/long", "$from/$long")?
+        chmod("$from/minecraft/run.sh", 0o750)?
+        chmod("$from/instance.cfg", 0o600)?
+        let when = std.time.Timestamp { ns: 1_600_000_000_123_456_789 }
+        for p in ["run.sh", "deep/er", "deep", "empty"] { std.sys.Fs.set_times_nofollow("$from/minecraft/$p", .Omit, .At { value: when })? }
+        chmod("$from/minecraft/deep", 0o500)?
+        let before = all_of(from)?
+
+        let id = copy(dirs, "mill", "Old Mill", job)?
+        assert id == "Old Mill"
+        assert copy(dirs, "mill", " old mill. ", job)? == "old mill-"
+        assert copy(dirs, "mill", "MILL", job)? == "MILL(1)"
+        assert all_of(from)? == before
+        assert names(root) == "MILL(1) Old Mill mill old mill-"
+        assert groups(dirs)?[0].ids == ["mill", "Old Mill", "old mill-", "MILL(1)"]
+
+        let to = "$root/$id"
+        let new = clot.store.instance(dirs, id)?
+        assert new.name == "Old Mill" && new.version == "1.20.1" && new.played_s == 0 && new.last_played_ms == 0
+        let cfg = text_at("$to/instance.cfg")?
+        assert cfg.contains("lastTimePlayed=0\n") && cfg.contains("notes=\"a, b\"\n") && cfg.contains("[UI]\nx=1\n")
+        assert cfg.contains("uuid=") && !cfg.contains("00112233445566778899aabbccddeeff")
+        assert text_at("$to/mmc-pack.json")? == PACK
+        assert names("$to/minecraft") == ".hidden deep empty instance.cfg options.txt run.sh"
+        assert text_at("$to/minecraft/instance.cfg")? == "inner"
+        assert text_at("$to/minecraft/deep/er/x")? == "x"
+        assert text_at("$to/$long")? == "l"
+        assert std.sys.Fs.lstat("$to/minecraft/run.sh")?.mode & 0o777 == 0o750
+        assert std.sys.Fs.lstat("$to/instance.cfg")?.mode & 0o777 == 0o600
+        for p in ["run.sh", "deep/er", "deep", "empty"] { assert std.sys.Fs.lstat("$to/minecraft/$p")?.modified == when }
+        chmod("$from/minecraft/deep", 0o700)?
+        assert kind_of(try { let _ = copy(dirs, "none", "x", job)? }) == "Missing"
+        assert kind_of(try { let _ = copy(dirs, "mill", "", job)? }) == "Refused"
+    }
+}
+
+priv fn chmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "links are copied as links" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let job = clot.Job.new(1)
+        defer clot.Job.close(move job)
+        let dirs = dirs_in(tmp)
+        let root = "${std.sys.Fs.resolve(tmp.path())?}/data/instances"
+        let from = "$root/mill"
+        make(from)?
+        put_file("$root/shared/world/level.dat", "w")?
+        put_file("$root/shared/world/deep/f", "f")?
+        std.sys.Fs.make_dir_all("$from/minecraft/saves")?
+        std.sys.Fs.symlink("../../../shared/world", "$from/minecraft/saves/out")?
+        std.sys.Fs.symlink("../options.txt", "$from/minecraft/saves/in")?
+        std.sys.Fs.symlink("$root/shared", "$from/minecraft/abs")?
+        std.sys.Fs.symlink("nothing/here", "$from/minecraft/dangling")?
+        std.sys.Fs.symlink(".", "$from/minecraft/loop")?
+        // Taking a copy back must not reach through its links.
+        set_group(dirs, "mill", "Farm")?
+        provide { NoGroups } { assert kind_of(try { let _ = copy(dirs, "mill", "Links", job)? }) == "Disk" }
+        assert names(root) == "mill shared"
+        assert text_at("$root/shared/world/level.dat")? == "w" && text_at("$root/shared/world/deep/f")? == "f"
+        let id = copy(dirs, "mill", "Links", job)?
+        let game = "$root/$id/minecraft"
+        assert std.sys.Fs.read_link("$game/saves/out")? == "$root/mill/minecraft/saves/../../../shared/world"
+        assert text_at("$game/saves/out/level.dat")? == "w"
+        assert std.sys.Fs.read_link("$game/saves/in")? == "../options.txt"
+        assert std.sys.Fs.read_link("$game/abs")? == "$root/shared"
+        assert std.sys.Fs.read_link("$game/dangling")? == "nothing/here"
+        assert std.sys.Fs.read_link("$game/loop")? == "."
+        assert names("$root/shared") == "world"
+    }
+}
+
+test "a link leaves the instance when it climbs above it" {
+    assert !leaves(0, "a") && !leaves(0, "a/..") && !leaves(1, "..") && !leaves(0, "/etc") && !leaves(2, "../../a/./b")
+    assert leaves(0, "..") && leaves(1, "../../a") && leaves(0, "a/../../b") && leaves(0, "./../mill/x")
+}
+
+test "a FIFO is left out, a name that is not text refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let job = clot.Job.new(1)
+        defer clot.Job.close(move job)
+        let dirs = dirs_in(tmp)
+        let from = "${dirs.data}/instances/mill"
+        make(from)?
+        let _ = std.sys.Process.run(std.sys.Command { args: ["$from/minecraft/pipe"], ..std.sys.command("mkfifo") })?
+        let id = copy(dirs, "mill", "Pipes", job)?
+        assert names("${dirs.data}/instances/$id/minecraft") == "options.txt"
+        let odd = std.path.OsPath.from_str("$from/minecraft").join([0x61, 0xff])
+        std.sys.Fs.write_os(odd, [1])?
+        assert kind_of(try { let _ = copy(dirs, "mill", "Odd", job)? }) == "BadData"
+        assert names("${dirs.data}/instances") == "Pipes mill"
+        std.sys.Fs.remove_os(odd)?
+    }
+}
+
+/// A disk that fills up in the middle of a copy.
+priv layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        if r#from.ends_with("options.txt") { fail std.sys.io_of(28, "") }
+        std.sys.Fs.copy_file_with(r#from, to, opts)?
+    }
+    ..
+}
+
+/// Fails at the very end, when the copy is already in place.
+priv layer NoGroups: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        if to.ends_with("instgroups.json") { fail std.sys.io_of(28, "") }
+        std.sys.Fs.rename(r#from, to)?
+    }
+    ..
+}
+
+test "a failed, canceled or busy copy leaves nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let job = clot.Job.new(1)
+        defer clot.Job.close(move job)
+        let dirs = dirs_in(tmp)
+        let root = "${dirs.data}/instances"
+        make("$root/mill")?
+        set_group(dirs, "mill", "Farm")?
+        provide { FullDisk } { assert kind_of(try { let _ = copy(dirs, "mill", "New", job)? }) == "Disk" }
+        assert names(root) == "mill"
+        provide { NoGroups } { assert kind_of(try { let _ = copy(dirs, "mill", "New", job)? }) == "Disk" }
+        assert names(root) == "mill"
+        job.cancel.store(true, .Release)
+        assert kind_of(try { let _ = copy(dirs, "mill", "New", job)? }) == "Canceled"
+        assert names(root) == "mill"
+        job.cancel.store(false, .Release)
+
+        let lock = std.sys.Fs.open("$root/mill", .Read)?
+        {
+            defer std.sys.Fs.close_quiet(move lock)
+            std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+            assert kind_of(try { let _ = copy(dirs, "mill", "New", job)? }) == "Busy"
+            assert kind_of(try discard(dirs, "mill", "${tmp.path()}/Trash")) == "Busy"
+        }
+        assert names(root) == "mill" && names(tmp.path()) == "data"
+        // Both let go of the lock.
+        let _ = copy(dirs, "mill", "New", job)?
+        let _ = copy(dirs, "mill", "New", job)?
+        assert names(root) == "New New(1) mill"
+    }
+}
+
+/// Another file system behind the trash.
+priv layer FarTrash: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(_from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io_of(18, "") }
+    ..
+}
+
+test "the trash keeps the instance and where it was" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        let root = "${dirs.data}/instances"
+        let can = "${tmp.path()}/xdg/Trash"
+        let id = "Młyn 100%(1)"
+        make("$root/$id")?
+        set_group(dirs, id, "Farm")?
+        provide { FarTrash } { assert kind_of(try discard(dirs, id, can)) == "Refused" }
+        assert names(root) == id && names("$can/files") == "" && names("$can/info") == ""
+        assert group_of(groups(dirs)?, id) == "Farm"
+
+        discard(dirs, id, can)?
+        assert names(root) == "" && names("$can/files") == id && names("$can/info") == "$id.trashinfo"
+        assert text_at("$can/files/$id/mmc-pack.json")? == PACK
+        assert std.sys.Fs.lstat(can)?.mode & 0o777 == 0o700
+        assert groups(dirs)?.is_empty()
+        let lines = text_at("$can/info/$id.trashinfo")?.split("\n").map(|s| s.clone())
+        assert lines.len() == 4 && lines[0] == "[Trash Info]"
+        assert lines[1] == "Path=${std.sys.Fs.resolve(root)?}/M%C5%82yn%20100%25(1)"
+        assert lines[2].starts_with("DeletionDate=20") && lines[2].len() == "DeletionDate=2026-12-25T10:11:12".len()
+
+        // The same name again, and one that only a file without its note has.
+        make("$root/$id")?
+        std.sys.Fs.create_dir("$can/files/$id.1")?
+        discard(dirs, id, can)?
+        assert names("$can/files") == "$id $id.1 $id.2" && names("$can/info") == "$id.2.trashinfo $id.trashinfo"
+        let long = "n".repeat(255)
+        make("$root/$long")?
+        discard(dirs, long, can)?
+        assert there("$can/info/${"n".repeat(200)}.trashinfo")?
+        assert kind_of(try discard(dirs, "none", can)) == "Missing"
+        assert kind_of(try discard(dirs, "../x", can)) == "Refused"
+    }
+}
+
+priv fn flat(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } { std.json.encode(std.json.Value.parse(text_at(path)?)?) }
+
+test "a component changes and the others stay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        let dir = "${dirs.data}/instances/mill"
+        let path = "$dir/mmc-pack.json"
+        make(dir)?
+        // Nothing to change, so not a byte does.
+        set_version(dirs, "mill", "net.minecraft", "1.20.1")?
+        enable_part(dirs, "mill", "my.jar", true)?
+        enable_part(dirs, "mill", "net.minecraft", true)?
+        assert text_at(path)? == PACK
+
+        enable_part(dirs, "mill", "net.fabricmc.fabric-loader", false)?
+        set_version(dirs, "mill", "net.fabricmc.fabric-loader", " 0.16.0 ")?
+        let was = std.json.encode(std.json.Value.parse(PACK)?)
+        assert flat(path)? == was.replace(r#""cachedVersion":"0.15.0","uid":"net.fabricmc.fabric-loader","version":"0.15.0""#, r#""cachedVersion":"0.16.0","uid":"net.fabricmc.fabric-loader","version":"0.16.0","disabled":true"#)
+        enable_part(dirs, "mill", "net.fabricmc.fabric-loader", true)?
+        set_version(dirs, "mill", "net.fabricmc.fabric-loader", "0.15.0")?
+        assert flat(path)? == was
+
+        drop_part(dirs, "mill", "my.jar")?
+        add_part(dirs, "mill", clot.Part { uid: "my.jar", version: "2" })?
+        assert flat(path)? == was.replace(r#","disabled":false,"version":"1""#, r#","version":"2""#)
+
+        for uid in ["net.minecraft", "org.lwjgl3"] { assert kind_of(try enable_part(dirs, "mill", uid, false)) == "Refused" }
+        assert kind_of(try drop_part(dirs, "mill", "net.minecraft")) == "Refused"
+        assert kind_of(try drop_part(dirs, "mill", "none")) == "Missing"
+        assert kind_of(try set_version(dirs, "mill", "none", "1")) == "Missing"
+        assert kind_of(try set_version(dirs, "mill", "../x", "1")) == "Refused"
+        assert kind_of(try set_version(dirs, "mill", "my.jar", " ")) == "Refused"
+        assert kind_of(try add_part(dirs, "mill", clot.Part { uid: "my.jar", version: "2" })) == "Refused"
+        assert kind_of(try add_part(dirs, "mill", clot.Part { uid: "a/b", version: "2" })) == "Refused"
+        assert kind_of(try add_part(dirs, "mill", clot.Part { uid: "new", version: "" })) == "Refused"
+        for raw in ["{", "[]", r#"{"formatVersion":2,"components":[]}"#, r#"{"formatVersion":1}"#, r#"{"formatVersion":1,"components":[1]}"#] {
+            put_file(path, raw)?
+            assert kind_of(try set_version(dirs, "mill", "net.minecraft", "1")) == "BadData"
+            assert text_at(path)? == raw
+        }
+    }
+}
+
+test "another game version drops what only came along" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        let dir = "${dirs.data}/instances/mill"
+        make(dir)?
+        // The player's own description of a component is not the launcher's to drop.
+        put_file("$dir/patches/net.fabricmc.intermediary.json", "{}")?
+        set_version(dirs, "mill", "net.minecraft", "1.21.1")?
+        let uids = clot.store.parts(dirs, "mill")?.map(|p| "${p.uid} ${p.version}")
+        assert uids == ["net.minecraft 1.21.1", "net.fabricmc.intermediary 1.20.1", "net.fabricmc.fabric-loader 0.15.0", "my.jar 1"]
+        let now = flat("$dir/mmc-pack.json")?
+        assert now.contains(r#"{"cachedName":"Minecraft","cachedVersion":"1.21.1","important":true,"odd":1.50,"uid":"net.minecraft","version":"1.21.1"}"#)
+        assert now.contains(r#""extra":{"kept":[1,null]},"formatVersion":1"#)
+    }
+}
+
+test "another version and loader come in one write" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        let dir = "${dirs.data}/instances/mill"
+        make(dir)?
+        rebase(dirs, "mill", "1.21.1", .Some(.Fabric), "0.16.0")?
+        assert kinds(dirs)? == ["net.minecraft 1.21.1", "net.fabricmc.fabric-loader 0.16.0", "my.jar 1"]
+        rebase(dirs, "mill", "1.21.1", .Some(.NeoForge), "21.1.1")?
+        assert kinds(dirs)? == ["net.minecraft 1.21.1", "my.jar 1", "net.neoforged 21.1.1"]
+        put_file("$dir/patches/net.neoforged.json", "{}")?
+        put_file("$dir/patches/net.minecraftforge.json", "{}")?
+        let was = text_at("$dir/mmc-pack.json")?
+        // A description left behind would replace what was asked for.
+        assert kind_of(try rebase(dirs, "mill", "1.20.1", .Some(.Forge), "47.0.0")) == "Refused"
+        assert kind_of(try rebase(dirs, "mill", "1.20.1", .Some(.Quilt), " ")) == "Refused"
+        assert text_at("$dir/mmc-pack.json")? == was && names("$dir/patches").contains("net.neoforged.json")
+        rebase(dirs, "mill", "1.20.1", .None, "")?
+        assert kinds(dirs)? == ["net.minecraft 1.20.1", "my.jar 1"] && names("$dir/patches") == "net.minecraftforge.json"
+        for l in [clot.Loader.Fabric, .Quilt, .Forge, .NeoForge] { assert LOADERS.any(|k| k == l.uid()) }
+    }
+}
+
+priv fn kinds(dirs: clot.Dirs) -> Vec<str> needs { std.sys.Fs } fails { clot.Fault } { clot.store.parts(dirs, "mill")?.map(|p| "${p.uid} ${p.version}") }
+
+test "a component's own description comes and goes with it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        let dir = "${dirs.data}/instances/mill"
+        make(dir)?
+        let own = clot.Part { uid: "own", version: "", patch: r#"{"name":"Own"}"# }
+        add_part(dirs, "mill", own)?
+        assert clot.store.parts(dirs, "mill")?.any(|p| p == own)
+        drop_part(dirs, "mill", "own")?
+        assert names("$dir/patches") == ""
+        add_part(dirs, "mill", clot.Part { uid: "own", version: "1", patch: "{}" })?
+        // The same version still means the published description.
+        set_version(dirs, "mill", "own", "1")?
+        assert names("$dir/patches") == ""
+        drop_part(dirs, "mill", "own")?
+        assert kind_of(try add_part(dirs, "mill", clot.Part { uid: "own", version: "1", patch: "[" })) == "BadData"
+        put_file("$dir/patches/own.json", "{}")?
+        assert kind_of(try add_part(dirs, "mill", clot.Part { uid: "own", version: "1" })) == "Refused"
+        assert names("$dir/patches") == "own.json"
+    }
+}
+
+test "the jars of a component go with it, and only those" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dirs = dirs_in(tmp)
+        let dir = "${dirs.data}/instances/mill"
+        let patch = r#"{"jarMods":[{"MMC-filename":"abc.jar","MMC-hint":"local"},{"MMC-filename":"net.jar"},{"MMC-filename":"../keep","MMC-hint":"local"},{"MMC-filename":"gone.jar","MMC-hint":"local"},7]}"#
+        make(dir)?
+        for name in ["jarmods/abc.jar", "jarmods/net.jar", "jarmods/other.jar", "keep"] { put_file("$dir/$name", "j")? }
+        put_file("$dir/patches/my.jar.json", patch)?
+        // Another version drops the description alone.
+        set_version(dirs, "mill", "my.jar", "2")?
+        assert names("$dir/jarmods") == "abc.jar net.jar other.jar"
+        put_file("$dir/patches/my.jar.json", patch)?
+        drop_part(dirs, "mill", "my.jar")?
+        assert names("$dir/jarmods") == "net.jar other.jar" && names("$dir/patches") == ""
+        assert text_at("$dir/keep")? == "j"
+
+        add_part(dirs, "mill", clot.Part { uid: "my.jar", version: "1", patch: r#"{"+jarMods":[{"name":"other.jar"},{"name":"../keep"}]}"# })?
+        drop_part(dirs, "mill", "my.jar")?
+        assert names("$dir/jarmods") == "net.jar" && text_at("$dir/keep")? == "j"
+
+        // A damaged description is no reason to keep the component.
+        add_part(dirs, "mill", clot.Part { uid: "my.jar", version: "1", patch: patch.clone() })?
+        put_file("$dir/patches/my.jar.json", "{")?
+        drop_part(dirs, "mill", "my.jar")?
+        assert names("$dir/patches") == ""
+
+        // The jars behind a link are not this instance's.
+        add_part(dirs, "mill", clot.Part { uid: "my.jar", version: "1", patch: patch.clone() })?
+        std.sys.Fs.rename("$dir/jarmods", "${tmp.path()}/theirs")?
+        std.sys.Fs.symlink("${tmp.path()}/theirs", "$dir/jarmods")?
+        put_file("${tmp.path()}/theirs/abc.jar", "j")?
+        drop_part(dirs, "mill", "my.jar")?
+        assert names("${tmp.path()}/theirs") == "abc.jar net.jar"
+    }
+}
+
+test "component edits do not reach through the links of an imported instance" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let job = clot.Job.new(1)
+        defer clot.Job.close(move job)
+        let dirs = dirs_in(tmp)
+        let home = "${tmp.path()}/prism"
+        let orig = "$home/instances/orig"
+        put_file("$home/prismlauncher.cfg", "[General]\nConfigVersion=1.3\n")?
+        make(orig)?
+        put_file("$orig/patches/my.jar.json", "{}")?
+        // What Prism's copy with links makes.
+        put_file("$home/instances/linked/instance.cfg", CFG)?
+        for name in ["patches", "minecraft", "mmc-pack.json"] { std.sys.Fs.symlink("$orig/$name", "$home/instances/linked/$name")? }
+        let before = all_of(orig)?
+        let id = import_from(dirs, home, ["linked"], job, "${tmp.path()}/proc")?[0].clone()
+        assert kind_of(try drop_part(dirs, id, "my.jar")) == "Refused"
+        assert kind_of(try set_version(dirs, id, "my.jar", "2")) == "Refused"
+        assert kind_of(try add_part(dirs, id, clot.Part { uid: "own", version: "1", patch: "{}" })) == "Refused"
+        assert text_at("${dirs.data}/instances/$id/mmc-pack.json")? == PACK
+        // Without a description there is nothing to reach for.
+        set_version(dirs, id, "net.fabricmc.fabric-loader", "0.16.0")?
+        add_part(dirs, id, clot.Part { uid: "own", version: "1" })?
+        drop_part(dirs, id, "own")?
+        assert all_of(orig)? == before
+    }
+}
+
+test "the launchers are found where they keep their data" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let user = "${tmp.path()}/user"
+        let data = "$user/.local/share"
+        assert homes_in(user, data).is_empty()
+        let flatpak = "$user/.var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher"
+        put_file("$flatpak/prismlauncher.cfg", "")?
+        put_file("$data/PolyMC/polymc.cfg", "[General]\nInstanceDir=/games/mc\n")?
+        put_file("$data/multimc/multimc.cfg", "InstanceDir=mine\n")?
+        std.sys.Fs.make_dir_all("$data/PrismLauncher")?
+        assert homes_in(user, data) == [flatpak.clone(), "$data/PolyMC", "$data/multimc"]
+        assert instance_dir(flatpak)? == "$flatpak/instances"
+        assert instance_dir("$data/PolyMC")? == "/games/mc"
+        assert instance_dir("$data/multimc")? == "$data/multimc/mine"
+        assert kind_of(try { let _ = instance_dir("$data/PrismLauncher")? }) == "Missing"
+        assert kind_of(try { let _ = instance_dir("relative")? }) == "Refused"
+
+        assert data_home(["HOME=/h", "XDG_DATA_HOME=/x"])? == "/x"
+        assert data_home(["XDG_DATA_HOME=x", "HOME=/h"])? == "/h/.local/share"
+        assert kind_of(try { let _ = data_home(["HOME="])? }) == "Missing"
+    }
+}
+
+test "an import copies the instances and leaves Prism alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let job = clot.Job.new(1)
+        defer clot.Job.close(move job)
+        let dirs = dirs_in(tmp)
+        let home = "${tmp.path()}/PrismLauncher"
+        let proc = "${tmp.path()}/proc"
+        std.sys.Fs.make_dir_all(proc)?
+        put_file("$home/prismlauncher.cfg", "[General]\nInstanceDir=games\nModrinthToken=secret\n")?
+        put_file("$home/accounts.json", "not to be opened")?
+        put_file("$home/instgroups.json", r#"{"formatVersion":"1","groups":{"Farm":{"hidden":false,"instances":["mill","barn"]}}}"#)?
+        for id in ["mill", "barn", ".tmp"] { make("$home/games/$id")? }
+        put_file("$home/games/barn/instance.cfg", "InstanceType=OneSix\r\nname=Barn\r\nodd line\r\n")?
+        put_file("$home/games/legacy/instance.cfg", "InstanceType=Legacy\n")?
+        std.sys.Fs.symlink("../../shared", "$home/games/mill/minecraft/shared")?
+        make("${dirs.data}/instances/Mill")?
+        let before = all_of(home)?
+
+        let seen = prism_instances(home)?
+        assert seen.map(|i| "${i.id} ${i.name} ${i.version} ${i.played_s}") == ["barn Barn 1.20.1 0", "mill Old Mill 1.20.1 90"]
+        assert import_from(dirs, home, ["mill", "barn"], job, proc)? == ["mill(1)", "barn"]
+        assert all_of(home)? == before
+        let root = "${dirs.data}/instances"
+        assert names(root) == "Mill barn mill(1)"
+        assert groups(dirs)? == [clot.Group { name: "Farm", hidden: false, ids: ["mill(1)", "barn"] }]
+        for p in [("mill", "mill(1)"), ("barn", "barn")] {
+            for f in ["instance.cfg", "mmc-pack.json"] { assert text_at("$root/${p.1}/$f")? == text_at("$home/games/${p.0}/$f")? }
+        }
+        assert std.sys.Fs.read_link("$root/mill(1)/minecraft/shared")? == "${std.sys.Fs.resolve(home)?}/games/mill/minecraft/../../shared"
+        assert clot.store.instance(dirs, "mill(1)")?.played_s == 90
+
+        // One bad id, and nothing at all is copied.
+        assert kind_of(try { let _ = import_from(dirs, home, ["barn", "none"], job, proc)? }) == "Missing"
+        assert kind_of(try { let _ = import_from(dirs, home, ["barn", "../games/mill"], job, proc)? }) == "Refused"
+        assert kind_of(try { let _ = import_from(dirs, home, ["barn", "legacy"], job, proc)? }) == "BadData"
+        job.cancel.store(true, .Release)
+        assert kind_of(try { let _ = import_from(dirs, home, ["barn", "mill"], job, proc)? }) == "Canceled"
+        job.cancel.store(false, .Release)
+        provide { NoGroups } { assert kind_of(try { let _ = import_from(dirs, home, ["barn", "mill"], job, proc)? }) == "Disk" }
+        assert names(root) == "Mill barn mill(1)"
+
+        // Damaged groups of Prism do not stand in the way, Prism ignores them too.
+        put_file("$home/instgroups.json", "{")?
+        assert import_from(dirs, home, ["barn"], job, proc)? == ["barn(1)"]
+        // The older place of the file.
+        std.sys.Fs.remove("$home/instgroups.json")?
+        put_file("$home/games/instgroups.json", r#"{"formatVersion":"1","groups":{"Old":{"instances":["barn"]}}}"#)?
+        assert import_from(dirs, home, ["barn"], job, proc)? == ["barn(2)"]
+        assert group_of(groups(dirs)?, "barn(2)") == "Old"
+    }
+}
+
+test "an instance that a game of Prism uses is not imported" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let job = clot.Job.new(1)
+        defer clot.Job.close(move job)
+        let dirs = dirs_in(tmp)
+        let home = "${tmp.path()}/PrismLauncher"
+        let proc = "${tmp.path()}/proc"
+        put_file("$home/prismlauncher.cfg", "")?
+        make("$home/instances/mill")?
+        make("$home/instances/barn")?
+        std.sys.Fs.symlink("${tmp.path()}/PrismLauncher", "${tmp.path()}/other-way")?
+        put_file("$proc/41/comm", "bash\n")?
+        std.sys.Fs.symlink("$home/instances/barn/minecraft", "$proc/41/cwd")?
+        put_file("$proc/42/comm", "java\n")?
+        std.sys.Fs.symlink("${tmp.path()}/other-way/instances/mill/minecraft", "$proc/42/cwd")?
+        put_file("$proc/43/comm", "java\n")?
+        std.sys.Fs.create_dir("$proc/self")?
+        assert kind_of(try { let _ = import_from(dirs, home, ["mill"], job, proc)? }) == "Busy"
+        assert import_from(dirs, home, ["barn"], job, proc)? == ["barn"]
+    }
+}
+
+test "a directory is not copied into itself" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-library")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let job = clot.Job.new(1)
+        defer clot.Job.close(move job)
+        let home = "${tmp.path()}/PrismLauncher"
+        put_file("$home/prismlauncher.cfg", "")?
+        make("$home/instances/mill")?
+        let dirs = clot.Dirs { data: "$home/instances/mill/clot", share: "" }
+        assert kind_of(try { let _ = import_from(dirs, home, ["mill"], job, "${tmp.path()}/proc")? }) == "Refused"
+        assert names("${dirs.data}/instances") == ""
+    }
+}
+
+test "files of the kernel are read although they claim to be empty" {
+    provide { std.sys.Host } {
+        assert !env_var(environ()?, "PATH").is_empty()
+        assert std.sys.Fs.read("/proc/self/comm")?.len() > 1
+        assert file_at("/proc/self/cwd") is .Some(_)
+    }
+}

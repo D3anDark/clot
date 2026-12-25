@@ -1,0 +1,88 @@
+namespace clot.mrpack
+
+/// Makes a new instance from a `.mrpack` and returns its id. `from` names the project it came from, with empty ids for a file.
+/// An empty `name` takes the name of the pack. A failure or cancel leaves no instance.
+pub fn install_pack(dirs: clot.Dirs, file: str, name: str, from: clot.Pack, job: clot.Job) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let ix = clot.content.Index.new()
+    build(dirs, file, name, from, job, { sums => try clot.modrinth.by_sha512(dirs, sums, job) }, { at, n, instead => try clot.content.install_in(mut ix, dirs, at, n, instead) })?
+}
+
+/// Downloads a version of a pack from Modrinth and installs it. An empty `version_id` takes the newest.
+pub fn get_pack(dirs: clot.Dirs, project: str, version_id: str, name: str, job: clot.Job) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let n = clot.modrinth.release_file(dirs, chosen(dirs, project, version_id, job)?, job)?.note
+    install_pack(dirs, archive(dirs, n, job)?, name, clot.Pack { name: n.name, version: n.number, project: n.project, version_id: n.version_id }, job)?
+}
+
+priv fn chosen(dirs: clot.Dirs, project: str, version_id: str, job: clot.Job) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    if !version_id.is_empty() { return version_id.clone() }
+    let all = clot.modrinth.releases(dirs, project, .Pack, "", job)?
+    if all.is_empty() { fail clot.Fault { kind: .Missing, detail: "a version of $project" } }
+    all[0].id.clone()
+}
+
+/// Downloads the file of a pack and says where it is.
+priv fn archive(dirs: clot.Dirs, n: clot.content.Note, job: clot.Job) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    let d = clot.content.wanted(n.url, n.sha512, n.size)?
+    clot.net.fetch(dirs, [d.clone()], .Mods, job)?
+    "${dirs.data}/${d.path}"
+}
+
+/// The pack an instance came from. Prism's `ManagedPack` lines count too.
+pub fn pack_of(dirs: clot.Dirs, id: str) -> Option<clot.Pack> needs { std.sys.Fs } fails { clot.Fault } {
+    let raw = clot.store.read("${clot.store.home(dirs, id)?}/instance.cfg", clot.store.TEXT_MAX)?
+    let cfg = clot.ini.ini_of(raw)
+    if (clot.ini.value_of(cfg, raw, "ManagedPack") ?? "").lower() != "true" { return .None }
+    // Ids of another site mean nothing here.
+    let known = clot.ini.value_of(cfg, raw, "ManagedPackType") is .Some("modrinth")
+    .Some(clot.Pack {
+        name: clot.ini.value_of(cfg, raw, "ManagedPackName") ?? "",
+        version: clot.ini.value_of(cfg, raw, "ManagedPackVersionName") ?? "",
+        project: if known { clot.ini.value_of(cfg, raw, "ManagedPackID") ?? "" } else { "" },
+        version_id: if known { clot.ini.value_of(cfg, raw, "ManagedPackVersionID") ?? "" } else { "" },
+    })
+}
+
+/// Moves an instance to another version of its pack and keeps what the player added or changed. Holds the instance.
+///
+/// Everything is downloaded and checked beside the game directory first. Then a journal is written and the instance
+/// changes. Cut off before the journal, nothing has changed; cut off after it, the next start or update finishes the
+/// work. What was replaced or removed lies in `clot-replaced` until the next update.
+pub fn update_pack(dirs: clot.Dirs, id: str, version_id: str, job: clot.Job) -> clot.PackReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let busy = clot.library.hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move busy)
+    refetch(dirs, id, job)?
+    resume(dirs, id)?
+    clot.content.mend(dirs, id)?
+    let .Some(now) = pack_of(dirs, id)? else { fail refused("$id is not from a modpack") }
+    if now.project.is_empty() { fail refused("the modpack of $id is not from Modrinth") }
+    let to = chosen(dirs, now.project, version_id, job)?
+    if to == now.version_id { return clot.PackReport { added: [], removed: [], kept: [], optional: [] } }
+    let n = clot.modrinth.release_file(dirs, to, job)?.note
+    if n.project != now.project { fail refused("version $to belongs to another project than the modpack of $id") }
+    let file = archive(dirs, n, job)?
+    let old = if now.version_id.is_empty() || clot.content.own(dirs, id)?.version_id == now.version_id { "" } else {
+        // Prism made the instance or updated it last. Without the old version every file that differs is the player's.
+        try { archive(dirs, clot.modrinth.release_file(dirs, now.version_id, job)?.note, job)? } catch { f => { if f.kind == .Canceled { fail f }; "" } }
+    }
+    let pack = clot.Pack { name: now.name.clone(), version: n.number, project: n.project, version_id: n.version_id }
+    let ix = clot.content.Index.new()
+    change(dirs, id, file, old, now, pack, clot.content.notes(dirs, id)?, job, { sums => try clot.modrinth.by_sha512(dirs, sums, job) }, { at, n, instead => try clot.content.install_in(mut ix, dirs, at, n, instead) })?
+}
+
+/// Finishes an update that was cut off. Without one it costs a look for a file, so every start can ask.
+pub fn recover(dirs: clot.Dirs, id: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    if !unfinished(dirs, id)? { return }
+    let busy = clot.library.hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move busy)
+    resume(dirs, id)?
+}
+
+/// Whether an update was cut off and waits for `recover` or `abandon`.
+pub fn unfinished(dirs: clot.Dirs, id: str) -> bool needs { std.sys.Fs } fails { clot.Fault } { is_there("${clot.store.home(dirs, id)?}/$WORK/journal.json")? }
+
+priv fn resume(dirs: clot.Dirs, id: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    if unfinished(dirs, id)? {
+        let ix = clot.content.Index.new()
+        finish(dirs, id, false) { at, n, instead => try clot.content.install_in(mut ix, dirs, at, n, instead) }?
+    }
+}

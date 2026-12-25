@@ -1,0 +1,85 @@
+namespace clot.jar
+
+// Reads single entries of a jar by position. `pkg/zip` needs the whole archive in memory; here a
+// 100 MB mod costs at most 64 KiB of its end, its directory and the few entries asked for.
+
+priv const DIRECTORY_MAX: u64 = 16_777_216
+priv const ENTRIES_MAX: u64 = 100_000
+/// The end record and the longest comment after it.
+priv const TAIL_MAX: u64 = 65_557
+
+priv const METADATA: [str; 7] = ["fabric.mod.json", "quilt.mod.json", "META-INF/mods.toml", "META-INF/neoforge.mods.toml", "mcmod.info", "litemod.json", "META-INF/MANIFEST.MF"]
+
+/// Where an entry lies, as the directory says.
+pub struct Slot { pub name: str, pub size: u64, pub packed: u64, method: u64, crc: u64, at: u64 }
+
+priv fn broken(detail: str) -> clot.Fault { clot.Fault { kind: .BadData, detail: detail.clone() } }
+
+priv fn le(b: [u8], at: u64, n: u64) -> u64 {
+    let v = 0u64
+    for i in 0..n { v |= b[at + i].to_u64() << (8 * i) }
+    v
+}
+
+/// A part of the open file, or of `held` for a jar inside a jar.
+priv fn span(fd: std.os.Fd, held: [u8], at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { clot.Fault } {
+    if held.is_empty() {
+        return try { std.sys.Fs.read_exact_at(fd, at, len)? } catch { e => fail clot.Fault { kind: .Disk, detail: "a jar: ${e.kind}" } }
+    }
+    if at > held.len() || len > held.len() - at { fail broken("an entry lies outside its jar") }
+    held[at..at + len].to_vec()
+}
+
+/// The metadata files and the nested jars.
+pub fn slots(fd: std.os.Fd, held: [u8], size: u64) -> Vec<Slot> needs { std.sys.Fs } fails { clot.Fault } {
+    let tail_len = std.num.min(size, TAIL_MAX)
+    if tail_len < 22 { fail broken("not a jar") }
+    let tail = span(fd, held, size - tail_len, tail_len)?
+    let end = tail_len - 22
+    while le(tail, end, 4) != 0x06054b50 || end + 22 + le(tail, end + 20, 2) > tail_len {
+        if end == 0 { fail broken("not a jar") }
+        end -= 1
+    }
+    let count = le(tail, end + 10, 2)
+    let len = le(tail, end + 12, 4)
+    let start = le(tail, end + 16, 4)
+    if count == 0xFFFF || start == 0xFFFFFFFF { fail broken("a jar in the ZIP64 format") }
+    if count > ENTRIES_MAX || len > DIRECTORY_MAX { fail broken("the jar lists too many files") }
+    let stop = size - tail_len + end
+    if start + len > stop { fail broken("the jar is cut off") }
+    // Something may stand before the archive; Java then counts from the end too.
+    let shift = stop - len - start
+    let dir = span(fd, held, stop - len, len)?
+    let out: Vec<Slot> = []
+    let p = 0u64
+    for _ in 0..count {
+        if p + 46 > len || le(dir, p, 4) != 0x02014b50 { fail broken("the jar's list of files is damaged") }
+        let from = p + 46
+        let upto = from + le(dir, p + 28, 2)
+        if upto > len { fail broken("the jar's list of files is damaged") }
+        let raw: [u8] = dir[from..upto]
+        // Names that are not UTF-8 are none of ours.
+        let name = std.text.from_utf8_lossy(raw)
+        if name.ends_with(".jar") || METADATA.any(|m: str| m == name) {
+            out.push(Slot {
+                name, size: le(dir, p + 24, 4), method: le(dir, p + 10, 2), crc: le(dir, p + 16, 4), packed: le(dir, p + 20, 4), at: le(dir, p + 42, 4) + shift
+            })
+        }
+        p = upto + le(dir, p + 30, 2) + le(dir, p + 32, 2)
+    }
+    out
+}
+
+pub fn unpack(fd: std.os.Fd, held: [u8], s: Slot, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { clot.Fault } {
+    if s.size > max || s.packed > max { fail broken("${s.name} is larger than $max bytes") }
+    let head = span(fd, held, s.at, 30)?
+    if le(head, 0, 4) != 0x04034b50 { fail broken("${s.name} is damaged") }
+    let raw = span(fd, held, s.at + 30 + le(head, 26, 2) + le(head, 28, 2), s.packed)?
+    let out = match s.method {
+        0 => raw
+        8 => try { std.compress.deflate.inflate_raw(raw, s.size)? } catch { e => fail broken("${s.name}: $e") }
+        _ => fail broken("${s.name} is packed in an unknown way")
+    }
+    if out.len() != s.size || std.hash.crc32(out).to_u64() != s.crc { fail broken("${s.name} is damaged") }
+    out
+}

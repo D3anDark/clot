@@ -1,0 +1,548 @@
+namespace clot
+
+const USAGE: str = """
+clot                          open the window
+clot list                     instances
+clot versions                 game versions
+clot loaders LOADER VERSION   versions of fabric, quilt, forge or neoforge for a game version
+clot create NAME VERSION [LOADER [LOADERVERSION]]
+                              new instance, with the recommended loader version by default
+clot launch ID PLAYER         prepare and start an instance offline
+clot runs                     the newest run of each instance
+clot stop RUN                 end a running game
+
+clot settings [ID]            settings of an instance, or those all instances start from
+clot set ID KEY VALUE         change one, with - as ID for all instances
+clot commands ID              commands that came with an instance and wait for your approval
+clot approve ID               let them run
+clot sharing                  which game options follow you between instances
+clot sharing on|off [ID]      turn that on, starting from the options of an instance, or off
+clot sharing topic TOPIC on|off [ID]
+clot sharing instance ID on|off
+
+clot groups                   groups and their instances
+clot group ID [NAME]          put an instance into a group, or take it out
+clot rename ID NAME
+clot copy ID NAME
+clot trash ID                 move an instance to the trash
+clot prism                    instances of Prism Launcher on this computer
+clot import HOME ID...        copy instances from there
+clot modrinth-app [HOME]      instances of the Modrinth App on this computer
+clot modrinth-app HOME ID...  copy instances from there
+
+clot component ID UID VERSION change a component, or add it
+clot component ID UID on|off|remove
+
+clot mods ID                  mods, resource packs and shaders of an instance
+clot mod-on ID FILE
+clot mod-off ID FILE
+clot mod-drop ID FILE         move one to the trash; mods/FILE or resourcepacks/FILE when two have the name
+clot mod-add ID PROJECT [VERSION]
+                              install from Modrinth, with what it requires
+clot mod-file ID PATH         copy a mod of your own into an instance
+clot search mod|resources|shader|pack TEXT [ID]
+clot releases PROJECT [ID]    versions of a project, with ID only those that fit
+clot updates ID               newer versions of what came from Modrinth
+clot update ID [FILE...]      install them, with what they require; locked ones only when named
+clot check ID                 what would keep the game from starting
+clot pack FILE_OR_PROJECT [NAME [VERSION]]
+                              new instance from a modpack; a file has a / or ends with .mrpack
+clot pack-update ID [VERSION]
+clot pack-abandon ID          give up an update that cannot be finished, back to the old version
+clot pack-save ID TO          write an instance as a .mrpack file; prints what could not go in
+                              KIND and PROJECT may name a site: curseforge:mod, curseforge:238222, ftb:100,
+                              atlauncher:SevTechAges, technic:the-1122-pack; without one it is Modrinth
+clot flame-key                keep your CurseForge key, read from standard input
+clot flame-install FILE [NAME]
+                              new instance from a CurseForge modpack; prints what to download by hand
+clot share ID                 what a code for an instance would hold; sends nothing
+clot share ID --send          send it and print the code
+clot shares                   codes you made that still work
+clot unshare CODE             delete one
+clot code CODE                what is behind a code; installs nothing
+clot code CODE --install [NAME]
+                              new instance from it
+clot worlds ID
+clot servers ID
+clot shots ID                 screenshots
+"""
+
+/// The program to start again as a supervisor. AppRun names the AppImage file, because its mounted
+/// contents go away with the launcher.
+priv fn exe() -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    if std.sys.Env.var("CLOT_APPIMAGE") is .Some(p) { return p.clone() }
+    std.sys.Fs.read_link("/proc/self/exe")?
+}
+
+priv fn dirs(exe: str) -> Dirs needs { std.sys.Env } fails { Fault } {
+    let data = match std.sys.Env.var("CLOT_DATA") {
+        .Some(p) => p.clone()
+        .None => match std.sys.Env.var("XDG_DATA_HOME") {
+            .Some(p) if p.starts_with("/") => "$p/clot"
+            _ => match std.sys.Env.var("HOME") {
+                .Some(h) => "$h/.local/share/clot"
+                .None => fail Fault { kind: .Missing, detail: "HOME" }
+            }
+        }
+    }
+    if !data.starts_with("/") { fail Fault { kind: .Refused, detail: "CLOT_DATA or HOME is not an absolute path: $data" } }
+    let share = std.sys.Env.var("CLOT_SHARE") ?? std.path.normalize("${std.path.parent(exe) ?? "."}/../share/clot")
+    if !share.starts_with("/") { fail Fault { kind: .Refused, detail: "CLOT_SHARE is not an absolute path: $share" } }
+    Dirs { data, share }
+}
+
+priv fn step_words(s: Step) -> str {
+    match s {
+        .Metadata => "version data"
+        .Libraries => "libraries"
+        .Assets => "assets"
+        .Java => "Java"
+        .Starting => "starting"
+        .Mods => "mods"
+    }
+}
+
+priv fn fault_words(k: FaultKind) -> str {
+    match k {
+        .Offline => "no connection"
+        .BadData => "damaged data"
+        .Disk => "cannot read or write"
+        .Missing => "not found"
+        .Refused => "refused"
+        .NoJava => "no suitable Java"
+        .Canceled => "canceled"
+        .Busy => "in use"
+    }
+}
+
+priv fn phase_words(p: Phase) -> str {
+    match p {
+        .Starting => "starting"
+        .Running => "running"
+        .Exited { code } => "exited $code"
+        .Lost => "lost"
+    }
+}
+
+priv fn complain(f: Fault) needs { std.sys.Stdio } {
+    let what = fault_words(f.kind)
+    std.sys.Stdio.eprintln(if f.detail.is_empty() { "clot: $what" } else { "clot: $what: ${f.detail}" })
+}
+
+/// The first of these that is set decides, as in the C library.
+priv fn lang() -> Lang needs { std.sys.Host } {
+    for k in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if std.sys.Env.var(k) is .Some(v) && !v.is_empty() { return if v.starts_with("pl") { .Pl } else { .En } }
+    }
+    .En
+}
+
+/// The download directory the desktop knows. It may have another name, like `~/Pobrane`.
+/// Without one it is the home directory, and "" when even that is unknown.
+fn downloads() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) if h.starts_with("/") => h.clone()
+        _ => return ""
+    }
+    let known = std.sys.Fs.read_text("$home/.config/user-dirs.dirs") catch { std.sys.IoError { .. } | std.Malformed { .. } => return home }
+    let key = "XDG_DOWNLOAD_DIR=\""
+    for l in known.lines() {
+        if !l.starts_with(key) { continue }
+        let path = l[key.len()..].clone().replace("\"", "").replace("$$HOME", home)
+        if path.starts_with("/") { return path }
+    }
+    home
+}
+
+priv fn window(d: Dirs, exe: str) -> u8 needs { std.sys.Host, http.Client, clot.net.Web, std.tasks.Tasks, ui.WindowHost } {
+    let cmds = std.sync.Channel.new<Cmd>(1024)
+    let job = Job.new(1024)
+    let look = Job.new(64)
+    let code: u8 = 0
+    scope {
+        let t = fork { clot.app.worker(d, exe, cmds, job, look) }
+        code = clot.screens.run(d.share, downloads(), lang(), clot.store.night(d), cmds, job, look)
+        job.cancel.store(true, .Release)
+        look.cancel.store(true, .Release)
+        std.sync.Channel.close(job.out)
+        std.sync.Channel.close(look.out)
+        std.sync.Channel.close(cmds)
+        std.tasks.Task.join_ok(move t)
+    }
+    std.sync.Channel.release(move cmds)
+    Job.close(move job)
+    Job.close(move look)
+    // The window reports this only as a status, and a silent exit tells the player nothing.
+    if code == 2 { std.sys.Stdio.eprintln("clot: cannot open a window") }
+    code
+}
+
+/// Prints progress until the channel closes.
+priv fn narrate(job: Job) needs { std.sys.Stdio } {
+    let last = Step.Starting
+    while true {
+        let e = job.out.recv() catch { std.sync.ChannelClosed => return }
+        if e is .Progress { step, done, total } {
+            if step != last || done == total { std.sys.Stdio.eprintln("${step_words(step)} $done/$total") }
+            last = step
+        }
+    }
+}
+
+priv fn loader(name: str) -> Loader fails { Fault } {
+    match name {
+        "fabric" => .Fabric
+        "quilt" => .Quilt
+        "forge" => .Forge
+        "neoforge" => .NeoForge
+        _ => fail Fault { kind: .Refused, detail: "loader $name" }
+    }
+}
+
+priv fn command(d: Dirs, exe: str, a: Vec<str>, job: Job) -> u8 needs { std.sys.Host, http.Client, clot.net.Web, std.tasks.Tasks } fails { Fault, std.sys.IoError } {
+    match a[0] {
+        "list" => { for i in clot.store.instances(d)? { std.sys.Stdio.write_out("${i.id}\t${i.version}\t${i.name}\n")? } }
+        "versions" => { for v in clot.meta.versions(d, job)? { std.sys.Stdio.write_out("${v.id}\t${v.kind}\t${v.released}\n")? } }
+        "loaders" if a.len() == 3 => { for v in clot.meta.loaders(d, loader(a[1])?, a[2], job)? { std.sys.Stdio.write_out("${v.id}\t${v.kind}\t${v.released}\n")? } }
+        "create" if a.len() >= 3 && a.len() <= 5 => {
+            let more: Vec<Part> = []
+            if a.len() > 3 {
+                let l = loader(a[3])?
+                let version = if a.len() == 5 { a[4].clone() } else { clot.meta.best(clot.meta.loaders(d, l, a[2], job)?) }
+                if version.is_empty() { fail Fault { kind: .Missing, detail: "${a[3]} for ${a[2]}" } }
+                more.push(Part { uid: l.uid(), version })
+            }
+            let i = clot.store.create(d, a[1], a[2], .Forest, more)?
+            std.sys.Stdio.write_out("${i.id}\n")?
+        }
+        "launch" if a.len() == 3 => {
+            let r = clot.app.play(d, exe, a[1], a[2], .Settings, job)?
+            std.sys.Stdio.write_out("${r.run}\n")?
+        }
+        "runs" if a.len() == 1 => { for r in clot.launch.runs(d)? { std.sys.Stdio.write_out("${r.run}\t${r.instance}\t${phase_words(r.phase)}\n")? } }
+        "stop" if a.len() == 2 => clot.launch.stop(d, a[1])?
+        _ => return contents(d, a, job)?
+    }
+    0
+}
+
+/// An enum without data as one word.
+priv fn word<T: Show>(x: T) -> str {
+    let s = "$x"
+    s[(s.find(".") catch { std.NotFound => 0 }) + 1..].lower()
+}
+
+/// One line of tab separated output. Names come from files and sites, so what would break the line becomes a space.
+priv fn row(cells: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = ""
+    for i in 0..cells.len() {
+        if i > 0 { out.push("\t") }
+        for c: u32 in cells[i].chars() { if c < 32 || c == 127 { out.push(" ") } else { std.text.push_scalar(mut out, c) } }
+    }
+    std.sys.Stdio.write_out("$out\n")?
+}
+
+priv fn addon(d: Dirs, id: str, file: str) -> Addon needs { std.sys.Fs } fails { Fault } {
+    let all = clot.content.addons(d, id)?
+    let hits: Vec<Addon> = []
+    let names: Vec<str> = []
+    for a in all {
+        let whole = "${clot.content.folder(a.kind)?}/${a.file}"
+        // One that is there both switched on and off is one name still.
+        if (a.file != file && whole != file) || names.contains(whole) { continue }
+        hits.push(a.clone())
+        names.push(whole)
+    }
+    if hits.is_empty() { fail Fault { kind: .Missing, detail: file.clone() } }
+    // The same name may be a mod and a resource pack, and only the player knows which one is meant.
+    if hits.len() > 1 { fail Fault { kind: .Refused, detail: "$file is ${std.text.join(names, " and ")}: name one of them" } }
+    hits[0].clone()
+}
+
+/// A site before what is asked of it, as in `ftb:100`. Without one it is Modrinth.
+priv fn sited(raw: str) -> (Site, str) fails { Fault } {
+    let at = raw.find(":") catch { _ => return (.Modrinth, raw.clone()) }
+    let site: Site = match raw[0..at] {
+        "modrinth" => .Modrinth
+        "curseforge" => .CurseForge
+        "ftb" => .Ftb
+        "atlauncher" => .AtLauncher
+        "technic" => .Technic
+        _ => fail Fault { kind: .Refused, detail: "site ${raw[0..at]}" }
+    }
+    (site, raw[at + 1..raw.len()].clone())
+}
+
+priv fn by_hand(list: Vec<Manual>) needs { std.sys.Stdio } fails { std.sys.IoError } { for m in list { row(["manual", m.name.clone(), m.sha1.clone(), m.page.clone(), m.folder.clone()])? } }
+
+priv fn kind_word(name: str) -> Kind fails { Fault } {
+    match name {
+        "mod" => .Mod
+        "resources" => .Resources
+        "shader" => .Shader
+        "pack" => .Pack
+        _ => fail Fault { kind: .Refused, detail: "kind $name" }
+    }
+}
+
+/// The versions of a project that fit an instance. Which loaders count depends on the kind, which only the answer tells.
+priv fn fitting(d: Dirs, project: str, id: str, job: Job) -> Vec<Release> needs { std.sys.Host, clot.net.Web } fails { Fault } {
+    let (site, bare) = sited(project)?
+    if site != .Modrinth { return clot.sites.releases(d, site, bare, if clot.sites.has(site, .Mod) { .Mod } else { .Pack }, id, job)? }
+    let mods: Vec<Release> = clot.modrinth.releases(d, project, .Mod, id, job) catch { f => { if id.is_empty() || f.kind != .Refused { fail f }; [] } }
+    if !mods.is_empty() || id.is_empty() { return mods }
+    // Asked without a loader, so a mod of the wrong one comes back too. Resource packs and shaders name none.
+    let loaders: Vec<str> = ["fabric", "quilt", "forge", "neoforge"]
+    clot.modrinth.releases(d, project, .Resources, id, job)?.filter(|r| !r.loaders.any(|l| loaders.contains(l)))
+}
+
+priv fn update_row(u: Update, locked: bool) -> Vec<str> {
+    [word(u.kind), u.file.clone(), u.from.clone(), u.to.clone(), u.version_id.clone(), if locked { "locked" } else { "" }]
+}
+
+/// The commands for what is inside an instance and on Modrinth.
+priv fn contents(d: Dirs, a: Vec<str>, job: Job) -> u8 needs { std.sys.Host, http.Client, clot.net.Web, std.tasks.Tasks } fails { Fault, std.sys.IoError } {
+    match a[0] {
+        "mods" if a.len() == 2 => for x in clot.content.addons(d, a[1])? {
+            let material = if x.material is .Some(m) { word(m) } else { "" }
+            row([word(x.kind), x.file.clone(), if x.on { "on" } else { "off" }, x.name.clone(), x.version.clone(), word(x.site), x.project.clone(), x.version_id.clone(), material, if x.pack { "pack" } else { "" }])?
+        }
+        "mod-on" | "mod-off" if a.len() == 3 => {
+            let x = addon(d, a[1], a[2])?
+            clot.content.switch_addon(d, a[1], x.kind, x.file, a[0] == "mod-on")?
+        }
+        "mod-drop" if a.len() == 3 => {
+            let x = addon(d, a[1], a[2])?
+            clot.content.drop_addon(d, a[1], x.kind, x.file)?
+        }
+        "mod-add" if a.len() == 3 || a.len() == 4 => {
+            let (site, project) = sited(a[2])?
+            let got = clot.sites.add(d, a[1], site, project, if a.len() == 4 { a[3] } else { "" }, job)?
+            for line in got.files { row([line.clone()])? }
+            by_hand(got.manual)?
+        }
+        "mod-file" if a.len() == 3 => clot.content.add_file(d, a[1], .Mod, a[2])?
+        "search" if a.len() == 3 || a.len() == 4 => {
+            let (site, kind) = sited(a[1])?
+            let q = Query { site, kind: kind_word(kind)?, text: a[2].clone(), instance: if a.len() == 4 { a[3].clone() } else { "" }, from: 0 }
+            for h in clot.sites.search(d, q, job)?.hits { row([h.project.clone(), h.slug.clone(), word(h.kind), "${h.downloads}", h.title.clone(), h.author.clone(), h.summary.clone()])? }
+        }
+        "releases" if a.len() == 2 || a.len() == 3 => for r in fitting(d, a[1], if a.len() == 3 { a[2] } else { "" }, job)? {
+            row([r.id.clone(), r.number.clone(), r.channel.clone(), r.released.clone(), std.text.join(r.games, ","), std.text.join(r.loaders, ",")])?
+        }
+        "updates" if a.len() == 2 => for u in clot.modrinth.updates(d, a[1], job)? { row(update_row(u, u.locked))? }
+        "update" if a.len() >= 2 => {
+            let named: Vec<Addon> = []
+            for file in a[2..] { named.push(addon(d, a[1], file)?) }
+            let all = clot.modrinth.updates(d, a[1], job)?
+            let wanted = all.filter(|u| if named.is_empty() { !u.locked } else { named.any(|x| x.kind == u.kind && x.file == u.file) })
+            let beside: Vec<str> = if wanted.is_empty() { [] } else { clot.modrinth.update(d, a[1], wanted, job)? }
+            for u in wanted { row(update_row(u, false))? }
+            for line in beside { row([line.clone()])? }
+            if named.is_empty() { for u in all { if u.locked { row(update_row(u, true))? } } }
+        }
+        "check" if a.len() == 2 => for t in clot.jar.troubles(d, a[1])? {
+            row(match t {
+                .WrongVersion { file } => ["wrong-version", file.clone()]
+                .WrongLoader { file } => ["wrong-loader", file.clone()]
+                .Missing { file, needs, project } => ["missing", file.clone(), needs.clone(), project.clone()]
+                .Duplicate { files } => ["duplicate", std.text.join(files, ",")]
+                .Incompatible { file, other } => ["incompatible", file.clone(), other.clone()]
+                .Unmet { file, needs, range, have } => ["wrong-need", file.clone(), needs.clone(), range.clone(), have.clone()]
+            })?
+        }
+        "pack" if a.len() >= 2 && a.len() <= 4 => {
+            let name = if a.len() > 2 { a[2].clone() } else { "" }
+            let made = if a[1].contains("/") || a[1].ends_with(".mrpack") {
+                clot.mrpack.install_pack(d, a[1], name, Pack { name: "", version: "", project: "", version_id: "" }, job)?
+            } else {
+                let (site, project) = sited(a[1])?
+                let got = clot.sites.get_pack(d, site, project, if a.len() == 4 { a[3] } else { "" }, name, job)?
+                by_hand(got.manual)?
+                got.id.clone()
+            }
+            row([made])?
+        }
+        "pack-update" if a.len() == 2 || a.len() == 3 => {
+            let r = clot.mrpack.update_pack(d, a[1], if a.len() == 3 { a[2] } else { "" }, job)?
+            for x in r.added { row(["added", x.clone()])? }
+            for x in r.removed { row(["removed", x.clone()])? }
+            for x in r.kept { row(["kept", x.clone()])? }
+            for x in r.optional { row(["optional", x.clone()])? }
+        }
+        "pack-save" if a.len() == 3 => for x in clot.mrpack.save_pack(d, a[1], clot.mrpack.pack_files(d, a[1])?, a[2], job)? { row(["left-out", x.clone()])? }
+        "pack-abandon" if a.len() == 2 => clot.mrpack.abandon(d, a[1], job)?
+        "worlds" if a.len() == 2 => for w in clot.worlds.worlds(d, a[1])? { row([w.dir.clone(), w.name.clone(), w.version.clone(), word(w.mode), "${w.last_played_ms}", "${w.size}"])? }
+        "servers" if a.len() == 2 => for s in clot.worlds.servers(d, a[1])? { row([s.name.clone(), s.address.clone()])? }
+        "shots" if a.len() == 2 => for s in clot.worlds.shots(d, a[1])? { row([s.file.clone(), "${s.taken_ms}", "${s.size}"])? }
+        _ => return exchange(d, a, job)?
+    }
+    0
+}
+
+/// Instances and packs that come from elsewhere or go there.
+priv fn exchange(d: Dirs, a: Vec<str>, job: Job) -> u8 needs { std.sys.Host, http.Client, clot.net.Web, std.tasks.Tasks } fails { Fault, std.sys.IoError } {
+    match a[0] {
+        "modrinth-app" if a.len() <= 2 => {
+            let homes: Vec<str> = if a.len() == 2 { [a[1].clone()] } else { clot.mrapp.homes()? }
+            for home in homes {
+                for i in clot.mrapp.instances(home)? { row([home.clone(), i.id.clone(), i.version.clone(), i.name.clone()])? }
+            }
+        }
+        "modrinth-app" => for id in clot.mrapp.import(d, a[1], a[2..].to_vec(), job)? { row([id.clone()])? }
+        "flame-key" if a.len() == 1 => {
+            // Never an argument: those show in the process list and stay in the history of the shell.
+            let key = try { std.sys.Stdio.read_all_bytes(4096)?.to_str()? } catch { _ => fail Fault { kind: .Refused, detail: "this is not a CurseForge key" } }
+            if !clot.flame.save_key(d, key)? { std.sys.Stdio.eprintln("clot: there is no keyring, so the key is in a file that only you can read") }
+        }
+        "flame-install" if a.len() == 2 || a.len() == 3 => {
+            let made = clot.flame.install_zip(d, a[1], if a.len() == 3 { a[2] } else { "" }, clot.flame.read_key(d)?, job)?
+            row([made.id.clone()])?
+            by_hand(made.manual)?
+        }
+        "share" if a.len() == 2 || (a.len() == 3 && a[2] == "--send") => {
+            let bundle = clot.share.prepare(d, a[1], clot.mrpack.pack_files(d, a[1])?, job)?
+            for f in bundle.files { row(["file", f.path.clone(), "${f.size}", f.url.clone()])? }
+            for m in bundle.manual { row(["manual", m.name.clone(), m.sha512.clone(), m.page.clone()])? }
+            for x in bundle.scripts { row(["script", x.clone()])? }
+            row(["size", "${bundle.size}"])?
+            for f in bundle.largest { row(["large", f.path.clone(), "${f.size}"])? }
+            if a.len() == 3 {
+                let sent = clot.share.send(d, clot.share.server()?, bundle, job)?
+                row(["code", clot.share.shown(sent.code), until(sent.expires_ms)])?
+            } else { std.sys.Stdio.eprintln("clot: nothing was sent; add --send to send this") }
+        }
+        "shares" if a.len() == 1 => { for m in clot.share.mine(d)? { row([clot.share.shown(m.code), until(m.expires_ms), m.name.clone()])? } }
+        "unshare" if a.len() == 2 => clot.share.withdraw(d, clot.share.server()?, a[1], job)?
+        "code" if a.len() == 2 || ((a.len() == 3 || a.len() == 4) && a[2] == "--install") => {
+            let r = clot.share.fetch(d, clot.share.server()?, a[1], job)?
+            row(["name", r.name.clone()])?
+            row(["game", r.game.clone()])?
+            for f in r.files { row(["file", f.path.clone(), "${f.size}", f.url.clone()])? }
+            for m in r.manual { row(["manual", m.name.clone(), m.sha512.clone(), m.page.clone()])? }
+            for x in r.scripts { row(["script", x.clone()])? }
+            if a.len() > 2 { row(["installed", clot.share.accept(d, r, if a.len() == 4 { a[3] } else { "" }, job)?])? }
+        }
+        _ => return manage(d, a, job)?
+    }
+    0
+}
+
+priv fn until(ms: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }) }
+
+priv fn switched(word: str) -> bool fails { Fault } {
+    match word {
+        "on" => true
+        "off" => false
+        _ => fail Fault { kind: .Refused, detail: "$word is neither on nor off" }
+    }
+}
+
+/// The commands for what is already on disk. None of them needs the network.
+priv fn manage(d: Dirs, a: Vec<str>, job: Job) -> u8 needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    match a[0] {
+        "settings" if a.len() <= 2 => { for v in clot.config.values(d, if a.len() == 2 { a[1] } else { "" })? { std.sys.Stdio.write_out("${v.name}\t${v.value}\n")? } }
+        "set" if a.len() == 4 => clot.config.set(d, if a[1] == "-" { "" } else { a[1] }, a[2], a[3])?
+        "commands" if a.len() == 2 => { for c in clot.config.asks(d, a[1])? { std.sys.Stdio.write_out("${c.text}\n")? } }
+        "approve" if a.len() == 2 => if !clot.config.approve(d, a[1], clot.config.asks(d, a[1])?)? { fail Fault { kind: .Busy, detail: "the commands of ${a[1]} changed" } }
+        "sharing" => return sharing(d, a)?
+        "groups" if a.len() == 1 => { for g in clot.library.groups(d)? { std.sys.Stdio.write_out("${g.name}\t${std.text.join(g.ids, "\t")}\n")? } }
+        "group" if a.len() == 2 || a.len() == 3 => clot.library.set_group(d, a[1], if a.len() == 3 { a[2] } else { "" })?
+        "rename" if a.len() == 3 => clot.library.rename(d, a[1], a[2])?
+        "copy" if a.len() == 3 => std.sys.Stdio.write_out("${clot.library.copy(d, a[1], a[2], job)?}\n")?
+        "trash" if a.len() == 2 => clot.library.trash(d, a[1])?
+        "prism" if a.len() == 1 => {
+            for home in clot.library.prism_homes()? {
+                for i in clot.library.prism_instances(home)? { std.sys.Stdio.write_out("$home\t${i.id}\t${i.version}\t${i.name}\n")? }
+            }
+        }
+        "import" if a.len() >= 3 => { for id in clot.library.import(d, a[1], a[2..].to_vec(), job)? { std.sys.Stdio.write_out("$id\n")? } }
+        "component" if a.len() == 4 => match a[3] {
+            "on" => clot.library.enable_part(d, a[1], a[2], true)?
+            "off" => clot.library.enable_part(d, a[1], a[2], false)?
+            "remove" => clot.library.drop_part(d, a[1], a[2])?
+            _ => clot.library.set_version(d, a[1], a[2], a[3]) catch { f => {
+                // The instance itself may be what is missing, and then this fails the same way.
+                if f.kind != .Missing { fail f }
+                clot.library.add_part(d, a[1], Part { uid: a[2].clone(), version: a[3].clone() })?
+            } }
+        }
+        _ => { std.sys.Stdio.eprintln(USAGE); return 2 }
+    }
+    0
+}
+
+priv fn topic_word(t: Topic) -> str { "$t".replace("Topic.", "").lower() }
+
+priv fn sharing(d: Dirs, a: Vec<str>) -> u8 needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let s = clot.options.sharing(d)?
+    let all = clot.options.topics()
+    let source = ""
+    if a.len() == 1 {
+        std.sys.Stdio.write_out("sharing\t${if s.on { "on" } else { "off" }}\n")?
+        for t in all { std.sys.Stdio.write_out("${topic_word(t)}\t${if s.topics.contains(t) { "on" } else { "off" }}\n")? }
+        for id in s.apart { std.sys.Stdio.write_out("instance $id\toff\n")? }
+        return 0
+    } else if a[1] == "topic" && (a.len() == 4 || a.len() == 5) {
+        let .Some(i) = all.find_index(|t| topic_word(t) == a[2]) else { fail Fault { kind: .Refused, detail: "topic ${a[2]}" } }
+        let t = all[i]
+        let on = switched(a[3])?
+        s.topics.retain(|x| x != t)
+        if on { s.topics.push(t) }
+        if a.len() == 5 { source = a[4].clone() }
+    } else if a[1] == "instance" && a.len() == 4 {
+        let id = clot.store.instance(d, a[2])?.id
+        let on = switched(a[3])?
+        s.apart.retain(|x| x != id)
+        if !on { s.apart.push(id) }
+    } else if a.len() <= 3 && a[1] != "topic" && a[1] != "instance" {
+        s.on = switched(a[1])?
+        if a.len() == 3 { source = a[2].clone() }
+    } else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    clot.options.share(d, s, source)?
+    0
+}
+
+priv fn cli(d: Dirs, exe: str, a: Vec<str>) -> u8 needs { std.sys.Host, http.Client, clot.net.Web, std.tasks.Tasks } {
+    let job = Job.new(1024)
+    let code: u8 = 1
+    scope {
+        let t = fork { narrate(job) }
+        try { code = command(d, exe, a, job)? } catch {
+            Fault { kind, detail } => complain(Fault { kind, detail })
+            std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("clot: cannot write $path")
+        }
+        std.sync.Channel.close(job.out)
+        std.tasks.Task.join_ok(move t)
+    }
+    Job.close(move job)
+    code
+}
+
+priv fn start() -> u8 needs { std.sys.Host, http.Client, clot.net.Web, std.tasks.Tasks, ui.WindowHost } fails { Fault, std.sys.IoError } {
+    let me = exe()?
+    let d = dirs(me)?
+    let a = std.os.args()
+    if a.is_empty() { return window(d, me) }
+    if a[0] == "supervise" && a.len() == 2 { return clot.launch.supervise(d, a[1]) }
+    cli(d, me, a)
+}
+
+/// glibc keeps an arena for each thread, and every game started leaves about 1 MB more in them.
+/// One arena holds the window at the same size. `M_ARENA_MAX` is -8 in `malloc.h`.
+extern service Malloc {
+    fn mallopt(param: i32, value: i32) -> i32 = "mallopt"
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, clot.net.Curl, ui.WindowHost, Malloc } {
+        let _ = Malloc.mallopt(-8, 1)
+        try { start()? } catch {
+            Fault { kind, detail } => { complain(Fault { kind, detail }); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("clot: cannot read $path"); 1 }
+        }
+    }
+}

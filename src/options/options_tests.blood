@@ -1,0 +1,589 @@
+namespace clot.options
+
+// Modrinth has no tests for its `synced_options`, so these follow PLAN.md's rules for sharing.
+
+priv struct World {
+    dirs: clot.Dirs
+}
+
+priv fn World.of(tmp: std.r#test.TempDir) -> World { World { dirs: clot.Dirs { data: tmp.path().clone(), share: "" } } }
+
+priv fn World.path(w: World, id: str) -> str { "${w.dirs.data}/instances/$id/minecraft/options.txt" }
+
+priv fn World.add(w: World, id: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let home = "${w.dirs.data}/instances/$id"
+    clot.store.write("$home/instance.cfg", "[General]\nConfigVersion=1.3\nInstanceType=OneSix\nname=$id\n")?
+    clot.store.write("$home/mmc-pack.json", r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.20.1"}]}"#)?
+    if !text.is_empty() { w.put(id, text)? }
+}
+
+/// What the game does when the player saves the options.
+priv fn World.put(w: World, id: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    clot.store.write(w.path(id), text)?
+}
+
+priv fn World.swap(w: World, id: str, old: str, new: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault, std.Malformed } {
+    let text = w.text(id)?
+    assert text.contains(old)
+    w.put(id, text.replace(old, new))?
+}
+
+/// A save that is clearly later than all before it. File times lag the clock by some milliseconds.
+priv fn World.later(w: World, id: str, text: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { clot.Fault } {
+    std.sys.Clock.sleep(std.time.millis(30))
+    w.put(id, text)?
+}
+
+priv fn World.text(w: World, id: str) -> str needs { std.sys.Fs } fails { clot.Fault, std.Malformed } {
+    std.text.from_utf8(clot.store.read(w.path(id), 2000000)?)?
+}
+
+priv fn World.before(w: World, id: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { clot.Fault } { before(w.dirs, id, "/nonexistent.jar")? }
+
+priv fn World.after(w: World, id: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { clot.Fault } { after(w.dirs, id)? }
+
+/// Sharing of the default topics with an empty profile, or with the values of `source`.
+priv fn World.on(w: World, source: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { clot.Fault } {
+    let s = sharing(w.dirs)?
+    s.on = true
+    share(w.dirs, s, source)?
+}
+
+priv fn World.shared(w: World, id: str) -> str needs { std.sys.Fs } fails { clot.Fault } { profile(w.dirs)?.values.get_cloned(id) ?? "none" }
+
+priv const NEW: str = "version:5141\nfov:0.0\nsoundCategory_master:1.0\nlang:en_us\nmainHand:\"right\"\nkey_key.attack:key.mouse.left\nkey_key.jump:key.keyboard.space\nkey_key.swapOffhand:key.keyboard.f\nkey_key.otherPlayers:key.keyboard.p\nrenderDistance:12\n"
+priv const MID: str = "version:3465\nfov:0.0\nsoundCategory_master:1.0\nlang:en_us\nmainHand:\"right\"\nkey_key.attack:key.mouse.left\nkey_key.jump:key.keyboard.space\nkey_key.swapOffhand:key.keyboard.f\nkey_key.socialInteractions:key.keyboard.p\nrenderDistance:12\n"
+priv const OLD: str = "version:1343\nfov:0.0\nsoundCategory_master:1.0\nlang:en_us\nmainHand:right\nkey_key.attack:-100\nkey_key.jump:57\nkey_key.swapHands:33\nrenderDistance:12\n"
+
+test "every line of the catalogue is well formed" {
+    let b = book()
+    assert b.rows.len() == 179
+    assert b.codes.len() == 116
+    for line in CATALOG.lines() {
+        if line.is_empty() { continue }
+        let cells = line.split(" ")
+        assert topic_of(cells[1]) is .Some(_)
+        let forms: Vec<str> = ["switch", "whole", "decimal", "words", "fov", "key", "lang"]
+        assert forms.contains(cells[2].split(":")[0].clone())
+    }
+    for row in b.rows {
+        assert row.since > 0 && (row.until == 0 || row.until >= row.since)
+        assert b.rows.any(|r| r.key == row.id)
+    }
+}
+
+test "sharing is off at first and leaves performance out" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", NEW)?
+        let s = sharing(w.dirs)?
+        assert !s.on && s.apart.is_empty()
+        assert s.topics == [.Volume, .Controls, .Camera, .Accessibility, .Chat, .Language]
+        w.before("a")?
+        w.after("a")?
+        assert w.text("a")? == NEW
+        assert !std.sys.Fs.exists("${w.dirs.data}/shared")?
+        share(w.dirs, clot.Sharing { on: true, topics: [.Chat], apart: ["a"] }, "")?
+        assert sharing(w.dirs)? == clot.Sharing { on: true, topics: [.Chat], apart: ["a"] }
+    }
+}
+
+test "values travel from 26.4 to 1.20.1 and 1.12.2, and back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        let mine = NEW.replace("fov:0.0", "fov:0.5").replace("master:1.0", "master:0.35").replace("attack:key.mouse.left", "attack:key.mouse.4")
+            .replace("jump:key.keyboard.space", "jump:key.keyboard.left.alt").replace("swapOffhand:key.keyboard.f", "swapOffhand:key.keyboard.g")
+            .replace("otherPlayers:key.keyboard.p", "otherPlayers:key.keyboard.o").replace("lang:en_us", "lang:pl_pl").replace("right", "left")
+        w.add("new", mine)?
+        w.add("mid", MID)?
+        w.add("old", OLD)?
+        w.on("new")?
+        for id in ["new", "mid", "old"] { w.before(id)? }
+        assert w.text("new")? == mine
+        assert w.text("mid")? == "version:3465\nfov:0.500\nsoundCategory_master:0.35\nlang:pl_pl\nmainHand:\"left\"\nkey_key.attack:key.mouse.4\nkey_key.jump:key.keyboard.left.alt\nkey_key.swapOffhand:key.keyboard.g\nkey_key.socialInteractions:key.keyboard.o\nrenderDistance:12\n"
+        assert w.text("old")? == "version:1343\nfov:0.500\nsoundCategory_master:0.35\nlang:pl_pl\nmainHand:left\nkey_key.attack:-97\nkey_key.jump:56\nkey_key.swapHands:34\nrenderDistance:12\n"
+
+        // The old game writes floats its own way.
+        w.put("old", "version:1343\nfov:-0.25\nsoundCategory_master:0.34999999\nlang:de_de\nmainHand:right\nkey_key.attack:-99\nkey_key.jump:200\nkey_key.swapHands:0\nrenderDistance:4\n")?
+        w.after("old")?
+        assert w.shared("soundCategory_master")? == "0.35"
+        w.before("new")?
+        assert w.text("new")? == "version:5141\nfov:-0.250\nsoundCategory_master:0.35\nlang:de_de\nmainHand:\"right\"\nkey_key.attack:key.mouse.right\nkey_key.jump:key.keyboard.up\nkey_key.swapOffhand:key.keyboard.unknown\nkey_key.otherPlayers:key.keyboard.o\nrenderDistance:12\n"
+    }
+}
+
+test "two games at once: different keys both count, for one key the last closed wins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", NEW)?
+        w.add("b", MID)?
+        w.on("a")?
+        w.before("a")?
+        w.before("b")?
+        w.swap("a", "key_key.jump:key.keyboard.space", "key_key.jump:key.keyboard.j")?
+        w.swap("a", "fov:0.0", "fov:0.25")?
+        w.swap("b", "soundCategory_master:1.0", "soundCategory_master:0.5")?
+        w.swap("b", "fov:0.0", "fov:1.0")?
+        w.after("b")?
+        w.after("a")?
+        assert w.shared("key_key.jump")? == "key.keyboard.j"
+        assert w.shared("soundCategory_master")? == "0.5"
+        assert w.shared("fov")? == "80"
+        w.before("a")?
+        w.before("b")?
+        assert w.text("a")?.contains("soundCategory_master:0.5\n")
+        assert w.text("b")?.contains("fov:0.250\n") && w.text("b")?.contains("key_key.jump:key.keyboard.j\n")
+    }
+}
+
+test "changes of a game that never reported its end are taken at the next start, unless newer ones exist" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", NEW)?
+        w.add("b", MID)?
+        w.on("a")?
+        w.before("a")?
+        w.before("b")?
+        w.swap("a", "fov:0.0", "fov:0.25")?
+        w.swap("a", "master:1.0", "master:0.1")?
+        w.swap("b", "master:1.0", "master:0.7")?
+        w.after("b")?
+        w.before("a")?
+        assert w.shared("fov")? == "80"
+        assert w.text("a")? == NEW.replace("fov:0.0", "fov:0.25").replace("master:1.0", "master:0.7")
+    }
+}
+
+test "an older game that starts over does not reset the profile" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        for crashed in [false, true] {
+            let id = "a$crashed"
+            w.add(id, MID.replace("jump:key.keyboard.space", "jump:key.keyboard.j").replace("right", "left"))?
+            share(w.dirs, clot.Sharing { on: false, topics: [], apart: [] }, "")?
+            share(w.dirs, clot.Sharing { on: true, topics: [.Controls], apart: [] }, id)?
+            w.before(id)?
+            w.later(id, OLD)?
+            if !crashed { w.after(id)? }
+            w.before(id)?
+            assert w.shared("key_key.jump")? == "key.keyboard.j" && w.shared("mainHand")? == "left"
+            assert w.text(id)?.contains("key_key.jump:36\n") && w.text(id)?.contains("mainHand:left\n")
+            // From then on it counts like any other.
+            w.swap(id, "key_key.jump:36", "key_key.jump:37")?
+            w.after(id)?
+            assert w.shared("key_key.jump")? == "key.keyboard.k"
+        }
+    }
+}
+
+test "a change from a value without meaning counts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", MID)?
+        w.add("forge", MID)?
+        w.on("a")?
+        w.before("a")?
+        w.before("forge")?
+        w.swap("a", "jump:key.keyboard.space", "jump:scancode.94")?
+        w.after("a")?
+        w.before("a")?
+        assert w.shared("key_key.jump")? == "key.keyboard.space" && w.text("a")?.contains("jump:scancode.94\n")
+        w.swap("a", "jump:scancode.94", "jump:key.keyboard.j")?
+        w.after("a")?
+        w.before("a")?
+        assert w.shared("key_key.jump")? == "key.keyboard.j" && w.text("a")?.contains("jump:key.keyboard.j\n")
+
+        // The same without the end of the game.
+        w.swap("forge", "swapOffhand:key.keyboard.f", "swapOffhand:key.keyboard.x:CONTROL")?
+        w.before("forge")?
+        w.later("forge", w.text("forge")?.replace("key.keyboard.x:CONTROL", "key.keyboard.h"))?
+        w.before("forge")?
+        assert w.shared("key_key.swapOffhand")? == "key.keyboard.h"
+
+        // An update of the game that makes sense of a value is no change.
+        w.swap("a", "swapOffhand:key.keyboard.f", "swapOffhand:key.keyboard.media.play")?
+        w.after("a")?
+        w.swap("a", "version:3465", "version:5141")?
+        w.after("a")?
+        assert w.shared("key_key.swapOffhand")? == "key.keyboard.h"
+
+        // Nor does it get into the profile with a new topic.
+        w.swap("a", "mainHand:\"right\"", "mainHand:middle")?
+        share(w.dirs, clot.Sharing { on: false, topics: [], apart: [] }, "")?
+        w.on("a")?
+        assert w.shared("mainHand")? == "right"
+    }
+}
+
+test "of two changes the newer one counts, also from outside Clot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", NEW)?
+        w.add("b", MID)?
+        w.on("a")?
+        w.before("a")?
+        w.before("b")?
+        w.swap("b", "fov:0.0", "fov:0.25")?
+        w.after("b")?
+        w.later("a", NEW.replace("fov:0.0", "fov:0.5"))?
+        w.before("a")?
+        assert w.shared("fov")? == "90" && w.text("a")?.contains("fov:0.5\n")
+    }
+}
+
+test "a change counts where the shared value cannot be written" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("new", NEW.replace("jump:key.keyboard.space", "jump:key.keyboard.media.play"))?
+        w.add("mid", MID)?
+        w.on("new")?
+        w.before("mid")?
+        w.swap("mid", "jump:key.keyboard.space", "jump:key.keyboard.j")?
+        w.before("mid")?
+        assert w.shared("key_key.jump")? == "key.keyboard.j"
+    }
+}
+
+test "a change is not taken twice after a stop between profile and baseline" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", NEW)?
+        w.add("b", MID)?
+        w.on("a")?
+        w.before("a")?
+        w.before("b")?
+        let stale = clot.store.read(baseline_path(w.dirs, "a"), STATE_MAX)?
+        w.swap("a", "fov:0.0", "fov:0.25")?
+        w.after("a")?
+        clot.store.write(baseline_path(w.dirs, "a"), stale)?
+        w.before("b")?
+        w.swap("b", "fov:0.250", "fov:0.0")?
+        w.after("b")?
+        assert w.shared("fov")? == "70"
+        w.before("a")?
+        assert w.shared("fov")? == "70" && w.text("a")?.contains("fov:0.000\n")
+    }
+}
+
+test "a file without a version gets no fast clouds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", "version:3465\nrenderClouds:\"fast\"\n")?
+        w.add("old", "renderClouds:true\n")?
+        w.add("mid", "version:3465\nrenderClouds:\"true\"\n")?
+        share(w.dirs, clot.Sharing { on: true, topics: [.Performance], apart: [] }, "a")?
+        w.before("old")?
+        w.before("mid")?
+        assert w.text("old")? == "renderClouds:true\n"
+        assert w.text("mid")? == "version:3465\nrenderClouds:\"fast\"\n"
+        w.before("a")?
+        w.swap("a", "\"fast\"", "\"false\"")?
+        w.after("a")?
+        w.before("old")?
+        assert w.text("old")? == "renderClouds:false\n"
+    }
+}
+
+test "without a baseline nothing is imported" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", NEW)?
+        w.add("b", MID.replace("fov:0.0", "fov:1.0"))?
+        w.on("a")?
+        // Its first sight comes at the end of a game.
+        w.after("b")?
+        assert w.shared("fov")? == "70"
+        w.before("b")?
+        assert w.text("b")? == MID.replace("fov:0.0", "fov:0.000")
+        // Clot stopped right after writing the file: its own values are not the player's.
+        w.swap("a", "fov:0.0", "fov:0.5")?
+        w.before("a")?
+        forget(w.dirs, "b")?
+        w.before("b")?
+        assert w.shared("fov")? == "70" && w.text("b")?.contains("fov:0.000\n")
+        // A new instance under an old id.
+        w.before("a")?
+        std.sys.Fs.rename("${w.dirs.data}/instances/a", "${w.dirs.data}/instances/z")?
+        w.add("a", NEW.replace("fov:0.0", "fov:1.0"))?
+        w.after("a")?
+        assert w.shared("fov")? == "70"
+    }
+}
+
+test "with an empty profile only later changes are shared" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", NEW)?
+        w.on("")?
+        w.before("a")?
+        assert w.text("a")? == NEW
+        assert profile(w.dirs)?.values.is_empty()
+        w.swap("a", "fov:0.0", "fov:1.0")?
+        w.after("a")?
+        assert profile(w.dirs)?.values.entries() == [("fov", "110")]
+    }
+}
+
+test "a topic or an instance that comes back brings no stale changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", NEW)?
+        w.on("a")?
+        w.before("a")?
+        let s = sharing(w.dirs)?
+        let all = s.topics.clone()
+
+        s.topics = [.Volume]
+        share(w.dirs, s, "")?
+        w.swap("a", "fov:0.0", "fov:1.0")?
+        s.topics = all.clone()
+        share(w.dirs, s, "")?
+        w.after("a")?
+        assert w.shared("fov")? == "70"
+        w.before("a")?
+        assert w.text("a")?.contains("fov:0.000\n")
+
+        s.apart = ["a"]
+        share(w.dirs, s, "")?
+        w.swap("a", "fov:0.000", "fov:1.0")?
+        w.before("a")?
+        w.after("a")?
+        assert w.text("a")?.contains("fov:1.0\n")
+        s.apart = []
+        share(w.dirs, s, "")?
+        w.before("a")?
+        assert w.shared("fov")? == "70" && w.text("a")?.contains("fov:0.000\n")
+
+        s.on = false
+        share(w.dirs, s, "")?
+        w.swap("a", "fov:0.000", "fov:1.0")?
+        s.on = true
+        share(w.dirs, s, "")?
+        w.before("a")?
+        assert w.shared("fov")? == "70"
+
+        // A topic that is new can take its values from an instance, and touches no other topic.
+        s.topics = [.Volume]
+        share(w.dirs, s, "")?
+        w.swap("a", "fov:0.000", "fov:0.5")?
+        w.swap("a", "master:1.0", "master:0.2")?
+        s.topics = all.clone()
+        share(w.dirs, s, "a")?
+        assert w.shared("fov")? == "90" && w.shared("soundCategory_master")? == "1.0"
+    }
+}
+
+test "every byte outside the changed values stays, and the original is kept once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", "fov:0.5\nsoundCategory_master:0.4\nkey_key.jump:key.keyboard.j\nkey_key.sneak:key.keyboard.x\nkey_key.sprint:key.keyboard.r\nkey_mod.fly:key.keyboard.y\nkey_mod.other:key.keyboard.n\n")?
+        let odd = std.bytes.Bytes.new()
+        odd.push_str("version:1343\r\nfov:0.1\r\n\r\nno colon\r\n:\r\nfov:0.0\r\nresourcePacks:[\"x:y\"]\r\nkey_key.jump:57:CONTROL\r\nkey_key.sneak:57\r\nkey_key.sprint:999\r\nkey_mod.fly:0\nlang:\r\nsoundCategory_master:NaN\r\n")
+        odd.push_bytes([0xFFu8, 0xFEu8, ':', 0x00u8, '\r', '\n', 'k', 'e', 'y', '_', 0xFFu8, ':', '1', '\n'])
+        odd.push_str("last:line")
+        let raw = std.bytes.Bytes.into_vec(move odd)
+        w.add("b", "")?
+        clot.store.write(w.path("b"), raw)?
+        w.on("a")?
+        w.before("b")?
+        let got = clot.store.read(w.path("b"), 10000)?
+        let want = std.bytes.Bytes.new()
+        want.push_str("version:1343\r\nfov:0.1\r\n\r\nno colon\r\n:\r\nfov:0.500\r\nresourcePacks:[\"x:y\"]\r\nkey_key.jump:57:CONTROL\r\nkey_key.sneak:45\r\nkey_key.sprint:999\r\nkey_mod.fly:21\nlang:\r\nsoundCategory_master:NaN\r\n")
+        want.push_bytes([0xFFu8, 0xFEu8, ':', 0x00u8, '\r', '\n', 'k', 'e', 'y', '_', 0xFFu8, ':', '1', '\n'])
+        want.push_str("last:line")
+        assert got == std.bytes.Bytes.into_vec(move want)
+        assert clot.store.read("${w.path("b")}.clot-backup", 10000)? == raw
+        w.before("b")?
+        assert clot.store.read(w.path("b"), 10000)? == got
+        w.after("b")?
+        assert w.shared("key_key.jump")? == "key.keyboard.j" && w.shared("soundCategory_master")? == "0.4"
+        w.before("a")?
+        w.swap("a", "fov:0.5", "fov:1.0")?
+        w.after("a")?
+        w.before("b")?
+        let now = clot.store.read(w.path("b"), 10000)?
+        assert std.bytes.find(now, 0, now.len(), b"fov:1.000\r\n") < now.len()
+        assert clot.store.read("${w.path("b")}.clot-backup", 10000)? == raw
+    }
+}
+
+test "a key name only new games know stays out of older files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("new", NEW.replace("jump:key.keyboard.space", "jump:key.keyboard.media.play").replace("attack:key.mouse.left", "attack:key.keyboard.f20"))?
+        w.add("new2", NEW)?
+        w.add("mid", MID)?
+        w.add("old", OLD)?
+        w.on("new")?
+        for id in ["new2", "mid", "old"] { w.before(id)?; w.after(id)? }
+        assert w.shared("key_key.jump")? == "key.keyboard.media.play"
+        assert w.text("new2")?.contains("key_key.jump:key.keyboard.media.play\n")
+        assert w.text("mid")? == MID.replace("attack:key.mouse.left", "attack:key.keyboard.f20")
+        assert w.text("old")? == OLD
+    }
+}
+
+test "values are written the way each version knows them" {
+    let b = book()
+    // Key, value in the file, data version, shared value, what the file gets.
+    let cases: Vec<(str, str, u64, str, str)> = [
+        ("graphicsMode", "0", 3465, "fabulous", "2"),
+        ("fancyGraphics", "true", 1343, "fast", "false"),
+        ("fancyGraphics", "true", 1343, "fabulous", "-"),
+        ("graphicsPreset", "\"fast\"", 5141, "fancy", "\"fancy\""),
+        ("ao", "true", 5141, "false", "false"),
+        ("ao", "true", 5141, "minimum", "-"),
+        ("ao", "2", 1343, "false", "0"),
+        ("renderClouds", "\"true\"", 5141, "fast", "\"fast\""),
+        ("clouds", "true", 0, "fast", "-"),
+        ("showNowPlayingToast", "false", 4440, "pause_and_toast", "true"),
+        ("chatPreview", "false", 3105, "2", "true"),
+        ("menuBackgroundBlurriness", "5.0", 3837, "7", "7.0"),
+        ("menuBackgroundBlurriness", "5", 5141, "7", "7"),
+        ("lang", "en_US", 0, "pl_pl", "pl_PL"),
+        ("lang", "en_us", 1343, "pl_pl", "pl_pl"),
+        ("maxFps", "120", 1343, "9999", "-"),
+        ("soundCategory_master", "1.0", 1343, "1e999", "-"),
+        ("sound", "1.0", 0, "0.5", "0.5"),
+        ("key_key.jump", "57", 1343, "key.keyboard.world.1", "-"),
+        ("fov", "90", 1343, "110", "1.000"),
+    ]
+    for c in cases {
+        let .Some(found) = look_up(b, c.0, c.1, c.2) else { assert false; return }
+        assert (written(b, found.0.form, c.3, c.1, c.2) ?? "-") == c.4
+    }
+    for c in [("fov", "0.51"), ("fov", "5"), ("lang", "../x"), ("lang", ""), ("version", "1"), ("key_Build", "1"), ("gamma", "1.0"), ("key_x", "key.keyboard.q\"")] {
+        assert look_up(b, c.0, c.1, 5141) is .None
+    }
+}
+
+priv fn jar(path: str, version: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault, zip.Error } {
+    let a = zip.Archive.new()
+    zip.Archive.put(mut a, "version.json", version, .Deflated)?
+    // Larger than what may be unpacked, as in every real jar.
+    zip.Archive.put(mut a, "assets/big", "x".repeat(100000), .Deflated)?
+    clot.store.write(path, zip.Archive.to_bytes(a))?
+}
+
+test "a new instance gets a file only when its version is known" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", NEW.replace("fov:0.0", "fov:0.25"))?
+        w.add("fresh", "")?
+        w.add("fresh2", "")?
+        w.on("a")?
+        let path = "${w.dirs.data}/client.jar"
+        for version in ["{}", "junk", r#"{"world_version":9,"name":"24w14a"}"#, r#"{"world_version":"9","name":"1.20.1"}"#] {
+            jar(path, version)?
+            before(w.dirs, "fresh", path)?
+            assert !std.sys.Fs.exists(w.path("fresh"))?
+        }
+        w.before("fresh")?
+        w.after("fresh")?
+        jar(path, r#"{"world_version":3465,"name":"1.20.1"}"#)?
+        before(w.dirs, "fresh", path)?
+        assert w.text("fresh")? == "version:3465\nlang:en_us\nsoundCategory_master:1.0\nkey_key.jump:key.keyboard.space\nkey_key.swapOffhand:key.keyboard.f\nkey_key.attack:key.mouse.left\nkey_key.socialInteractions:key.keyboard.p\nfov:0.250\n"
+        assert !std.sys.Fs.exists("${w.path("fresh")}.clot-backup")?
+        jar(path, r#"{"world_version":5141,"name":"26.4.1"}"#)?
+        before(w.dirs, "fresh2", path)?
+        assert w.text("fresh2")?.starts_with("version:5141\n") && w.text("fresh2")?.contains("key_key.otherPlayers:key.keyboard.p\n")
+        // The game fills in the rest, and the player changes one thing.
+        w.put("fresh", MID.replace("fov:0.0", "fov:0.25").replace("jump:key.keyboard.space", "jump:key.keyboard.j"))?
+        w.after("fresh")?
+        assert w.shared("key_key.jump")? == "key.keyboard.j" && w.shared("fov")? == "80"
+    }
+}
+
+/// Time passes without waiting for it.
+priv layer NoWait: std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(_d: std.time.Duration) {}
+    ..
+}
+
+priv fn kind(w: World, id: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let first = try { w.before(id)?; "ok" } catch { e => "${e.kind}" }
+    let second = try { w.after(id)?; "ok" } catch { e => "${e.kind}" }
+    if first == second { first } else { "$first $second" }
+}
+
+test "what cannot be read is a fault and is left alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-options")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = World.of(tmp)
+        w.add("a", NEW)?
+        w.add("none", "")?
+        for source in ["../a", "nobody"] { assert (try { w.on(source)?; "ok" } catch { e => "${e.kind}" }) != "ok" }
+        assert (try { w.on("none")?; "ok" } catch { e => "${e.kind}" }) == "FaultKind.Missing"
+        assert !sharing(w.dirs)?.on
+        w.on("a")?
+        assert kind(w, "a") == "ok"
+        assert kind(w, "../a") == "FaultKind.Refused"
+
+        let big = std.bytes.Bytes.new()
+        big.push_str("version:5141\n")
+        while big.len() <= FILE_MAX { big.push_str("fov:0.5\nkey_a${big.len()}:1\n") }
+        clot.store.write(w.path("a"), big)?
+        assert kind(w, "a") == "FaultKind.BadData"
+        w.put("a", "${big.to_str()?[0..900000]}\n")?
+        assert kind(w, "a") == "ok"
+
+        std.sys.Fs.remove(w.path("a"))?
+        w.put("none", NEW)?
+        std.sys.Fs.symlink(w.path("none"), w.path("a"))?
+        assert kind(w, "a") == "FaultKind.Refused"
+
+        // Both names exist: the game uses the visible one.
+        w.add("h", "")?
+        clot.store.write("${w.dirs.data}/instances/h/.minecraft/options.txt", NEW.replace("fov:0.0", "fov:1.0"))?
+        w.before("h")?
+        assert std.text.from_utf8(clot.store.read("${w.dirs.data}/instances/h/.minecraft/options.txt", 9999)?)? == NEW.replace("fov:0.0", "fov:0.500")
+
+        let held = lock(w.dirs)?
+        provide { NoWait } { assert kind(w, "none") == "FaultKind.Busy" }
+        std.sys.Fs.close(move held)?
+
+        // A damaged baseline imports nothing. A damaged profile is not replaced by an empty one.
+        w.before("none")?
+        clot.store.write(baseline_path(w.dirs, "none"), "{")?
+        w.swap("none", "fov:0.500", "fov:1.0")?
+        w.after("none")?
+        assert w.shared("fov")? == "90"
+        clot.store.write(profile_path(w.dirs), "{")?
+        assert kind(w, "none") == "FaultKind.BadData"
+        assert (try { share(w.dirs, clot.Sharing { on: false, topics: [], apart: [] }, "")?; "ok" } catch { e => "${e.kind}" }) == "FaultKind.BadData"
+        assert clot.store.read(profile_path(w.dirs), 10)? == b"{".to_vec()
+    }
+}

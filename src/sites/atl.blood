@@ -1,0 +1,219 @@
+namespace clot.sites
+
+priv const ATL: str = "https://download.nodecdn.net/containers/atl"
+
+/// The name of a pack in addresses.
+priv fn atl_safe(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(name) { if std.text.is_ascii_alpha(c) || (c >= '0' && c <= '9') { out.push_byte(c) } }
+    out.to_str() ?? ""
+}
+
+/// The list of all packs, half a megabyte, is the only thing the site offers to search in.
+priv const ATL_ALL: str = "https://download.nodecdn.net/containers/atl/launcher/json/packsnew.json"
+
+priv fn atl_search(q: clot.Query, job: clot.Job) -> clot.modrinth.Page needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let d = doc(ATL_ALL, job)?
+    let want = q.text.trim().lower()
+    let all: Vec<(u64, clot.Hit)> = []
+    let list = d.root()
+    let it = list.elems()
+    while all.len() < 5000 && it.next(list) is .Some(x) {
+        let title = clot.mrpack.line(text(x, "name"))
+        let safe = atl_safe(title)
+        if text(x, "type") != "public" || safe.is_empty() || !title.lower().contains(want) { continue }
+        let .Some(versions) = x.get("versions") else { continue }
+        let v = versions.elems()
+        if v.next(versions).is_none() { continue }
+        all.push((count(x, "position"), clot.Hit { project: safe.clone(), slug: safe.clone(), kind: .Pack, title, author: "ATLauncher", summary: clot.mrpack.line(text(x, "description")), icon: "$ATL/launcher/images/${safe.lower()}.png", downloads: 0, material: .None, picture: "$ATL/launcher/images/${safe.lower()}.png", page: "https://atlauncher.com/pack/$safe" }))
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let page = clot.modrinth.Page { hits: [], total: all.len() }
+    for i in q.from..std.num.min<u64>(all.len(), q.from + PAGE) { page.hits.push(all[i].1.clone()) }
+    page
+}
+
+/// The versions of a pack, newest first, and its name.
+priv fn atl_versions(project: str, job: clot.Job) -> (str, Vec<clot.Release>) needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let d = doc(ATL_ALL, job)?
+    let list = d.root()
+    let it = list.elems()
+    while it.next(list) is .Some(x) {
+        if text(x, "type") != "public" || !atl_safe(text(x, "name")).eq_ignore_ascii_case(project) { continue }
+        let out: Vec<clot.Release> = []
+        if x.get("versions") is .Some(vs) {
+            let v = vs.elems()
+            while out.len() < 1000 && v.next(vs) is .Some(r) {
+                let number = text(r, "version")
+                if !number.is_empty() { out.push(clot.Release { id: number.clone(), number: clot.mrpack.line(number), channel: if r.get("isRecommended") is .Some(y) && !(y.as_bool() ?? true) { "beta" } else { "release" }, released: "", games: one(text(r, "minecraft")), loaders: [] }) }
+            }
+        }
+        return (text(x, "name"), out)
+    }
+    fail missing("the pack ${clot.mrpack.line(project)} on ATLauncher")
+}
+
+priv fn atl_releases(project: str, job: clot.Job) -> Vec<clot.Release> needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let (_, list) = atl_versions(project, job)?
+    list
+}
+
+/// Where a file of a type goes, below the directory of the game.
+priv fn atl_folder(kind: str, game: str) -> Option<str> {
+    match kind {
+        "mods" => .Some("mods")
+        "flan" => .Some("Flan")
+        "dependency" | "depandency" => .Some("mods/$game")
+        "ic2lib" => .Some("mods/ic2")
+        "denlib" => .Some("mods/denlib")
+        "coremods" => .Some("coremods")
+        "plugins" => .Some("plugins")
+        "texturepack" => .Some("texturepacks")
+        "resourcepack" => .Some("resourcepacks")
+        "shaderpack" => .Some("shaderpacks")
+        _ => .None
+    }
+}
+
+/// Where an archive is unpacked, below the directory of the game.
+priv fn atl_unpacks(m: std.json.DocNode, kind: str) -> Option<str> {
+    match kind {
+        "texturepackextract" => .Some("texturepacks/extract")
+        "resourcepackextract" => .Some("resourcepacks/extract")
+        "extract" => {
+            let top = match text(m, "extractTo") {
+                "root" | "" => ""
+                "mods" => "mods"
+                "coremods" => "coremods"
+                _ => return .None
+            }
+            let parts: Vec<str> = one(top)
+            for p in text(m, "extractFolder").replace("%s%", "/").split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+            .Some(std.text.join(parts, "/"))
+        }
+        _ => .None
+    }
+}
+
+/// The site gives the sums of mods as MD5 only. They come over HTTPS from the site itself, so they guard against
+/// broken downloads, not against the site.
+priv fn atl_pack(dirs: clot.Dirs, project: str, version_id: str, name: str, job: clot.Job) -> clot.flame.Installed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let (title, all) = atl_versions(project, job)?
+    let .Some(r) = if version_id.is_empty() { all.get_cloned(0) } else { picked(all, version_id, "") } else { fail missing("this version of the pack") }
+    let home = "$ATL/packs/${atl_safe(title)}/versions/${clean(r.id)}"
+    let d = doc("$home/Configs.json", job)?
+    let root = d.root()
+    let game = text(root, "minecraft")
+    if game.is_empty() { fail bad("the pack does not name its Minecraft") }
+    let loader: Option<clot.Loader> = .None
+    let raw = ""
+    if root.get("loader") is .Some(l) {
+        let (version, own) = if l.get("metadata") is .Some(m) { (text(m, "version"), text(m, "loader")) } else { ("", "") }
+        match text(l, "type") {
+            "forge" => {
+                loader = .Some(.Forge)
+                raw = version.clone()
+            }
+            "neoforge" => {
+                loader = .Some(.NeoForge)
+                raw = version.clone()
+            }
+            "fabric" => {
+                loader = .Some(.Fabric)
+                raw = own.clone()
+            }
+            "quilt" => {
+                loader = .Some(.Quilt)
+                raw = own.clone()
+            }
+            _ => fail refused("unknown loader: ${clot.mrpack.line(text(l, "type"))}")
+        }
+    }
+
+    let short = clot.mrpack.stage_name()?
+    let stage = "${dirs.data}/$short"
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+    let files: Vec<clot.mrpack.Want> = []
+    let spare: Vec<clot.mrpack.Loose> = []
+    let manual: Vec<clot.Manual> = []
+    let archives: Vec<clot.Download> = []
+    let into: Vec<str> = []
+    if root.get("mods") is .Some(list) {
+        let it = list.elems()
+        let n: u64 = 0
+        while it.next(list) is .Some(m) {
+            n += 1
+            if n > clot.mrpack.FILES { fail refused("the pack has over ${clot.mrpack.FILES} files") }
+            if m.get("client") is .Some(c) && !(c.as_bool() ?? true) { continue }
+            let kind = text(m, "type")
+            // Old packs bring Forge as a file to put into the game. The version is all that is needed of it.
+            if kind == "forge" {
+                if loader.is_none() {
+                    loader = .Some(.Forge)
+                    raw = text(m, "version")
+                }
+                continue
+            }
+            if kind == "jar" || kind == "decomp" { fail refused("this pack changes the files of Minecraft itself, which Clot does not do: ${clot.mrpack.line(text(m, "name"))}") }
+            if flag(m, "optional") && !flag(m, "selected") { continue }
+            let unpacks = atl_unpacks(m, kind)
+            let folder = if unpacks is .Some(u) { u.clone() } else { atl_folder(kind, game) ?? "" }
+            if unpacks.is_none() && folder.is_empty() { continue }
+            let file = text(m, "file")
+            if file.contains("/") || file.contains("\\") { fail refused("unsafe name of a file: ${clot.mrpack.line(file)}") }
+            let from = text(m, "url")
+            let away = if link(text(m, "website")).is_empty() { "https://atlauncher.com/pack/${atl_safe(title)}" } else { link(text(m, "website")) }
+            let by = text(m, "download")
+            let md5 = text(m, "md5").lower()
+            let sum: clot.Sum = if md5.len() == 32 && std.enc.is_lower_hex(md5) { .Md5(md5) } else { .None }
+            let row = clot.Manual { name: clot.mrpack.line(file), sha1: "", page: if by == "browser" && !link(from).is_empty() { link(from) } else { away }, folder: folder.clone() }
+            if by == "browser" || from.is_empty() { manual.push(row); continue }
+            let own = by == "server"
+            let url = if own { "$ATL/${clean(from)}" } else { clean(from) }
+            // Someone else's server may have a newer file of another size by now, which the sum then tells.
+            let size = if own { count(m, "filesize") } else { 0 }
+            if unpacks is .Some(to) {
+                archives.push(clot.Download { url, path: "$short/a/${archives.len()}", sum, size, any: !own })
+                into.push(if to.is_empty() { "" } else { clot.mrpack.inside(to)? })
+                continue
+            }
+            let path = clot.mrpack.inside("$folder/$file")?
+            files.push(clot.mrpack.Want { path, sha512: "", size, off: false, urls: [url] })
+            spare.push(clot.mrpack.Loose { sum, any: !own, by_hand: row })
+        }
+    }
+    if !flag(root, "noConfigs") {
+        let c = root.get("configs")
+        let sha1 = if c is .Some(x) { text(x, "sha1").lower() } else { "" }
+        archives.push(clot.Download { url: "$home/Configs.zip", path: "$short/a/${archives.len()}", sum: if sha1.len() == 40 { .Sha1(sha1) } else { .None }, size: if c is .Some(x) { count(x, "filesize") } else { 0 } })
+        into.push("")
+    }
+    let folders = unpacked(dirs, short, archives, into, job)?
+    // Of what is unpacked the later wins, and all of it over the settings, which came last here.
+    if !flag(root, "noConfigs") {
+        let last = folders[0].clone()
+        folders = folders.slice(1, folders.len())
+        folders.push(last)
+    }
+    let recipe = Recipe { title, version: r.id.clone(), game, loader, loader_version: raw }
+    cook(dirs, short, recipe, "atlauncher", name, folders, files, spare, manual, job)?
+}
+
+/// Downloads archives and unpacks each into a folder of its own, below `into`. Returns the folders, the last first.
+/// Both the archives and what is in them have the limit of a pack, by their real sizes.
+priv fn unpacked(dirs: clot.Dirs, short: str, archives: Vec<clot.Download>, into: Vec<str>, job: clot.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    for a in archives { if a.size > clot.mrpack.FILE_BYTES { fail refused("an archive of the pack is larger than ${clot.mrpack.FILE_BYTES} bytes") } }
+    let _ = clot.net.fetch_upto(dirs, archives, clot.mrpack.ALL_BYTES, .Mods, job)?
+    let left = clot.mrpack.ALL_BYTES
+    let out: Vec<str> = []
+    for i in 0..archives.len() {
+        job.check()?
+        let file = "${dirs.data}/${archives[i].path}"
+        let to = if into[i].is_empty() { "e$i" } else { "e$i/${into[i]}" }
+        left -= clot.store.unzip_upto(file, "${dirs.data}/$short/zip/$to", [], left, job)?
+        std.sys.Fs.remove(file) ?? ()
+        out.push("e$i")
+    }
+    out.reverse()
+    out
+}

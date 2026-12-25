@@ -1,0 +1,104 @@
+namespace clot.meta
+
+priv fn part(uid: str, version: str, auto: bool) -> clot.Part { clot.Part { uid: uid.clone(), version: version.clone(), auto } }
+
+priv fn need(uid: str, equals: str) -> Need { Need { uid: uid.clone(), equals: equals.clone() } }
+
+priv fn about(uid: str, version: str, needed: Vec<Need>) -> Component { Component { uid: uid.clone(), version: version.clone(), needed: needed.clone(), asset_index: Option.None, main_jar: Option.None } }
+
+/// `uid version auto` of the corrected list, `right` when there is nothing to correct, or the fault.
+priv fn after(parts: Vec<clot.Part>, all: Vec<Component>) -> str {
+    try {
+        match corrected(parts, all)? {
+            .Some(next) => std.text.join(next.map(|p| "${p.uid} ${p.version} ${p.auto}"), ", ")
+            .None => "right"
+        }
+    } catch { f => "${f.kind} ${f.detail}" }
+}
+
+test "a missing component comes in before the first one that needs it" {
+    let game = about(GAME, "1.20", [])
+    let fabric = about("fabric", "9", [need(NAMES[0], "")])
+    assert after([part(GAME, "1.20", false), part("fabric", "9", false)], [game.clone(), fabric.clone()]) == "net.minecraft 1.20 false, net.fabricmc.intermediary 1.20 true, fabric 9 false"
+    // The name table follows the game version, but only when nobody chose it by hand.
+    let table = about(NAMES[0], "1.19", [need(GAME, "1.19")])
+    let all: Vec<Component> = [game.clone(), table, fabric]
+    assert after([part(GAME, "1.20", false), part(NAMES[0], "1.19", true), part("fabric", "9", false)], all).contains("needs net.minecraft 1.19, not 1.20")
+    let loose: Vec<Component> = [game.clone(), about(NAMES[0], "1.19", []), about("fabric", "9", [need(NAMES[0], "")])]
+    assert after([part(GAME, "1.20", false), part(NAMES[0], "1.19", true), part("fabric", "9", false)], loose) == "net.minecraft 1.20 false, net.fabricmc.intermediary 1.20 true, fabric 9 false"
+    assert after([part(GAME, "1.20", false), part(NAMES[0], "1.19", false), part("fabric", "9", false)], loose).starts_with("FaultKind.Refused")
+}
+
+test "suggested versions, unwanted parts and disagreements" {
+    let wish = Need { uid: "lwjgl", suggests: "3" }
+    let game = about(GAME, "1", [wish])
+    assert after([part(GAME, "1", false)], [game.clone()]) == "lwjgl 3 true, net.minecraft 1 false"
+    // Any version satisfies a mere suggestion.
+    assert after([part("lwjgl", "2", true), part(GAME, "1", false)], [about("lwjgl", "2", []), game.clone()]) == "right"
+    assert after([part("old", "2", true), part(GAME, "1", false)], [about("old", "2", []), about(GAME, "1", [])]) == "net.minecraft 1 false"
+    assert after([part("a", "1", false)], [about("a", "1", [need("b", "")])]).contains("b of no known version")
+    assert after([part("a", "1", false), part("c", "1", false)], [about("a", "1", [need("b", "1")]), about("c", "1", [need("b", "2")])]).contains("a needs b 1, but c needs 2")
+    let foe = about("forge", "1", [])
+    foe.conflicts = [Need { uid: "fabric" }, Need { uid: "forge" }]
+    assert after([part("forge", "1", false), part("fabric", "1", false)], [foe.clone(), about("fabric", "1", [])]).contains("forge does not work with fabric")
+    assert after([part("forge", "1", false)], [foe]) == "right"
+}
+
+test "a loader adds libraries, tweakers and files for its installer" {
+    provide { std.sys.Host } {
+        let c = described(b"{\"uid\":\"f\",\"version\":\"1\",\"mainClass\":\"M\",\"+tweakers\":[\"T\"],\"mcVersion\":\"1.8\",\"libraries\":[{\"name\":\"a.b:c:1\",\"url\":\"https://maven.fabricmc.net\"},{\"name\":\"a.b:d:1\"}],\"+libraries\":[{\"name\":\"a.b:e:1:x\",\"MMC-absoluteUrl\":\"https://files.minecraftforge.net/e.jar\"}],\"mavenFiles\":[{\"name\":\"a.b:pack:1:data@zip\",\"url\":\"https://maven.fabricmc.net/\"}]}", "f")?
+        assert c.needed.len() == 1 && c.needed[0].uid == GAME && c.needed[0].equals == "1.8"
+        let r = merge("i", [sample("minecraft-1.8.9")?, sample("lwjgl-2.9.4")?, c])?
+        assert r.main_class == "M" && r.version == "1.8.9"
+        assert r.game_args[r.game_args.len() - 2] == "--tweakClass" && r.game_args[r.game_args.len() - 1] == "T"
+        let urls = ""
+        for f in r.files { if f.path.starts_with("libraries/a/b/") { assert f.sha1.is_empty(); urls.push("${f.path[14..]} ${f.url}\n") } }
+        assert urls == "c/1/c-1.jar https://maven.fabricmc.net/a/b/c/1/c-1.jar\nd/1/d-1.jar https://libraries.minecraft.net/a/b/d/1/d-1.jar\ne/1/e-1-x.jar https://files.minecraftforge.net/e.jar\npack/1/pack-1-data.zip https://maven.fabricmc.net/a/b/pack/1/pack-1-data.zip\n"
+        assert r.classpath.contains("libraries/a/b/c/1/c-1.jar") && !r.classpath.any(|p| p.ends_with(".zip"))
+    }
+}
+
+test "an own description may leave out its name, and a jar of the instance is not downloaded" {
+    provide { std.sys.Host } {
+        let c = patched(clot.Part { uid: "own", version: "7", patch: "{\"libraries\":[{\"name\":\"a:b:1\",\"MMC-hint\":\"local\"},{\"name\":\"a:c:1\",\"MMC-hint\":\"local\",\"MMC-filename\":\"C.jar\"}]}" })?
+        assert c.uid == "own" && c.version == "7"
+        let r = merge("My pack", [sample("minecraft-1.8.9")?, c])?
+        assert r.classpath.contains("instances/My pack/libraries/b-1.jar") && r.classpath.contains("instances/My pack/libraries/C.jar")
+        assert !r.files.any(|f| f.path.starts_with("instances/"))
+        for bad in ["{\"jarMods\":[]}", "{\"-libraries\":[]}", "{\"+agents\":[]}", "{\"libraries\":[{\"name\":\"a:c:1\",\"MMC-hint\":\"local\",\"MMC-filename\":\"../C.jar\"}]}", "{\"libraries\":[{\"name\":\"a:c:1\",\"MMC-hint\":\"forge-pack-xz\"}]}"] {
+            let kind = try {
+                let _ = merge("i", [sample("minecraft-1.8.9")?, patched(clot.Part { uid: "own", version: "7", patch: bad.clone() })?])?
+                "ok"
+            } catch {
+                clot.Fault { .. } => "refused"
+                std.json.Bad { .. } => "json"
+            }
+            assert kind == "refused"
+        }
+    }
+}
+
+priv fn v(id: str, kind: str) -> clot.Version { clot.Version { id: id.clone(), kind: kind.clone(), released: "" } }
+
+test "the first offered loader version is recommended, then a release, then anything" {
+    assert best([]) == ""
+    assert best([v("3", "beta"), v("2", "release"), v("1", "recommended")]) == "1"
+    assert best([v("3", "beta"), v("2", "release")]) == "2" && best([v("3", "beta")]) == "3"
+}
+
+priv fn tree(files: str) -> str {
+    let raw = "\"downloads\":{\"raw\":{\"url\":\"https://piston-data.mojang.com/x\",\"sha1\":\"aa\",\"size\":1}}"
+    let text = "{\"files\":{\"bin/java\":{\"type\":\"file\",\"executable\":true,RAW},\"legal/a/L\":{\"type\":\"file\",RAW},\"man\":{\"type\":\"directory\"},$files}}"
+    try {
+        let l = layout(std.bytes.of_str(text.replace("RAW", raw)), "java/j")?
+        "${l.files.len()} ${std.text.join(l.copies.map(|c| "${c.0}>${c.1}"), ",")} ${std.text.join(l.programs, ",")}"
+    } catch { f => "${f.kind}" }
+}
+
+test "links of a Java become copies and none leaves its directory" {
+    assert tree("\"legal/b/L\":{\"type\":\"link\",\"target\":\"../a/L\"},\"bin/k\":{\"type\":\"file\",\"executable\":true,RAW},\"man/ja\":{\"type\":\"link\",\"target\":\"../man\"}") == "3 java/j/legal/a/L>java/j/legal/b/L java/j/bin/k,java/j/bin/java"
+    for bad in ["\"x\":{\"type\":\"link\",\"target\":\"/etc/passwd\"}", "\"x\":{\"type\":\"link\",\"target\":\"../../bin/java\"}", "\"x\":{\"type\":\"link\",\"target\":\"none\"}", "\"../x\":{\"type\":\"file\",RAW}", "\"x\":{\"type\":\"socket\"}"] {
+        assert tree(bad) == "FaultKind.Refused"
+    }
+    assert tree("\"x\":{\"type\":\"file\"}") == "FaultKind.BadData"
+}

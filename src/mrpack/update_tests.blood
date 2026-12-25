@@ -1,0 +1,320 @@
+namespace clot.mrpack
+
+/// Lets this many changes of the disk happen and none after them, like a program that is killed. Negative for no end.
+priv shareable service Fuse {
+    fn set(n: i64)
+    fn burnt() -> bool
+}
+
+priv layer FuseMem: Fuse {
+    let left: std.sync.Mutex<i64> = std.sync.Mutex.new<i64>(-1)
+    fn set(n: i64) { std.sync.Mutex.with(left, |mut l: i64| { l = n }) }
+    fn burnt() -> bool {
+        std.sync.Mutex.with(left, |mut l: i64| -> bool {
+            if l > 0 { l -= 1; false } else { l == 0 }
+        })
+    }
+}
+
+priv fn alive(path: str) needs { Fuse } fails { std.sys.IoError } { if Fuse.burnt() { fail std.sys.io_of(5, path) } }
+
+priv layer Mortal: std.sys.Fs needs { std.sys.Fs, Fuse } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        alive(path)?
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        alive("")?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        alive(path)?
+        std.sys.Fs.remove(path)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        alive(path)?
+        std.sys.Fs.remove_tree(path)?
+    }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        alive(to)?
+        std.sys.Fs.rename(r#from, to)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        alive(path)?
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        alive(path)?
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        alive(to)?
+        std.sys.Fs.copy_file_with(r#from, to, opts)?
+    }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        alive("")?
+        std.sys.Fs.link_os(r#from, to)?
+    }
+    ..
+}
+
+/// An old and a new version of one pack. The names of the configs say what happens to them.
+priv fn versions(old: str, new: str) needs { std.sys.Fs, http.ClientStubCtrl } fails { std.sys.IoError, zip.Error } {
+    pack_at(old, "1", "0.15.0", [("mods/p1.jar", "P1", ""), ("mods/q1.jar", "Q1", ""), ("mods/gone.jar", "X1", ""), ("mods/same.jar", "S1", ""), ("mods/deleted.jar", "D1", "")], [("overrides/config/same", "s"), ("overrides/config/mine", "1"), ("overrides/config/both", "1"), ("overrides/config/pack", "1"), ("overrides/config/gone", "1"), ("overrides/config/gone-mine", "1"), ("overrides/config/deleted", "1"), ("overrides/config/deleted-pack", "1"), ("client-overrides/c", "1")])?
+    pack_at(new, "2", "0.16.0", [("mods/p2.jar", "P2", ""), ("mods/q2.jar", "Q2", ""), ("mods/same.jar", "S1", ""), ("mods/deleted.jar", "D1", ""), ("mods/o.jar", "O1", ",'env':{'client':'optional'}")], [("overrides/config/same", "s"), ("overrides/config/mine", "1"), ("overrides/config/both", "2"), ("overrides/config/pack", "2"), ("overrides/config/deleted", "1"), ("overrides/config/deleted-pack", "2"), ("overrides/config/added", "2"), ("overrides/config/in-the-way", "2")])?
+}
+
+/// What the player did to the old version.
+priv fn play_with(top: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename("$top/mods/q1.jar", "$top/mods/q1.jar.disabled")?
+    std.sys.Fs.write("$top/mods/added.jar", std.bytes.of_str("A"))?
+    for name in ["mods/deleted.jar", "config/deleted", "config/deleted-pack"] { std.sys.Fs.remove("$top/$name")? }
+    for name in ["mine", "both", "gone-mine", "in-the-way"] { std.sys.Fs.write("$top/config/$name", std.bytes.of_str("player"))? }
+    std.sys.Fs.make_dir_all("$top/saves/w")?
+    std.sys.Fs.write("$top/saves/w/level.dat", std.bytes.of_str("w"))?
+}
+
+priv const V1: clot.Pack = clot.Pack { name: "Mill", version: "1", project: "PACK", version_id: "V1" }
+priv const V2: clot.Pack = clot.Pack { name: "Mill", version: "2", project: "PACK", version_id: "V2" }
+
+/// How it looks afterwards. A config the player deleted comes back only when the pack changed it.
+priv const AFTER: str = """
+    config/added: 2
+    config/both: player
+    config/deleted-pack: 2
+    config/gone-mine: player
+    config/in-the-way: player
+    config/mine: player
+    config/pack: 2
+    config/same: s
+    mods/.index/O.toml: o.jar O1
+    mods/.index/P.toml: p2.jar P2
+    mods/.index/Q.toml: q2.jar Q2
+    mods/added.jar: A
+    mods/o.jar.disabled: O1
+    mods/p2.jar: P2
+    mods/q2.jar.disabled: Q2
+    mods/same.jar: S1
+    saves/w/level.dat: w
+    Mill|2|PACK|V2
+    config/added config/both config/deleted config/deleted-pack config/in-the-way config/mine config/pack config/same mods/deleted.jar mods/o.jar mods/p2.jar mods/q2.jar mods/same.jar|P=speed
+    net.fabricmc.fabric-loader 0.16.0, net.minecraft 1.20.1
+    --
+    c: 1
+    config/gone: 1
+    config/pack: 1
+    mods/gone.jar: X1
+    mods/p1.jar: P1
+    mods/q1.jar.disabled: Q1
+    --
+    modrinth.index.json: {
+    """
+
+priv fn seen(dirs: clot.Dirs, id: str) -> str needs { std.sys.Fs } fails { clot.Fault, std.sys.IoError } {
+    let home = clot.store.home(dirs, id)?
+    "${shown(dirs, id)?}\n--\n${tree("$home/$REPLACED")?}\n--\n${tree("$home/mrpack")?}\n${clot.store.instance(dirs, id)?.mods.len()}"
+}
+
+test "an update keeps what the player did, and one that is cut off anywhere is finished later" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp, FuseMem } {
+        let t = std.r#test.TempDir.with_prefix("clot-pack")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let old = "${t.path()}/1.mrpack"
+        let new = "${t.path()}/2.mrpack"
+        versions(old, new)?
+
+        let whole = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+        play_with(clot.content.root(dirs, whole)?)?
+        let r = change(dirs, whole, new, "", V1, V2, [], job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+        let want = seen(dirs, whole)?
+        std.r#test.assert_msg(want.starts_with(AFTER.trim()), want)
+        assert(r.added == ["config/added", "config/deleted-pack", "mods/o.jar"])
+        assert(r.removed == ["c", "config/gone", "mods/gone.jar"])
+        assert(r.kept == ["config/both", "config/gone-mine", "config/in-the-way"])
+        assert(r.optional == ["mods/o.jar"])
+        assert(!std.sys.Fs.exists("${clot.store.home(dirs, whole)?}/$WORK")?)
+
+        // Every place it can be cut off at once the journal is there.
+        let cuts: i64 = 0
+        loop {
+            let id = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+            let top = clot.content.root(dirs, id)?
+            play_with(top)?
+            let _ = plan(dirs, id, new, "", V1, V2, [], job, { sums => site(sums) })?
+            Fuse.set(cuts)
+            let cut = provide { Mortal } { said(try { finish(dirs, id, true) { at, n, instead => put_in(dirs, at, n, instead) }?; "" }) }
+            Fuse.set(-1)
+            // Now and then the player gets at a file before the next start does.
+            let late = cuts % 4 == 3 && !cut.is_empty()
+            if late { std.sys.Fs.write("$top/config/pack", std.bytes.of_str("late"))? }
+            if std.sys.Fs.exists("${clot.store.home(dirs, id)?}/$WORK/journal.json")? { finish(dirs, id, false) { at, n, instead => put_in(dirs, at, n, instead) }? }
+            let got = seen(dirs, id)?
+            if late { std.r#test.assert_msg(got.split("\n--\n")[0] == want.split("\n--\n")[0].replace("config/pack: 2", "config/pack: late"), "cut $cuts, late: $got") } else { std.r#test.assert_msg(got == want, "cut $cuts: $got") }
+            if cut.is_empty() { break }
+            cuts += 1
+            std.sys.Fs.remove_tree(clot.store.home(dirs, id)?)?
+        }
+        std.r#test.assert_msg(cuts > 40, "$cuts")
+    }
+}
+
+test "an update that fails or is canceled before its journal changes nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp, FuseMem } {
+        let t = std.r#test.TempDir.with_prefix("clot-pack")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let old = "${t.path()}/1.mrpack"
+        let new = "${t.path()}/2.mrpack"
+        versions(old, new)?
+        let id = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+        let home = clot.store.home(dirs, id)?
+        let top = clot.content.root(dirs, id)?
+        play_with(top)?
+        let before = tree(home)?
+
+        let cuts: i64 = 0
+        loop {
+            Fuse.set(cuts)
+            let cut = provide { Mortal } { said(try { let _ = plan(dirs, id, new, "", V1, V2, [], job, { sums => site(sums) })?; "" }) }
+            Fuse.set(-1)
+            std.r#test.assert_msg(tree(home)? == before, "cut $cuts")
+            assert(std.sys.Fs.exists("$home/$WORK/journal.json")? == cut.is_empty())
+            if cut.is_empty() { break }
+            cuts += 1
+        }
+        std.r#test.assert_msg(cuts > 20, "$cuts")
+
+        // A directory that is really somewhere else.
+        std.sys.Fs.rename("$top/config", "${t.path()}/config")?
+        std.sys.Fs.symlink("${t.path()}/config", "$top/config")?
+        let elsewhere = tree("${t.path()}/config")?
+        let got = said(try { let _ = change(dirs, id, new, "", V1, V2, [], job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?; "" })
+        std.r#test.assert_msg(got == "Refused", got)
+        std.sys.Fs.remove("$top/config")?
+        assert(tree("${t.path()}/config")? == elsewhere)
+        std.sys.Fs.rename("${t.path()}/config", "$top/config")?
+        assert(tree(home)? == before)
+
+        // A game version that cannot be set comes out after the journal is written, and still before any change.
+        std.sys.Fs.rename("$home/mmc-pack.json", "$home/kept")?
+        std.sys.Fs.write("$home/mmc-pack.json", std.bytes.of_str("{"))?
+        assert(said(try { let _ = change(dirs, id, new, "", V1, V2, [], job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?; "" }) == "BadData")
+        std.sys.Fs.rename("$home/kept", "$home/mmc-pack.json")?
+        assert(tree(home)? == before && !std.sys.Fs.exists("$home/$WORK")?)
+
+        // Settings nothing can be added to would stop every later start as well.
+        let cfg = std.sys.Fs.read("$home/instance.cfg")?
+        std.sys.Fs.write("$home/instance.cfg", std.bytes.of_str(cfg.to_str()?.replace("ManagedPackVersionID=\"V1\"\n", "").replace("name=", "notes=\"open\nname=")))?
+        let broken = tree(home)?
+        let bad_cfg = said(try { let _ = change(dirs, id, new, "", V1, V2, [], job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?; "" })
+        std.r#test.assert_msg(bad_cfg == "BadData" && tree(home)? == broken && !std.sys.Fs.exists("$home/$WORK")?, bad_cfg)
+        std.sys.Fs.write("$home/instance.cfg", cfg)?
+
+        // What was replaced last time lies behind a link.
+        std.sys.Fs.make_dir_all("${t.path()}/other")?
+        std.sys.Fs.write("${t.path()}/other/a", std.bytes.of_str("a"))?
+        std.sys.Fs.symlink("${t.path()}/other", "$home/$REPLACED")?
+        assert(said(try { let _ = change(dirs, id, new, "", V1, V2, [], job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?; "" }) == "Refused")
+        std.sys.Fs.remove("$home/$REPLACED")?
+        assert(tree("${t.path()}/other")? == "a: a" && tree(home)? == before)
+
+        job.cancel.store(true, .Release)
+        assert(said(try { let _ = change(dirs, id, new, "", V1, V2, [], job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?; "" }) == "Canceled")
+        assert(tree(home)? == before)
+        assert(said(try { build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })? }) == "Canceled")
+        assert(clot.store.instances(dirs)?.len() == 1)
+    }
+}
+
+test "a mod the player replaced by hand stays, and a link in the way of a file too" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.with_prefix("clot-pack")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let old = "${t.path()}/1.mrpack"
+        let new = "${t.path()}/2.mrpack"
+        versions(old, new)?
+        let id = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+        let top = clot.content.root(dirs, id)?
+        std.sys.Fs.remove("$top/mods/p1.jar")?
+        std.sys.Fs.write("$top/mods/p3.jar", std.bytes.of_str("P3"))?
+        std.sys.Fs.symlink("nowhere", "$top/config/added")?
+        let before = tree(clot.store.home(dirs, id)?)?
+
+        // Only the site knows what the new file is, so without it nothing is done.
+        assert(said(try { let _ = change(dirs, id, new, "", V1, V2, [], job, { sums => offline(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?; "" }) == "Offline")
+        assert(tree(clot.store.home(dirs, id)?)? == before)
+
+        let r = change(dirs, id, new, "", V1, V2, [], job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+        assert(std.sys.Fs.read_text("$top/mods/p3.jar")? == "P3" && !is_there("$top/mods/p2.jar")? && !is_there("$top/mods/p1.jar")?)
+        assert(std.sys.Fs.read_link("$top/config/added")? == "nowhere")
+        std.r#test.assert_msg(r.kept.contains("config/added") && r.kept.any(|k| k.starts_with("mods/p")), "${r.kept}")
+    }
+}
+
+test "an instance Prism made is updated against its old version, or with every difference as the player's" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.with_prefix("clot-pack")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let old = "${t.path()}/1.mrpack"
+        let new = "${t.path()}/2.mrpack"
+        versions(old, new)?
+        for was in [old.clone(), "", "gone"] {
+            let id = build(dirs, old, "", V1, job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+            let top = clot.content.root(dirs, id)?
+            let home = clot.store.home(dirs, id)?
+            play_with(top)?
+            std.sys.Fs.remove("$top/clot-content.json") ?? ()
+            std.sys.Fs.remove("$home/clot-content.json") ?? ()
+            assert(clot.content.own(dirs, id)?.files.is_empty())
+            if was == "gone" { std.sys.Fs.remove_tree("$home/mrpack")? }
+            let r = change(dirs, id, new, if was == "gone" { "" } else { was }, V1, V2, [], job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+            let got = seen(dirs, id)?
+            if was == old {
+                std.r#test.assert_msg(got.starts_with(AFTER.trim()), got)
+                continue
+            }
+            // The changed configs stay as they are, and nothing is lost. The list of mods is known only from the index.
+            assert(std.sys.Fs.read_text("$top/config/pack")? == "1" && std.sys.Fs.read_text("$top/config/both")? == "player" && std.sys.Fs.read_text("$top/config/gone")? == "1")
+            assert(r.kept.contains("config/pack") && r.kept.contains("config/both"))
+            assert(std.sys.Fs.exists("$top/mods/gone.jar")? == (was == "gone"))
+            std.r#test.assert_msg(was == "gone" || (std.sys.Fs.exists("$top/mods/p2.jar")? && !std.sys.Fs.exists("$top/mods/p1.jar")?), got)
+            std.r#test.assert_msg(was != "gone" || std.sys.Fs.exists("$top/mods/p1.jar")? != std.sys.Fs.exists("$top/mods/p2.jar")?, got)
+        }
+    }
+}
+
+test "a file comes from its second address, and one with wrong bytes from none" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.with_prefix("clot-pack")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let file = "${t.path()}/a.mrpack"
+        http.ClientStubCtrl.on_get("/first/a.jar", 200, "XX")
+        http.ClientStubCtrl.on_get("/second/a.jar", 200, "P1")
+        for (second, want) in [("second", "mill"), ("first", "BadData")] {
+            let a = zip.Archive.new()
+            a.put("modrinth.index.json", std.bytes.of_str(index_with(js("{'path':'mods/a.jar','hashes':{'sha512':'${sum("P1")}'},'downloads':['https://github.com/first/a.jar','https://github.com/$second/a.jar'],'fileSize':2}"))), .Deflated)?
+            std.sys.Fs.write(file, a.to_bytes())?
+            let got = said(try { build(dirs, file, "", NOBODY, job, { sums => offline(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })? })
+            std.r#test.assert_msg(got.lower() == want.lower(), "$second: $got")
+            std.sys.Fs.remove_tree("${dirs.data}/files")?
+        }
+        assert(clot.store.instances(dirs)?.len() == 1)
+        // A file or an instance that is no pack.
+        assert(said(try { let _ = update_pack(dirs, "mill", "", job)?; "" }) != "")
+        assert(said(try { install_pack(dirs, "${t.path()}/none", "", NOBODY, job)? }) != "")
+    }
+}

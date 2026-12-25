@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Clot
+Comment=Play Minecraft
+Comment[pl]=Graj w Minecrafta
+Exec=clot
+Icon=clot
+Categories=Game;
+StartupWMClass=clot

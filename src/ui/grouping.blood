@@ -1,0 +1,374 @@
+namespace clot.screens
+
+// The groups of instances on Home, and the end of the options: name, group, copy and trash.
+
+/// What a stratum of Home holds: the name of a group with the number of its instances, or one
+/// instance. Both count from the start of their own list.
+@derive(Copy, Eq, Show) enum Row { Head { at: u64, count: u64 }, One(u64) }
+
+struct Grouping {
+    /// Texts of the name, a new group ("into") and the name of the group.
+    drafts: Vec<Draft> = []
+    /// The group being folded or unfolded. The next one waits for the answer.
+    folding: str = ""
+    /// The instance whose move to the trash waits for the second press.
+    sure: str = ""
+    trashing: str = ""
+    /// The last copy and what it was made from.
+    copy_of: str = ""
+    copy: str = ""
+}
+
+enum GroupMsg {
+    Type { key: str, text: str }
+    /// Enter in a field.
+    Save(str)
+    /// "" takes the instance out of its group.
+    Into(str)
+    Fold(str)
+    Copy
+    /// The first press of the trash button, and the way back.
+    Ask
+    Keep
+    Trash
+}
+
+// Rows of Home.
+
+/// Puts the instances and the groups into rows: first the instances without a group, then every
+/// group under its header. Runs when either list changes, never while drawing.
+fn State.regroup(mut s: State) {
+    let of: Map<str, u64> = Map.new()
+    let inside: Vec<Vec<u64>> = []
+    for g in 0..s.groups.len() {
+        inside.push([])
+        // The group without a name only says that Prism hides the instances that have none.
+        if s.groups[g].name.is_empty() { continue }
+        for id in s.groups[g].ids { of.insert(id.clone(), g) }
+    }
+    let out: Vec<Row> = []
+    for i in 0..s.instances.len() {
+        if of.lookup(s.instances[i].id) is .Some(g) { inside[g].push(i) } else { out.push(.One(i)) }
+    }
+    for g in 0..inside.len() {
+        if inside[g].is_empty() { continue }
+        out.push(.Head { at: g, count: inside[g].len() })
+        if !s.groups[g].hidden { for i in inside[g] { out.push(.One(i)) } }
+    }
+    s.rows = out
+}
+
+/// The group of an instance.
+fn State.group_of(s: State, id: str) -> Option<u64> { s.groups.find_index(|g| !g.name.is_empty() && g.ids.any(|x| x == id)) }
+
+// Answers.
+
+/// The groups came. What was asked of them is in the list.
+fn State.take_groups(mut s: State, move list: Vec<clot.Group>) {
+    s.groups = list
+    s.regroup()
+    s.grouping.drafts.retain(|d| d.key != "group" || !d.sent)
+    s.grouping.folding = ""
+}
+
+/// The settings came from the disk after all that was sent.
+fn State.group_sheet(mut s: State) {
+    if s.sheets_due == 0 { s.grouping.drafts.retain(|d| !d.sent || d.key == "group") }
+}
+
+fn State.copied(mut s: State, from: str, id: str) {
+    s.grouping.copy_of = from.clone()
+    s.grouping.copy = id.clone()
+}
+
+/// The instance is gone. The lists came before, so another one may already be open.
+fn State.trashed(mut s: State, id: str) {
+    if s.grouping.trashing == id { s.grouping.trashing = "" }
+    if s.sheet_of == id { s.close_sheet() }
+    // A new instance may get the same id.
+    if s.base.of == id { s.base.of = "" }
+    if s.shots.of == id { s.shots = Shots {} }
+    if s.find(id) is .Some(i) {
+        let _ = s.instances.remove(i) catch { std.NotFound => return }
+        s.regroup()
+    }
+    if s.log_of == id { s.open_no_log() }
+    if s.held == id { s.held = "" }
+    if s.selected == id { s.lost_choice() }
+    s.finder_lost()
+}
+
+/// The chosen instance does not exist any more, and neither do its pages.
+fn State.lost_choice(mut s: State) {
+    s.selected = ""
+    if s.screen == .Instance {
+        s.screen = .Home
+        s.page = s.home_page
+    }
+    if s.before == .Instance { s.before = .Home }
+    s.tab = .Log
+}
+
+/// A refused text stays in its field with the reason. True when that says it all.
+fn State.group_refused(mut s: State, cmd: clot.Cmd, f: clot.Fault) -> bool {
+    let (key, sent) = match cmd {
+        .Change { id, change: .Rename(name) } if id == s.sheet_of => ("name", name.clone()),
+        .Change { id, change: .Group(name) } if id == s.sheet_of => ("into", name.clone()),
+        .RenameGroup { to, .. } => ("group", to.clone()),
+        _ => { return false }
+    }
+    let .Some(i) = s.grouping.drafts.find_index(|d| d.key == key && d.sent && d.text.trim() == sent) else { return false }
+    s.grouping.drafts[i].why = if f.kind == .Refused { refused_text(s.lang, f.detail) } else { fault_text(s.lang, f.kind) }
+    s.grouping.drafts[i].sent = false
+    f.kind == .Refused
+}
+
+/// Ends the waiting for a command nobody will carry out.
+fn State.group_undone(mut s: State, cmd: clot.Cmd) {
+    match cmd {
+        .Change { id, change } => { if id == s.sheet_of { s.unsend(if change is .Rename(_) { "name" } else if change is .Group(_) { "into" } else { "" }) } }
+        .RenameGroup { .. } => s.unsend("group")
+        .HideGroup { .. } => s.grouping.folding = ""
+        .Trash(_) => s.grouping.trashing = ""
+        _ => {}
+    }
+}
+
+priv fn State.unsend(mut s: State, key: str) {
+    if s.draft_of(key) is .Some(i) { s.grouping.drafts[i].sent = false }
+}
+
+// What the player does.
+
+priv fn State.draft_of(s: State, key: str) -> Option<u64> { s.grouping.drafts.find_index(|d| d.key == key) }
+
+/// What the disk holds for a field of the open instance.
+priv fn State.held_text(s: State, key: str) -> str {
+    match key {
+        "name" => if s.find(s.sheet_of) is .Some(i) { s.instances[i].name.clone() } else { "" },
+        "group" => if s.group_of(s.sheet_of) is .Some(g) { s.groups[g].name.clone() } else { "" },
+        _ => "",
+    }
+}
+
+/// The instance that is being copied.
+fn State.copying(s: State) -> Option<str> {
+    for job in s.slow { if job is .Copy(id) { return .Some(id.clone()) } }
+    for c in s.want_slow { if c is .Copy { id, .. } { return .Some(id.clone()) } }
+    .None
+}
+
+/// Whether an answer about a group, a text or the trash is under way.
+fn State.group_waits(s: State) -> bool {
+    !s.grouping.folding.is_empty() || !s.grouping.trashing.is_empty() || s.grouping.drafts.any(|d| d.sent)
+}
+
+/// Why this instance cannot be moved to the trash now.
+fn State.trash_problem(s: State, id: str) -> Option<Word> {
+    if s.is_live(id) { return .Some(.WaitGame) }
+    if s.preparing() == .Some(id.clone()) { return .Some(.WaitPreparing) }
+    if s.copying() == .Some(id.clone()) { return .Some(.WaitCopy) }
+    if s.grouping.trashing == id { return .Some(.Trashing) }
+    .None
+}
+
+/// Why no game, copy or import can start now. They share one thread, and one Cancel would stop
+/// them all.
+fn State.busy_problem(s: State) -> Option<Word> {
+    if s.preparing() is .Some(_) { return .Some(.WaitPreparing) }
+    if s.copying() is .Some(_) { return .Some(.WaitCopy) }
+    if s.importing() { return .Some(.WaitImport) }
+    .None
+}
+
+/// Why this instance cannot be played now.
+fn State.play_problem(s: State, id: str) -> Option<Word> { if s.grouping.trashing == id { .Some(.Trashing) } else { s.busy_problem() } }
+
+/// Why this instance cannot be copied now.
+fn State.copy_problem(s: State, id: str) -> Option<Word> { if s.busy_problem() is .Some(w) { .Some(w) } else { s.trash_problem(id) } }
+
+/// Sends the texts that changed. Goes with `opt_blur`: a field that loses the keyboard saves.
+fn State.group_blur(mut s: State) {
+    // The settings belong to `sheet_of`; the choice may already be another instance.
+    if s.find(s.sheet_of) is .None { return }
+    for key in ["name", "into", "group"] {
+        let .Some(i) = s.draft_of(key) else { continue }
+        let d = s.grouping.drafts[i].clone()
+        if d.sent || !d.why.is_empty() { continue }
+        let t = d.text.trim().clone()
+        let held = s.held_text(if key == "into" { "group" } else { key })
+        if t == held || (t.is_empty() && key == "into") || (key == "group" && held.is_empty()) {
+            s.grouping.drafts.retain(|x| x.key != key)
+            continue
+        }
+        if (if t.is_empty() { Option<Word>.Some(.NameEmpty) } else { name_problem(t) }) is .Some(w) {
+            s.grouping.drafts[i].why = word(s.lang, w)
+            continue
+        }
+        s.grouping.drafts[i].sent = true
+        if key == "group" { s.effects.push(.Send(.RenameGroup { from: held, to: t })) } else { s.change(if key == "name" { .Rename(t) } else { .Group(t) }) }
+    }
+}
+
+fn State.group_act(mut s: State, move m: GroupMsg) {
+    let id = s.sheet_of.clone()
+    match m {
+        .Fold(name) => {
+            if !s.grouping.folding.is_empty() { return }
+            let .Some(g) = s.groups.find_index(|g| g.name == name) else { return }
+            s.effects.push(.Send(.HideGroup { name: name.clone(), hidden: !s.groups[g].hidden }))
+            s.grouping.folding = name
+        }
+        .Type { key, text } => {
+            let sent = s.draft_of(key) is .Some(i) && s.grouping.drafts[i].sent
+            s.grouping.drafts.retain(|d| d.key != key)
+            // Back to what the disk holds is no change.
+            if sent || text != s.held_text(key) { s.grouping.drafts.push(Draft { key, text, sent: false, why: "" }) }
+        }
+        .Save(key) => {
+            // Enter tries a refused text again.
+            if s.draft_of(key) is .Some(i) { s.grouping.drafts[i].why = "" }
+            s.opt_blur()
+        }
+        .Into(name) => { if s.sheet_state == .Ready && s.find(id) is .Some(_) && name != s.held_text("group") { s.change(.Group(name)) } }
+        .Copy => {
+            if s.find(id) is .None || s.copy_problem(id) is .Some(_) { return }
+            s.opt_blur()
+            s.grouping.copy_of = ""
+            // The name comes when the command goes out, after a change of the name.
+            s.want_slow.push(.Copy { id, name: "" })
+        }
+        .Ask => { if s.trash_problem(id) is .None { s.grouping.sure = id } }
+        .Keep => s.grouping.sure = ""
+        .Trash => {
+            if s.find(id) is .None || s.grouping.sure != id || s.trash_problem(id) is .Some(_) { return }
+            s.grouping.sure = ""
+            s.grouping.trashing = id.clone()
+            s.effects.push(.Send(.Trash(id)))
+        }
+    }
+}
+
+/// The first name for a copy that no instance has, within the limit for names.
+fn State.copy_name(s: State, name: str) -> str {
+    let n: u64 = 1
+    loop {
+        let end = copy_mark(s.lang, n)
+        let room = NAME_LIMIT - std.text.char_count(end)
+        let out = ""
+        let used: u64 = 0
+        for c in std.text.chars(name) {
+            if used == room { break }
+            out.push_scalar(c)
+            used += 1
+        }
+        out = "${out.trim()}$end"
+        if !s.instances.any(|i| i.name == out) { return out }
+        n += 1
+    }
+}
+
+// Drawing.
+
+/// The last sections of the options of an instance.
+fn instance_end(s: State, p: Paint, i: clot.Instance, w: f32, mut v: ui.View<Msg>) {
+    let room = w - LABEL_W
+    if s.finds(.Name) { section(mut v, p, "name", word(s.lang, .Name), word(s.lang, .RenameHint), w, .None) { mut v => text_line(s, p, "name", .Name, mut v) } }
+    if s.finds(.Group) { section(mut v, p, "into", word(s.lang, .Group), word(s.lang, .GroupHint), w, .None) { mut v =>
+        let mine = s.held_text("group")
+        let names: Vec<str> = [""]
+        for g in s.groups { if !g.name.is_empty() { names.push(g.name.clone()) } }
+        if names.len() > 1 { chips(s, p, names, mine, room, mut v) }
+        text_line(s, p, "into", .NewGroup, mut v)
+    } }
+    if s.finds(.GroupName) && s.group_of(i.id) is .Some(g) {
+        let count = s.instances.count(|x| s.groups[g].ids.contains(x.id))
+        section(mut v, p, "group", word(s.lang, .GroupName), group_hint(s.lang, count), w, .None) { mut v => text_line(s, p, "group", .GroupName, mut v) }
+    }
+    if s.finds(.Copy) { section(mut v, p, "copy", word(s.lang, .Copy), word(s.lang, .CopyHint), w, .None) { mut v => copy_part(s, p, i, room, mut v) } }
+    if s.finds(.Trash) { section(mut v, p, "trash", word(s.lang, .Trash), "", w, .None) { mut v => trash_part(s, p, i, room, mut v) } }
+}
+
+/// What was made shows until the next copy.
+priv fn copy_part(s: State, p: Paint, i: clot.Instance, room: f32, mut v: ui.View<Msg>) {
+    let why = s.copy_problem(i.id)
+    v.row("do", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v => button(mut v, p, "copy", word(s.lang, .MakeCopy), 38.0, if why is .None { .Raised } else { .Off }, .Group(.Copy)) }
+    if why is .Some(t) { para(mut v, "why", word(s.lang, t), 14.0, p.dim, room) }
+    if s.grouping.copy_of == i.id && s.find(s.grouping.copy) is .Some(at) {
+        v.row("made", ui.Box { h: .Fixed(38.0), gap: 12.0, align: .Center }) { mut v =>
+            let name = copied_text(s.lang, s.instances[at].name)
+            let long = std.num.min(name_width(mut v, name, ONEST, 15.0), room - 130.0)
+            name_box(mut v, "name", name, ONEST, 15.0, long, 20.0, p.ink)
+            small_button(mut v, p, "open", word(s.lang, .Open), 36.0, 0.0, .Show(s.grouping.copy.clone()))
+        }
+    }
+}
+
+/// Two presses: the second one names the instance.
+priv fn trash_part(s: State, p: Paint, i: clot.Instance, room: f32, mut v: ui.View<Msg>) {
+    let why = s.trash_problem(i.id)
+    let asks = s.grouping.sure == i.id && why is .None
+    para(mut v, "what", trash_text(s.lang, if asks { i.name } else { "" }), 15.0, if asks { p.ink } else { p.dim }, room)
+    v.row("do", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        if asks {
+            // Under the finger that pressed the first button lies the harmless one.
+            button(mut v, p, "ask", word(s.lang, .Keep), 38.0, .Raised, .Group(.Keep))
+            let left = room - button_w(mut v, word(s.lang, .Keep)) - 12.0 - BUTTON_SIDE * 2.0
+            alarm_button(mut v, p, "trash", cut(mut v, trash_it(s.lang, i.name), left), 38.0, .Group(.Trash))
+        } else if why is .None {
+            alarm_button(mut v, p, "ask", word(s.lang, .MoveToTrash), 38.0, .Group(.Ask))
+        } else { button(mut v, p, "ask", word(s.lang, .MoveToTrash), 38.0, .Off, .Ignore) }
+    }
+    if why is .Some(t) { para(mut v, "why", word(s.lang, t), 14.0, p.ink, room) }
+}
+
+/// A field that saves on Enter or when it loses the keyboard, and why its text was not taken.
+priv fn text_line(s: State, p: Paint, key: str, label: Word, mut v: ui.View<Msg>) {
+    let at = s.draft_of(key)
+    let value = if at is .Some(i) { s.grouping.drafts[i].text.clone() } else { s.held_text(key) }
+    entry(mut v, p, "f", word(s.lang, label), value, 38.0, .Group(.Save(key.clone()))) { move t => Msg.Group(.Type { key: key.clone(), text: t }) }
+    if at is .Some(i) && !s.grouping.drafts[i].why.is_empty() { wrong(mut v, p, "bad", s.grouping.drafts[i].why) }
+}
+
+/// The groups there are, in as many lines as they need.
+priv fn chips(s: State, p: Paint, names: Vec<str>, mine: str, w: f32, mut v: ui.View<Msg>) {
+    let labels: Vec<str> = []
+    let lines: Vec<u64> = [0]
+    let used: f32 = 0.0
+    for n in 0..names.len() {
+        let label = cut(mut v, if names[n].is_empty() { word(s.lang, .NoGroup) } else { group_label(names[n]) }, std.num.min(w, 240.0) - BUTTON_SIDE * 2.0)
+        let long = button_w(mut v, label)
+        if used > 0.0 && used + 6.0 + long > w {
+            lines.push(n)
+            used = 0.0
+        }
+        used += long + if used > 0.0 { 6.0 } else { 0.0 }
+        labels.push(label)
+    }
+    for l in 0..lines.len() {
+        let end = if l + 1 < lines.len() { lines[l + 1] } else { names.len() }
+        v.row("line$l", ui.Box { h: .Fixed(36.0), gap: 6.0 }) { mut v =>
+            for n in lines[l]..end {
+                button(mut v, p, "to-${names[n]}", labels[n], 36.0, if names[n] == mine { .Main } else { .Raised }, .Group(.Into(names[n].clone())))
+                v.describe(if names[n] == mine { ui.SELECTED } else { 0 }, "")
+            }
+        }
+    }
+}
+
+/// One line of a button no wider than `w`.
+priv fn cut(mut v: ui.View<Msg>, t: str, w: f32) -> str { wrap(mut v, t, text_face(t, ONEST_BOLD), 14.0, w, 1).get_cloned(0) ?? "" }
+
+/// Prism takes a name of spaces, which would leave nothing to see.
+fn group_label(name: str) -> str { if name.trim().is_empty() { "\"$name\"" } else { name.clone() } }
+
+/// The button of something that takes away. Its letters have the color of the page.
+fn alarm_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, h: f32, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = shape(mut v, p, id, p.alarm, ui.Color.mix_srgb(p.alarm, p.ink, 0.25), .Capsule)
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed(h), align: .Center, pad: pads(BUTTON_SIDE, 0.0, BUTTON_SIDE, 0.0) }) { mut v =>
+        v.on_click(msg)
+        bold(mut v, "l", label, 14.0, p.bg)
+    }
+    ring(mut v)
+}

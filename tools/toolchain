@@ -1,0 +1,30 @@
+#!/bin/bash
+# Prepares build/toolchain: pinned wgpu-native headers and library plus the C compiler wrapper.
+# Blood lets external packages include headers only from their own folder, system folders and the
+# prefix the C compiler lives in, so the wrapper sits in bin/ beside include/ (Blood issue 2922).
+set -eu
+version=29.0.1.1
+revision=2
+sha=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+root="$(cd "$(dirname "$0")/.." && pwd)"
+dest="$root/build/toolchain"
+stamp="$dest/version"
+[ "$(cat "$stamp" 2>/dev/null)" = "$version $revision $sha" ] && exit 0
+mkdir -p "$root/build"
+work="$(mktemp -d "$root/build/toolchain.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+curl -fsSL --connect-timeout 15 --max-time 300 -o "$work/wgpu.zip" \
+    "https://github.com/gfx-rs/wgpu-native/releases/download/v$version/wgpu-linux-x86_64-release.zip"
+echo "$sha  $work/wgpu.zip" | sha256sum -c --quiet
+unzip -q "$work/wgpu.zip" 'include/*' lib/libwgpu_native.so -d "$work/out"
+mkdir -p "$work/out/bin"
+cat > "$work/out/bin/cc" <<'SH'
+#!/bin/sh
+prefix="$(cd "$(dirname "$0")/.." && pwd)"
+cc=/usr/bin/clang; [ -x "$cc" ] || cc=clang
+exec "$cc" -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
+SH
+chmod +x "$work/out/bin/cc"
+printf '%s %s %s\n' "$version" "$revision" "$sha" > "$work/out/version"
+rm -rf "$dest"
+mv "$work/out" "$dest"

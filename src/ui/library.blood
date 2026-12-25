@@ -1,0 +1,249 @@
+namespace clot.screens
+
+// Home: the instance played last on a large picture, then all of them as cards by their groups.
+
+const HERO_H: f32 = 264.0
+const SHELF_GAP: f32 = 22.0
+const CARD_GAP: f32 = 16.0
+const CARD_LEAST: f32 = 250.0
+/// The name and the facts under a picture.
+const CARD_WORDS: f32 = 50.0
+/// The longer side of a cover. One size serves the cards and the large picture.
+const COVER: f32 = 640.0
+
+enum ShelfKind {
+    Hero(u64)
+    Title
+    Head { at: u64, count: u64 }
+    /// Instances side by side. After the last one without a group stands the way to a new one.
+    Cards { list: Vec<u64>, add: bool }
+}
+
+/// One line of Home. The page draws it and asks for its pictures by the same numbers.
+struct Shelf { y: f32, h: f32, kind: ShelfKind }
+
+/// The instance on the large picture: the one played last.
+fn State.hero(s: State) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..s.instances.len() {
+        if best is .Some(b) && s.instances[i].last_played_ms <= s.instances[b].last_played_ms { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+fn State.library_w(s: State) -> f32 { s.dug(0.0).w - 24.0 - PAGE_BAR }
+
+fn card_columns(w: f32) -> u64 { std.num.max(1, ((w + CARD_GAP) / (CARD_LEAST + CARD_GAP)).to_u64()) }
+
+fn card_w(w: f32) -> f32 {
+    let n = card_columns(w).to_f32()
+    (w - CARD_GAP * (n - 1.0)) / n
+}
+
+fn State.shelves(s: State) -> Vec<Shelf> {
+    let w = s.library_w()
+    let columns = card_columns(w)
+    let card = card_w(w) * 9.0 / 16.0 + CARD_WORDS + SHELF_GAP
+    let out: Vec<Shelf> = []
+    let y: f32 = 0.0
+    if s.hero() is .Some(i) {
+        out.push(Shelf { y, h: HERO_H + SHELF_GAP, kind: .Hero(i) })
+        y += HERO_H + SHELF_GAP
+    }
+    out.push(Shelf { y, h: 40.0, kind: .Title })
+    y += 40.0
+    let list: Vec<u64> = []
+    let loose = true
+    for n in 0..=s.rows.len() {
+        let head = n == s.rows.len() || s.rows[n] is .Head { .. }
+        // A new list starts under a header, a new line when this one is full.
+        if (head && (loose || !list.is_empty())) || list.len() == columns {
+            let more = head && loose && list.len() < columns
+            out.push(Shelf { y, h: card, kind: .Cards { list: std.mem.take(mut list), add: more } })
+            y += card
+            if head && loose && !more {
+                out.push(Shelf { y, h: card, kind: .Cards { list: [], add: true } })
+                y += card
+            }
+        }
+        if n == s.rows.len() { break }
+        match s.rows[n] {
+            .One(i) => list.push(i)
+            .Head { at, count } => {
+                loose = false
+                out.push(Shelf { y, h: 48.0, kind: .Head { at, count } })
+                y += 48.0
+            }
+        }
+    }
+    out
+}
+
+/// The covers in sight and a little beyond, so a slow scroll finds them ready.
+fn State.library_pictures(s: State) -> (Vec<clot.Picture>, f32) {
+    let list: Vec<clot.Picture> = []
+    let view = s.dug(s.body_h()).h
+    for l in s.shelves() {
+        if l.y + l.h < s.page - 200.0 || l.y > s.page + view + 200.0 { continue }
+        match l.kind {
+            .Hero(i) => list.push(.Cover(s.instances[i].id.clone()))
+            .Cards { list: ones, .. } => { for i in ones { list.push(.Cover(s.instances[i].id.clone())) } }
+            .Title | .Head { .. } => {}
+        }
+    }
+    (list, COVER / s.scale)
+}
+
+// Drawing.
+
+fn library(s: State, p: Paint, mut v: ui.View<Msg>) {
+    let w = s.library_w()
+    v.col("in", ui.Box { h: .Fill, pad: pads(24.0, 0.0, 0.0, 0.0) }) { mut v =>
+        if s.instances.is_empty() { return welcome(s, p, w, mut v) }
+        // ponytail: draws every card, also the ones out of sight. Skip them when hundreds of instances lag.
+        page_box(s, p, s.dug(s.body_h()).h, mut v) { mut v =>
+            let lines = s.shelves()
+            for n in 0..lines.len() { home_line(s, p, lines[n], n, w, mut v) }
+        }
+    }
+}
+
+priv fn home_line(s: State, p: Paint, l: Shelf, n: u64, w: f32, mut v: ui.View<Msg>) {
+    match l.kind {
+        .Hero(i) => {
+            v.col("hero", ui.Box { h: .Fixed(l.h) }) { mut v => hero(s, p, s.instances[i], w, HERO_H, mut v) }
+        }
+        .Title => {
+            v.row("title", ui.Box { h: .Fixed(l.h), gap: 12.0 }) { mut v =>
+                bold(mut v, "t", both(s.lang, "All instances", "Wszystkie instancje"), 18.0, p.ink)
+                v.space()
+                text(mut v, "all", total(s.lang, s.instances.len(), s.played()), 14.0, p.dim)
+            }
+        }
+        .Head { at, count } => group_head(s, p, s.groups[at], count, w, l.h, mut v)
+        .Cards { list, add } => {
+            v.row("line$n", ui.Box { h: .Fixed(l.h), gap: CARD_GAP }) { mut v =>
+                for i in list { card(s, p, s.instances[i], card_w(w), mut v) }
+                if add { add_card(s, p, card_w(w), mut v) }
+            }
+        }
+    }
+}
+
+/// The newest screenshot of the instance over the whole place, else its version in large letters where `marked`.
+priv fn cover(s: State, p: Paint, i: clot.Instance, w: f32, h: f32, round: f32, marked: bool, mut v: ui.View<Msg>) -> bool {
+    let of = clot.Picture.Cover(i.id.clone())
+    let image = s.icon(of, COVER / s.scale)
+    let at = if image.is_none() { Option<u64>.None } else { s.icons.find_index(|c| c.image == image) }
+    let st = v.style(ui.Style { bg: .Some(p.panel), corners: .Rounded, radius: round, clip_children: true })
+    if at is .Some(n) {
+        let (pw, ph) = (s.icons[n].w.to_f32(), s.icons[n].h.to_f32())
+        let by = std.num.max(w / pw, h / ph)
+        let size = ui.Size { w: pw * by, h: ph * by }
+        // What sticks out is cut evenly on both sides.
+        if size.h > h {
+            v.row("cover", ui.Box { style: st, w: .Fixed(w), h: .Fixed(h), align: .Center }) { mut v => v.image("i", size, image) }
+        } else {
+            v.col("cover", ui.Box { style: st, w: .Fixed(w), h: .Fixed(h), align: .Center }) { mut v => v.image("i", size, image) }
+        }
+    } else {
+        v.col("cover", ui.Box { style: st, w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => if marked { bold(mut v, "version", i.version, 34.0, p.off) } }
+    }
+    v.decorative()
+    at is .Some(_)
+}
+
+/// The picture of an instance with its name and what to do with it.
+fn hero(s: State, p: Paint, i: clot.Instance, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let mine = if s.preparing() is .Some(id) { id == i.id } else { false }
+    let room = w - 48.0 - if mine { 440.0 } else if s.screen == .Home { 320.0 } else { 240.0 }
+    v.stack("in", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let pictured = cover(s, p, i, w, h, 20.0, false, mut v)
+        if pictured {
+            v.col("shade", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                let dark = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0, 0.0), to: ui.Color.from_rgb(0, 0.8), vertical: true }), corners: .Rounded, radius: 20.0 })
+                v.col("dark", ui.Box { h: .Fixed(h * 0.65), style: dark }) { mut _v => }
+            }
+            v.decorative()
+        }
+        // On a picture the gray buttons are dark in both themes, or they would sink into it.
+        let q = p.clone()
+        if pictured {
+            q.up = ui.Color.from_rgb(0x1a1a1a, 0.9)
+            q.hi = rgb(0x333333)
+            q.ink = rgb(0xffffff)
+        }
+        let ink_of = if pictured { rgb(0xffffff) } else { p.ink }
+        v.row("words", ui.Box { h: .Fill, align: .End, gap: 8.0, pad: pads(24.0, 0.0, 24.0, 22.0) }) { mut v =>
+            v.col("names", ui.Box { w: .Fixed(room) }) { mut v =>
+                title(mut v, i.name, room, ink_of)
+                name_box(mut v, "sub", facts(s, i), ONEST, 14.0, room, 20.0, if pictured { rgb(0xe4e4e4) } else { p.dim })
+            }
+            v.space()
+            if mine { preparing(s, q, ink_of, mut v) } else {
+                if s.screen == .Home { button(mut v, q, "mods", both(s.lang, "Add mods", "Dodaj mody"), 46.0, .Raised, .Finder(.For(i.id.clone()))) } else { sign(mut v, q, "folder", both(s.lang, "Open the folder", "Otwórz folder"), 46.0, .Raised, .Folder, .OpenFolder(i.id.clone())) }
+                play_button(s, p, i, mut v)
+            }
+        }
+    }
+}
+
+priv fn card(s: State, p: Paint, i: clot.Instance, w: f32, mut v: ui.View<Msg>) {
+    let high = w * 9.0 / 16.0
+    v.stack("i-${i.id}", ui.Box { w: .Fixed(w), h: .Fixed(high + CARD_WORDS) }) { mut v =>
+        let st = shape(mut v, p, v.scope_id().child("open"), ui.Color.clear(), ui.Color.clear(), .Rounded)
+        v.col("open", ui.Box { h: .Fill, style: st }) { mut v =>
+            v.on_click(.Show(i.id.clone()))
+            v.describe(0, "${i.name}, ${facts(s, i)}")
+            let _ = cover(s, p, i, w, high, 14.0, true, mut v)
+            v.spacer("a", .Fill, .Fixed(8.0))
+            name_box(mut v, "name", i.name, ONEST_BOLD, 14.0, w - 48.0, 20.0, p.ink)
+            name_box(mut v, "sub", facts(s, i), ONEST, 13.0, w - 48.0, 18.0, if s.is_live(i.id) { p.on } else { p.dim })
+        }
+        ring(mut v)
+        v.row("act", ui.Box { h: .Fill, align: .End, justify: .End, pad: pads(0.0, 0.0, 0.0, 4.0) }) { mut v => row_button(s, p, i, mut v) }
+    }
+}
+
+priv fn add_card(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let id = v.scope_id().child("add")
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.panel), border: .Some(if id == p.focus { p.ink } else { p.hi }), border_w: 2.0, corners: .Rounded, radius: 14.0, focus_for: id, transition: .Snap })
+    v.col("add", ui.Box { w: .Fixed(w), h: .Fixed(w * 9.0 / 16.0), style: st, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(.Go(.New))
+        v.describe(0, word(s.lang, .NewInstance))
+        glyph(mut v, "g", .Add, 22.0, p.dim)
+        text(mut v, "l", word(s.lang, .NewInstance), 14.0, p.dim)
+    }
+    ring(mut v)
+}
+
+/// The header of a group. A press folds it.
+priv fn group_head(s: State, p: Paint, g: clot.Group, count: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    v.row("g-${g.name}", ui.Box { h: .Fixed(h), align: .Center }) { mut v =>
+        let label = group_label(g.name)
+        let st = block(mut v, p, v.scope_id().child("fold"), p.bg, p.panel)
+        v.row("fold", ui.Box { style: st, w: .Hug, h: .Fixed(36.0), align: .Center, gap: 8.0, pad: pads(6.0, 0.0, 12.0, 0.0) }) { mut v =>
+            v.on_click(.Group(.Fold(g.name.clone())))
+            v.describe(if g.hidden { 0 } else { ui.EXPANDED }, group_said(s.lang, label, count, g.hidden))
+            glyph(mut v, "g", if g.hidden { .Next } else { .Down }, 16.0, p.dim)
+            name_box(mut v, "l", label, ONEST_BOLD, 16.0, std.num.min(name_width(mut v, label, ONEST_BOLD, 16.0) + 1.0, w - 120.0), 22.0, p.ink)
+            text(mut v, "n", "$count", 14.0, p.dim)
+        }
+        ring(mut v)
+    }
+}
+
+/// Loading, a failed load and the empty first start.
+priv fn welcome(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    v.col("empty", ui.Box { w: .Fixed(std.num.min(w, 520.0)), h: .Fill, justify: .Center, pad: pads(0.0, 0.0, 0.0, TOP_H) }) { mut v =>
+        title(mut v, word(s.lang, s.head()), std.num.min(w, 520.0), p.ink)
+        if s.load == .Ready { para(mut v, "sub", word(s.lang, .WelcomeText), 14.0, p.dim, std.num.min(w, 520.0)) }
+        v.spacer("b", .Fill, .Fixed(20.0))
+        match s.load {
+            .Loading => {}
+            .Ready => push_button(mut v, p, "new", word(s.lang, .NewInstance), 46.0, .Main, .Add, .Go(.New))
+            .Failed => button(mut v, p, "retry", word(s.lang, .Retry), 46.0, .Main, .Retry)
+        }
+    }
+}

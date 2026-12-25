@@ -1,0 +1,219 @@
+namespace clot.library
+
+/// One member of a JSON object. Editing members keeps their order and whatever Clot does not know.
+priv struct Field {
+    key: str
+    value: std.json.Value
+}
+
+priv fn fields(v: std.json.Value) -> Vec<Field> {
+    let out: Vec<Field> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(Field { key: keys.get(i).clone(), value: values.get(i).clone() }) }
+    }
+    out
+}
+
+priv fn object(all: Vec<Field>) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    for f in all {
+        keys.push(f.key.clone())
+        values.push(f.value.clone())
+    }
+    .Object { keys, values }
+}
+
+priv fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+priv fn list(all: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for v in all { items.push(v.clone()) }
+    .List { items }
+}
+
+priv fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn field(all: Vec<Field>, key: str) -> std.json.Value {
+    for f in all { if f.key == key { return f.value.clone() } }
+    .Null
+}
+
+priv fn text_of(all: Vec<Field>, key: str) -> str { field(all, key).as_str() ?? "" }
+
+priv fn flag(all: Vec<Field>, key: str) -> bool { field(all, key).as_bool() ?? false }
+
+priv fn put(mut all: Vec<Field>, key: str, value: std.json.Value) {
+    match all.find_index(|f| f.key == key) {
+        .Some(i) => { all[i].value = value.clone() }
+        .None => all.push(Field { key: key.clone(), value: value.clone() })
+    }
+}
+
+priv fn drop_field(mut all: Vec<Field>, key: str) { all.retain(|f| f.key != key) }
+
+/// Indented, as Prism writes its files.
+priv fn save(path: str, v: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    clot.store.write(path, "${std.json.encode_pretty(v)}\n")?
+}
+
+/// Parses a file. Before an edit, one with half a surrogate pair is refused: a parsed text cannot
+/// hold it, so saving would lose it.
+priv fn json_of(raw: Vec<u8>, path: str, edit: bool) -> std.json.Value fails { clot.Fault } {
+    try {
+        if edit { let _ = std.json.Doc.parse_bytes_with(raw, std.json.ParseOptions { surrogates: .Reject })? }
+        std.json.Value.parse_bytes(raw)?
+    } catch { std.json.Bad { .. } => fail bad("$path is not JSON") }
+}
+
+priv fn group_path(dirs: clot.Dirs) -> str { "${dirs.data}/instgroups.json" }
+
+/// The whole file. Only an absent one is an empty one.
+priv fn group_file(path: str, edit: bool) -> Vec<Field> needs { std.sys.Fs } fails { clot.Fault } {
+    let raw = clot.store.read(path, clot.store.TEXT_MAX) catch {
+        f => {
+            if f.kind != .Missing { fail f }
+            return [Field { key: "formatVersion", value: text("1") }, Field { key: "groups", value: object([]) }]
+        }
+    }
+    let top = fields(json_of(raw, path, edit)?)
+    // Prism writes the version as text and reads a number too.
+    let version = field(top, "formatVersion")
+    if !(version.as_str() is .Some(s) && s == "1") && !(version.as_u64() is .Some(1)) { fail bad("$path has an unknown format") }
+    if !field(top, "groups").is_object() { fail bad("$path has no groups") }
+    top
+}
+
+/// The groups in the order of the file. The one with the empty name is there only while the
+/// instances without a group are hidden, and names none of them.
+pub fn groups(dirs: clot.Dirs) -> Vec<clot.Group> needs { std.sys.Fs } fails { clot.Fault } { listed(group_file(group_path(dirs), false)?) }
+
+priv fn listed(top: Vec<Field>) -> Vec<clot.Group> {
+    let out: Vec<clot.Group> = []
+    let taken: Set<str> = Set.new()
+    let all = fields(field(top, "groups"))
+    // Backwards, because the last group that names an instance has it.
+    for i in 0..all.len() {
+        let g = all[all.len() - 1 - i]
+        let inner = fields(g.value)
+        if g.key.is_empty() || !field(inner, "instances").is_array() { continue }
+        let ids: Vec<str> = []
+        for v in items(field(inner, "instances")) {
+            if v.as_str() is .Some(id) && !taken.contains(id) {
+                taken.insert(id.clone())
+                ids.push(id)
+            }
+        }
+        out.push(clot.Group { name: g.key.clone(), hidden: flag(inner, "hidden"), ids })
+    }
+    if flag(fields(field(top, "ungrouped")), "hidden") { out.push(clot.Group { name: "", hidden: true, ids: [] }) }
+    out.reverse()
+    out
+}
+
+priv fn group_of(all: Vec<clot.Group>, id: str) -> str {
+    for g in all { if g.ids.any(|x| x == id) { return g.name.clone() } }
+    ""
+}
+
+priv fn save_groups(dirs: clot.Dirs, top: Vec<Field>, all: Vec<Field>) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let old = object(top)
+    let now = top.clone()
+    put(mut now, "groups", object(all))
+    if object(now) != old { save(group_path(dirs), object(now))? }
+}
+
+/// Moves an instance to the group `name`, made when it is new. "" takes it out of its group. A
+/// group that loses its last instance goes, as in Prism.
+pub fn set_group(dirs: clot.Dirs, id: str, name: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let _ = home(dirs, id)?
+    join(dirs, [(id.clone(), if name.trim().is_empty() { "" } else { title(name)? })])?
+}
+
+/// Puts each instance (first) into its group (second).
+priv fn join(dirs: clot.Dirs, moves: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    if moves.is_empty() { return }
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let top = group_file(group_path(dirs), true)?
+    let all = fields(field(top, "groups"))
+    for m in moves {
+        let kept: Vec<Field> = []
+        let done = m.1.is_empty()
+        for g in all {
+            let inner = fields(g.value)
+            let old = items(field(inner, "instances"))
+            let here = g.key == m.1 && !done
+            let ids = old.filter(|v| here || !(v.as_str() is .Some(id) && id == m.0))
+            if here {
+                done = true
+                if !ids.any(|v| v.as_str() is .Some(id) && id == m.0) { ids.push(text(m.0)) }
+            }
+            if ids.is_empty() && !old.is_empty() { continue }
+            if ids.len() == old.len() {
+                kept.push(g.clone())
+                continue
+            }
+            put(mut inner, "instances", list(ids))
+            kept.push(Field { key: g.key.clone(), value: object(inner) })
+        }
+        if !done {
+            let inner: Vec<Field> = [Field { key: "hidden", value: .Bool { value: false } }, Field { key: "icon", value: text("") }, Field { key: "instances", value: list([text(m.0)]) }]
+            kept.push(Field { key: m.1.clone(), value: object(inner) })
+        }
+        all = kept
+    }
+    save_groups(dirs, top, all)?
+}
+
+/// Folds or unfolds a group. "" stands for the instances without one.
+pub fn hide_group(dirs: clot.Dirs, name: str, hidden: bool) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let top = group_file(group_path(dirs), true)?
+    let all = fields(field(top, "groups"))
+    if name.is_empty() {
+        let inner = fields(field(top, "ungrouped"))
+        if flag(inner, "hidden") == hidden { return }
+        // Prism has the object only while they are hidden.
+        if hidden { put(mut inner, "hidden", .Bool { value: true }) } else { drop_field(mut inner, "hidden") }
+        if inner.is_empty() { drop_field(mut top, "ungrouped") } else { put(mut top, "ungrouped", object(inner)) }
+        save(group_path(dirs), object(top))?
+        return
+    }
+    let .Some(i) = all.find_index(|g| g.key == name) else { fail missing("group $name") }
+    let inner = fields(all[i].value)
+    if flag(inner, "hidden") == hidden { return }
+    put(mut inner, "hidden", .Bool { value: hidden })
+    all[i].value = object(inner)
+    save_groups(dirs, top, all)?
+}
+
+/// Gives a group another name. When that name is taken, the two become one, folded when either was.
+pub fn rename_group(dirs: clot.Dirs, from: str, to: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let name = title(to)?
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let top = group_file(group_path(dirs), true)?
+    let all = fields(field(top, "groups"))
+    let .Some(i) = all.find_index(|g| g.key == from && !from.is_empty()) else { fail missing("group $from") }
+    if name == from { return }
+    match all.find_index(|g| g.key == name) {
+        .None => { all[i].key = name }
+        .Some(j) => {
+            let gone = fields(all[i].value)
+            let inner = fields(all[j].value)
+            let ids = items(field(inner, "instances"))
+            for v in items(field(gone, "instances")) { if !ids.any(|x| x == v) { ids.push(v.clone()) } }
+            put(mut inner, "instances", list(ids))
+            if flag(gone, "hidden") { put(mut inner, "hidden", .Bool { value: true }) }
+            all[j].value = object(inner)
+            let _ = all.remove(i) catch { std.NotFound => fail missing("group $from") }
+        }
+    }
+    save_groups(dirs, top, all)?
+}

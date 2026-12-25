@@ -1,0 +1,90 @@
+namespace clot.flame
+
+/// One file a pack names. The manifest holds only numbers; what they mean, the site says.
+@derive(Eq, Show)
+priv struct Entry { project: u64, file: u64, required: bool }
+
+/// What `manifest.json` says, checked.
+@derive(Eq, Show)
+priv struct Manifest {
+    name: str
+    version: str
+    game: str
+    loader: Option<clot.Loader>
+    loader_version: str
+    /// Where the files of the archive itself lie, a safe path.
+    overrides: str
+    files: Vec<Entry>
+}
+
+priv fn refused(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }
+
+priv fn bad(detail: str) -> clot.Fault { clot.Fault { kind: .BadData, detail: detail.clone() } }
+
+priv fn text(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+priv fn count(n: std.json.DocNode, key: str) -> u64 { if n.get(key) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
+
+priv fn flag(n: std.json.DocNode, key: str, other: bool) -> bool { if n.get(key) is .Some(v) { v.as_bool() ?? other } else { other } }
+
+priv fn manifest_of(raw: [u8]) -> Manifest needs { std.sys.Random } fails { clot.Fault } {
+    let doc = try { std.json.Doc.parse_bytes(raw)? } catch { std.json.Bad { .. } => fail bad("manifest.json is not JSON") }
+    let top = doc.root()
+    if text(top, "manifestType") != "minecraftModpack" || count(top, "manifestVersion") != 1 { fail bad("the pack has an unknown format") }
+    let .Some(game) = top.get("minecraft") else { fail bad("the pack names no Minecraft version") }
+    // Prism knows packs with a dot too many here.
+    let number = text(game, "version")
+    while number.ends_with(".") { number = number[0..number.len() - 1].clone() }
+    let folder = text(top, "overrides")
+    let out = Manifest {
+        name: clot.mrpack.line(text(top, "name")), version: clot.mrpack.line(text(top, "version")), game: clot.mrpack.number_of(number, "minecraft")?,
+        loader: .None, loader_version: "", overrides: clot.store.safe_path(if folder.is_empty() { "overrides" } else { folder })?, files: [],
+    }
+    if game.get("modLoaders") is .Some(list) {
+        let best = ""
+        let main = false
+        let it = list.elems()
+        while !main && it.next(list) is .Some(l) {
+            main = flag(l, "primary", false)
+            if main || best.is_empty() { best = text(l, "id") }
+        }
+        if !best.is_empty() {
+            let (loader, version) = loader_of(best, out.game)?
+            out.loader = .Some(loader)
+            out.loader_version = version
+        }
+    }
+
+    let .Some(files) = top.get("files") else { fail bad("the pack has no list of files") }
+    if !files.is_array() { fail bad("the pack has no list of files") }
+    let seen = numbers<bool>()?
+    let each = files.elems()
+    while each.next(files) is .Some(f) {
+        let e = Entry { project: count(f, "projectID"), file: count(f, "fileID"), required: flag(f, "required", true) }
+        if e.project == 0 || e.file == 0 { fail bad("the pack names a file without its numbers") }
+        if seen.contains(e.file) { continue }
+        if out.files.len() == clot.mrpack.FILES { fail refused("the pack has more than ${clot.mrpack.FILES} files") }
+        seen.insert(e.file, true)
+        out.files.push(e)
+    }
+    out
+}
+
+/// `forge-47.2.0` in its two parts.
+priv fn loader_of(id: str, game: str) -> (clot.Loader, str) fails { clot.Fault } {
+    let known: Vec<(str, clot.Loader)> = [("neoforge-", .NeoForge), ("forge-", .Forge), ("fabric-", .Fabric), ("quilt-", .Quilt)]
+    for (start, loader) in known {
+        if !id.starts_with(start) { continue }
+        let version = id[start.len()..id.len()].clone()
+        // The first versions of NeoForge name the game as well.
+        if loader == .NeoForge && version.starts_with("$game-") { version = version[game.len() + 1..version.len()].clone() }
+        if version == "recommended" || version == "latest" { fail refused("the pack names no exact version of its mod loader") }
+        return (loader, clot.mrpack.number_of(version, start[0..start.len() - 1])?)
+    }
+    fail refused("the pack needs ${clot.mrpack.line(id)}, which Clot does not know")
+}
+
+/// The numbers come from outside.
+priv fn numbers<V>() -> std.SecureMap<u64, V> needs { std.sys.Random } fails { clot.Fault } {
+    std.SecureMap.new<u64, V>() catch { e => fail clot.Fault { kind: .Disk, detail: "no random numbers: ${e.kind}" } }
+}

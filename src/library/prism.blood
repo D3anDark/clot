@@ -1,0 +1,113 @@
+namespace clot.library
+
+/// The data directories of Prism, and of PolyMC and MultiMC that Prism itself imports from.
+pub fn prism_homes() -> Vec<str> needs { std.sys.Fs } fails { clot.Fault } {
+    let env = environ()?
+    homes_in(env_var(env, "HOME"), data_home(env)?)
+}
+
+/// `accounts.json` lies in the same places. Nothing here opens it.
+priv fn homes_in(user: str, data: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for dir in ["$user/.var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher", "$data/PrismLauncher", "$data/PolyMC", "$data/multimc"] {
+        if !out.any(|d| d == dir) && CONFIGS.any(|name: str| std.sys.Fs.exists("$dir/$name") ?? false) { out.push(dir.clone()) }
+    }
+    out
+}
+
+/// In the order Prism looks for them.
+priv const CONFIGS: [str; 3] = ["prismlauncher.cfg", "polymc.cfg", "multimc.cfg"]
+
+/// Where the launcher keeps its instances. Its settings hold secrets, so nothing but this one key is
+/// looked up, and no fault carries their text.
+// ponytail: Prism 12 can have further directories (AdditionalInstanceDirs), read them when asked for.
+priv fn instance_dir(home: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    if !home.starts_with("/") { fail refused("not an absolute path: $home") }
+    for name in CONFIGS {
+        let raw = clot.store.read("$home/$name", clot.store.TEXT_MAX) catch { f => { if f.kind != .Missing { fail f }; continue } }
+        let set = clot.ini.value_of(clot.ini.ini_of(raw), raw, "InstanceDir") ?? ""
+        if set.contains("\0") { fail bad("$home/$name has a bad instance directory") }
+        return if set.is_empty() { "$home/instances" } else if set.starts_with("/") { set } else { "$home/$set" }
+    }
+    fail missing("the settings of the launcher in $home")
+}
+
+/// The instances of another launcher, by name. An unreadable one is left out.
+pub fn prism_instances(home: str) -> Vec<clot.Instance> needs { std.sys.Fs } fails { clot.Fault } {
+    let root = instance_dir(home)?
+    let found: Vec<clot.Instance> = []
+    for e in std.sys.Fs.list(root) catch { e => fail disk(e, root) } {
+        // Prism prepares new instances in hidden directories.
+        if e.name.starts_with(".") { continue }
+        found.push(instance_at("$root/${e.name}", e.name) catch { clot.Fault { .. } => continue })
+    }
+    found.sort_by { a, b => a.name.lower().cmp(b.name.lower()).then(a.id.cmp(b.id)) }
+    found
+}
+
+/// What `clot.store.instance` reads, for a directory anywhere. Prism knows no biome or materials.
+priv fn instance_at(dir: str, id: str) -> clot.Instance needs { std.sys.Fs } fails { clot.Fault } {
+    let raw = clot.store.read("$dir/instance.cfg", clot.store.TEXT_MAX)?
+    let cfg = clot.ini.ini_of(raw)
+    let kind = clot.ini.value_of(cfg, raw, "InstanceType") ?? ""
+    if !kind.is_empty() && kind != "OneSix" { fail bad("$dir/instance.cfg has the type $kind") }
+    let version = ""
+    for part in pack("$dir/mmc-pack.json", false)?.parts {
+        if text_of(part, "uid") == GAME {
+            version = text_of(part, "version")
+            break
+        }
+    }
+    if version.is_empty() { fail bad("$dir/mmc-pack.json names no Minecraft version") }
+    clot.Instance {
+        id: id.clone(),
+        name: clot.ini.value_of(cfg, raw, "name") ?? "Unnamed Instance",
+        version,
+        biome: .Forest,
+        seed: 0,
+        mods: [],
+        played_s: clot.ini.count_of(cfg, raw, "totalTimePlayed"),
+        last_played_ms: clot.ini.count_of(cfg, raw, "lastLaunchTime"),
+    }
+}
+
+/// Copies instances of another launcher with their groups, all of them or none, and returns the new
+/// ids. Nothing is written to the other launcher's files.
+pub fn import(dirs: clot.Dirs, home: str, ids: Vec<str>, job: clot.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } { import_from(dirs, home, ids, job, "/proc")? }
+
+priv fn import_from(dirs: clot.Dirs, home: str, ids: Vec<str>, job: clot.Job, proc: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let root = instance_dir(home)?
+    let known = their_groups(home, root)?
+    let sources: Vec<Source> = []
+    for id in ids {
+        if !plain(id) { fail refused("not an instance id: $id") }
+        let dir = "$root/$id"
+        let _ = instance_at(dir, id)?
+        if busy(dir, proc) { fail clot.Fault { kind: .Busy, detail: id.clone() } }
+        sources.push(Source { cfg: clot.store.read("$dir/instance.cfg", clot.store.TEXT_MAX)?, base: base_id(id), group: group_of(known, id), pack: "", dir })
+    }
+    place(dirs, sources, job)?
+}
+
+/// Older versions keep the file beside the instances. Prism goes on without a damaged one.
+priv fn their_groups(home: str, root: str) -> Vec<clot.Group> needs { std.sys.Fs } fails { clot.Fault } {
+    let path = if there("$home/instgroups.json")? { "$home/instgroups.json" } else { "$root/instgroups.json" }
+    listed(group_file(path, false) catch { f => { if f.kind != .BadData { fail f }; [] } })
+}
+
+/// Whether a Java process works in this instance. Prism leaves no other trace of a running game.
+pub fn busy(dir: str, proc: str) -> bool needs { std.sys.Fs } {
+    let games: Vec<std.sys.FileId> = []
+    // By file, because a sandbox may know the same directory under another path.
+    for sub in ["", "/minecraft", "/.minecraft"] { if file_at("$dir$sub") is .Some(f) { games.push(f) } }
+    for e in std.sys.Fs.list(proc) catch { std.sys.IoError { .. } => return false } {
+        if !std.text.is_ascii_digit(e.name.byte(0)) { continue }
+        let name = std.sys.Fs.read("$proc/${e.name}/comm") catch { std.sys.IoError { .. } => continue }
+        if std.text.from_utf8_lossy(name).starts_with("java") && file_at("$proc/${e.name}/cwd") is .Some(f) && games.any(|g| g == f) { return true }
+    }
+    false
+}
+
+priv fn file_at(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return Option.None }).file_id()
+}

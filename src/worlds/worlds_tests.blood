@@ -1,0 +1,449 @@
+namespace clot.worlds
+
+// The cases of WorldSaveParse_test, GZip_test, ResourcePackParse_test, DataPackParse_test,
+// TexturePackParse_test and ShaderPackParse_test of Prism Launcher (GPL-3.0-only) are kept here;
+// their small sample files are rebuilt from the same names and texts. The rest is Clot's own.
+
+priv const HOST: str = "world.example:25565"
+
+priv struct Made {
+    tmp: std.r#test.TempDir
+    dirs: clot.Dirs
+    root: str
+}
+
+priv fn made() -> Made needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, clot.Fault } {
+    let tmp = std.r#test.TempDir.with_prefix("clot-worlds")?
+    errdefer std.r#test.TempDir.close_quiet(move tmp)
+    let data = "${tmp.path()}/data"
+    clot.store.write("$data/instances/mill/instance.cfg", "name=Mill\n")?
+    std.sys.Fs.make_dir_all("$data/instances/mill/minecraft")?
+    Made { tmp: move tmp, dirs: clot.Dirs { data: data.clone(), share: "" }, root: "$data/instances/mill/minecraft" }
+}
+
+priv fn tag_of(kind: u8, name: str, value: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_head(mut b, kind, name)
+    b.push_bytes(value)
+    b.into_vec()
+}
+
+priv fn text_of(name: str, value: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_text(mut b, name, value)
+    b.into_vec()
+}
+
+priv fn long_of(name: str, value: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(value)
+    tag_of(4, name, b)
+}
+
+/// The parts, then the end of the compound.
+priv fn closed(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for p in parts { b.push_bytes(p) }
+    b.push_byte(0)
+    b.into_vec()
+}
+
+priv fn file_of(parts: Vec<Vec<u8>>) -> Vec<u8> { tag_of(10, "", closed(parts)) }
+
+priv fn level_of(parts: Vec<Vec<u8>>) -> Vec<u8> { std.compress.gzip.compress(file_of([tag_of(10, "Data", closed(parts))])) }
+
+priv fn list_of(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(10)
+    b.push_u32_be(items.len().to_u32())
+    for i in items { b.push_bytes(i) }
+    tag_of(9, "servers", b)
+}
+
+priv fn fault_of(r: std.Result<(), clot.Fault>) -> str {
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => std.text.replace("${e.kind}", "FaultKind.", "")
+    }
+}
+
+priv fn reads(raw: [u8]) -> str { fault_of(try { let _ = nbt_root(raw)? }) }
+
+/// One tag of every type, with text that is not valid modified UTF-8 and empty lists of odd types.
+priv fn every() -> Vec<Vec<u8>> {
+    [
+        tag_of(1, "b", [0xff]),
+        tag_of(2, "s", [0xff, 0xfe]),
+        tag_of(3, "i", [0, 0, 1, 0]),
+        tag_of(4, "l", [0, 0, 0, 0, 0, 0, 0, 7]),
+        tag_of(5, "f", [1, 2, 3, 4]),
+        tag_of(6, "d", [1, 2, 3, 4, 5, 6, 7, 8]),
+        tag_of(7, "ba", [0, 0, 0, 3, 9, 8, 7]),
+        [8, 0, 2, 'n', 0xff, 0, 3, 'a', 0xff, 'b'],
+        tag_of(9, "none", [0, 0, 0, 0, 0]),
+        tag_of(9, "shorts", [2, 0, 0, 0, 2, 0, 1, 0, 2]),
+        tag_of(9, "lists", [9, 0, 0, 0, 2, 8, 0, 0, 0, 1, 0, 1, 'x', 0, 0, 0, 0, 0]),
+        tag_of(9, "maps", [10, 0, 0, 0, 2, 1, 0, 0, 5, 0, 0]),
+        tag_of(10, "c", closed([tag_of(3, "", [0, 0, 0, 1])])),
+        tag_of(11, "ia", [0, 0, 0, 1, 1, 2, 3, 4]),
+        tag_of(12, "la", [0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8]),
+    ]
+}
+
+priv fn int_at(raw: [u8], name: str) -> i64 fails { clot.Fault } { int_in(raw, nbt_root(raw)?.body, name)? ?? -99 }
+
+test "every type of tag is read" {
+    let raw = file_of(every())
+    let root = nbt_root(raw)?
+    assert root.end == raw.len()
+    assert int_at(raw, "b")? == -1
+    assert int_at(raw, "s")? == -2
+    assert int_at(raw, "i")? == 256
+    assert int_at(raw, "l")? == 7
+    assert int_at(raw, "f")? == -99
+    assert int_at(raw, "none")? == -99
+    let seen: Vec<u8> = []
+    let at = root.body
+    while next_tag(raw, at, 0)? is .Some(t) {
+        seen.push(t.kind)
+        if t.kind == 8 { assert tag_text(raw, t) == .Some("a\u{fffd}b") }
+        at = t.end
+    }
+    assert seen == [1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 10, 11, 12]
+}
+
+test "a damaged file is refused and never a trap" {
+    let raw = file_of(every())
+    for n in 0..raw.len() { assert reads(raw[0..n]) == "BadData" }
+    let other = raw.clone()
+    let refusals = 0u64
+    for i in 0..raw.len() {
+        for x in [0u8, 1, 9, 10, 127, 128, 255] {
+            other[i] = x
+            if reads(other) == "BadData" { refusals += 1 }
+        }
+        other[i] = raw[i]
+    }
+    assert refusals > 100
+}
+
+test "counts and depth are checked before anything is done for them" {
+    // Bytes, texts, lists, compounds, end tags and longs that the file does not hold.
+    for kind in [1u8, 8, 9, 10, 0, 12] { assert reads(file_of([tag_of(9, "x", [kind, 0x7f, 0xff, 0xff, 0xff, 0])])) == "BadData" }
+    for kind in [7u8, 11, 12] {
+        assert reads(file_of([tag_of(kind, "x", [0x7f, 0xff, 0xff, 0xff])])) == "BadData"
+        assert reads(file_of([tag_of(kind, "x", [0xff, 0xff, 0xff, 0xff])])) == "BadData"
+    }
+    let deep = closed([])
+    for _ in 0..62 { deep = closed([tag_of(10, "", deep)]) }
+    assert reads(file_of([tag_of(10, "", deep)])) == "ok"
+    assert reads(file_of([tag_of(10, "", closed([tag_of(10, "", deep)]))])) == "BadData"
+    let lists: Vec<u8> = []
+    for _ in 0..100_000 { lists.push_bytes([9u8, 0, 0, 0, 1]) }
+    assert reads(file_of([tag_of(9, "x", lists)])) == "BadData"
+}
+
+test "text goes to modified UTF-8 and back" {
+    for s in ["", "World", "Świat", "a\0b", "鉱山", "end \u{1f33e}", "\u{10ffff}\u{ffff}"] {
+        let raw = text_of("n", s)
+        let .Some(t) = next_tag(raw, 0, 0)? else { fail clot.Fault { kind: .Missing, detail: "" } }
+        assert t.end == raw.len()
+        assert tag_text(raw, t) == .Some(s.clone())
+    }
+    assert text_of("", "\0\u{1f33e}") == [8, 0, 0, 0, 8, 0xc0, 0x80, 0xed, 0xa0, 0xbc, 0xed, 0xbc, 0xbe]
+}
+
+// GZip_test: buffers of Fibonacci lengths come back unchanged.
+test "gzip is unpacked up to the limit" {
+    let a = 0u64
+    let b = 1u64
+    let seed = 7u64
+    while a < 1_000_000 {
+        let data: Vec<u8> = []
+        for _ in 0..a {
+            seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+            data.push((seed >> 16 & 0xff).to_u8())
+        }
+        assert unpacked(std.compress.gzip.compress(data))? == data
+        let next = a + b
+        a = b
+        b = next
+    }
+    assert unpacked([10, 0, 0, 0])? == [10, 0, 0, 0]
+    let most = Vec.filled<u8>(NBT_MAX, 0)
+    assert unpacked(std.compress.gzip.compress(most))?.len() == NBT_MAX
+    most.push(0)
+    let bomb = std.compress.gzip.compress(most)
+    assert bomb.len() < 100_000
+    assert fault_of(try { let _ = unpacked(move bomb)? }) == "BadData"
+    assert fault_of(try { let _ = unpacked([0x1f, 0x8b, 8])? }) == "BadData"
+}
+
+test "worlds show what level.dat says" {
+    provide { std.sys.Host } {
+        let m = made()?
+        defer std.r#test.TempDir.close_quiet(move m.tmp)
+        assert worlds(m.dirs, "mill")?.is_empty()
+        let saves = "${m.root}/saves"
+        let version = tag_of(10, "Version", closed([text_of("Name", "1.20.1"), tag_of(3, "Id", [0, 0, 13, 0x89])]))
+        let old = level_of([text_of("LevelName", "\u{a7}6Old \u{a7}lMill\n"), version.clone(), tag_of(3, "GameType", [0, 0, 0, 1]), tag_of(1, "hardcore", [0]), long_of("LastPlayed", 1_700_000_000_000)])
+        clot.store.write("$saves/a/level.dat", old)?
+        clot.store.write("$saves/a/region/r.0.0.mca", Vec.filled<u8>(1000, 1))?
+        // The layout since 26.1, as minecraft.wiki describes it.
+        let rules = tag_of(10, "difficulty_settings", closed([text_of("difficulty", "hard"), tag_of(1, "hardcore", [1]), tag_of(1, "locked", [0])]))
+        clot.store.write("$saves/b/level.dat", level_of([text_of("LevelName", "New"), rules, tag_of(3, "GameType", [0, 0, 0, 0]), long_of("LastPlayed", 1_800_000_000_000)]))?
+        // Hardcore of a version before 26.1.
+        clot.store.write("$saves/c/level.dat", level_of([tag_of(1, "hardcore", [1]), long_of("LastPlayed", 1_600_000_000_000)]))?
+        // A crash while saving: the copy the game keeps is read.
+        clot.store.write("$saves/d/level.dat", old[0..40])?
+        clot.store.write("$saves/d/level.dat_old", old)?
+        std.sys.Fs.make_dir_all("$saves/no world")?
+        clot.store.write("$saves/level.dat", old)?
+        let all = worlds(m.dirs, "mill")?
+        assert all.map { w => w.dir.clone() } == ["b", "a", "d", "c"] || all.map { w => w.dir.clone() } == ["b", "d", "a", "c"]
+        assert all[0].name == "New" && all[0].version == "" && all[0].mode == .Hardcore
+        assert all[3].name == "c" && all[3].mode == .Hardcore
+        let .Some(a) = all.find(|w| w.dir == "a") else { fail clot.Fault { kind: .Missing, detail: "" } }
+        assert a == clot.World { dir: "a", name: "Old Mill", version: "1.20.1", mode: .Creative, last_played_ms: 1_700_000_000_000, size: 1000 + old.len() }
+        let .Some(d) = all.find(|w| w.dir == "d") else { fail clot.Fault { kind: .Missing, detail: "" } }
+        assert d.name == "Old Mill" && d.mode == .Creative
+    }
+}
+
+// WorldSaveParse_test: its level.dat files are empty, and the worlds are found all the same.
+test "a world that cannot be read is listed" {
+    provide { std.sys.Host } {
+        let m = made()?
+        defer std.r#test.TempDir.close_quiet(move m.tmp)
+        let saves = "${m.root}/saves"
+        for w in ["world_1", "world_2", "world_3", "world_4"] { clot.store.write("$saves/$w/level.dat", "")? }
+        std.sys.Fs.make_dir_all("$saves/odd/level.dat")?
+        clot.store.write("$saves/list/level.dat", file_of([text_of("Data", "x")]))?
+        clot.store.write("$saves/bare/level.dat", file_of([tag_of(10, "Data", closed([]))]))?
+        std.sys.Fs.symlink("nowhere", "$saves/dangling")?
+        std.sys.Fs.symlink("world_1", "$saves/linked")?
+        std.sys.Fs.symlink("..", "$saves/world_2/up")?
+        let all = worlds(m.dirs, "mill")?
+        let dirs = all.map { w => w.dir.clone() }
+        dirs.sort()
+        assert dirs == ["bare", "linked", "list", "odd", "world_1", "world_2", "world_3", "world_4"]
+        for w in all {
+            assert w.name == w.dir && w.version == "" && w.mode == .Survival && w.last_played_ms > 0
+            assert w.size == if w.dir == "list" || w.dir == "bare" { (try std.sys.Fs.lstat("$saves/${w.dir}/level.dat"))?.len } else { 0 }
+        }
+    }
+}
+
+test "the size stops at its limits" {
+    provide { std.sys.Host } {
+        let m = made()?
+        defer std.r#test.TempDir.close_quiet(move m.tmp)
+        for i in 0..5 { clot.store.write("${m.root}/w/$i", "ab")? }
+        let left = 3u64
+        assert size_of("${m.root}/w", 0, mut left) == 6
+        assert left == 0
+        let deep = "${m.root}/d"
+        for _ in 0..40 { deep.push("/d") }
+        clot.store.write("$deep/f", "ab")?
+        left = 100
+        assert size_of("${m.root}/d", 0, mut left) == 0
+        assert left == 100 - SIZE_DEPTH
+    }
+}
+
+priv fn put_servers(m: Made, parts: Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } { clot.store.write("${m.root}/servers.dat", file_of(parts))? }
+
+test "servers keep what the game knows about them" {
+    provide { std.sys.Host } {
+        let m = made()?
+        defer std.r#test.TempDir.close_quiet(move m.tmp)
+        assert servers(m.dirs, "mill")?.is_empty()
+        let kept: Vec<Vec<u8>> = [text_of("icon", "aWNvbg=="), tag_of(1, "acceptTextures", [1]), tag_of(3, "acceptedCodeOfConduct", [1, 2, 3, 4])]
+        kept.append_move(every())
+        let one: Vec<Vec<u8>> = [text_of("ip", HOST)]
+        one.append_move(kept.clone())
+        one.push(text_of("name", "One"))
+        let two = closed([text_of("name", "Two"), text_of("ip", "two.example"), tag_of(1, "hidden", [0])])
+        let ghost = closed([text_of("name", "Minecraft Server"), text_of("ip", "ghost.example"), tag_of(1, "hidden", [1])])
+        put_servers(m, [text_of("before", "x"), list_of([closed(one), ghost.clone(), two]), tag_of(10, "after", closed(every()))])?
+        let list = servers(m.dirs, "mill")?
+        assert list == [clot.Server { name: "One", address: HOST }, clot.Server { name: "Two", address: "two.example" }]
+        // One is renamed, Two moves to another address, and a new one goes first.
+        save_servers(m.dirs, "mill", [clot.Server { name: "Three", address: "[::1]:25565" }, clot.Server { name: "Two", address: "new.example" }, clot.Server { name: "Uno", address: HOST }])?
+        let uno = kept.clone()
+        uno.insert(0, text_of("ip", HOST))?
+        uno.push(text_of("name", "Uno"))
+        let want = file_of([
+            text_of("before", "x"),
+            tag_of(10, "after", closed(every())),
+            list_of([
+                closed([text_of("name", "Three"), text_of("ip", "[::1]:25565")]),
+                closed([text_of("name", "Two"), tag_of(1, "hidden", [0]), text_of("ip", "new.example")]),
+                closed(uno),
+                ghost,
+            ]),
+        ])
+        assert std.sys.Fs.read("${m.root}/servers.dat")? == want
+        save_servers(m.dirs, "mill", servers(m.dirs, "mill")?)?
+        assert servers(m.dirs, "mill")?.len() == 3
+        save_servers(m.dirs, "mill", [])?
+        assert servers(m.dirs, "mill")?.is_empty()
+    }
+}
+
+test "two servers with one address keep their own pictures" {
+    provide { std.sys.Host } {
+        let m = made()?
+        defer std.r#test.TempDir.close_quiet(move m.tmp)
+        let a = closed([text_of("name", "A"), text_of("ip", HOST), text_of("icon", "a")])
+        let b = closed([text_of("name", "B"), text_of("ip", HOST), text_of("icon", "b")])
+        put_servers(m, [list_of([a.clone(), b.clone()])])?
+        save_servers(m.dirs, "mill", [clot.Server { name: "B", address: HOST }, clot.Server { name: "A", address: HOST }])?
+        assert std.sys.Fs.read("${m.root}/servers.dat")? == file_of([list_of([b, a])])
+    }
+}
+
+test "a server list that is not understood stays as it is" {
+    provide { std.sys.Host } {
+        let m = made()?
+        defer std.r#test.TempDir.close_quiet(move m.tmp)
+        let path = "${m.root}/servers.dat"
+        let one: Vec<clot.Server> = [clot.Server { name: "One", address: HOST }]
+        let more = file_of([])
+        more.push(1)
+        let many: Vec<Vec<u8>> = []
+        for _ in 0..SERVERS + 1 { many.push(closed([])) }
+        let raws: Vec<Vec<u8>> = [[], [1, 2, 3], file_of([text_of("servers", "x")]), file_of([tag_of(9, "servers", [1, 0, 0, 0, 1, 5])]), more, file_of([list_of(many)])]
+        for raw in raws {
+            clot.store.write(path, raw)?
+            assert fault_of(try save_servers(m.dirs, "mill", one)) == "BadData"
+            assert std.sys.Fs.read(path)? == raw
+        }
+        std.sys.Fs.rename(path, "${m.root}/shared.dat")?
+        std.sys.Fs.symlink("shared.dat", path)?
+        assert fault_of(try save_servers(m.dirs, "mill", one)) == "Refused"
+        std.sys.Fs.remove(path)?
+        save_servers(m.dirs, "mill", one)?
+        assert servers(m.dirs, "mill")? == one
+    }
+}
+
+test "names and addresses of servers are checked" {
+    provide { std.sys.Host } {
+        let m = made()?
+        defer std.r#test.TempDir.close_quiet(move m.tmp)
+        let path = "${m.root}/servers.dat"
+        let long = ""
+        for _ in 0..NAME_CHARS { long.push("ż") }
+        save_servers(m.dirs, "mill", [clot.Server { name: long.clone(), address: HOST }])?
+        let before = std.sys.Fs.read(path)?
+        let host = ""
+        for _ in 0..ADDRESS_BYTES + 1 { host.push("a") }
+        for bad in [("$long.", "a"), ("a\nb", "a"), ("a", ""), ("a", "a b"), ("a", "a\u{a0}b"), ("a", "a\u{7f}"), ("a", host)] {
+            assert fault_of(try save_servers(m.dirs, "mill", [clot.Server { name: bad.0.clone(), address: bad.1.clone() }])) == "Refused"
+        }
+        assert std.sys.Fs.read(path)? == before
+        // An address the game took itself does not block the rest of the list.
+        put_servers(m, [list_of([closed([text_of("name", "Odd"), text_of("ip", " odd.example ")])])])?
+        save_servers(m.dirs, "mill", [clot.Server { name: "Odd", address: " odd.example " }, clot.Server { name: "New", address: HOST }])?
+        assert servers(m.dirs, "mill")?.len() == 2
+    }
+}
+
+test "screenshots are pictures, newest first" {
+    provide { std.sys.Host } {
+        let m = made()?
+        defer std.r#test.TempDir.close_quiet(move m.tmp)
+        assert shots(m.dirs, "mill")?.is_empty()
+        let dir = "${m.root}/screenshots"
+        for f in ["b.png", "a.JPG", "c.txt", "d.png.tmp"] { clot.store.write("$dir/$f", "abc")? }
+        // The clock of the file system may not have moved between the two.
+        while written_ms("$dir/a.JPG") == written_ms("$dir/b.png") { clot.store.write("$dir/a.JPG", "abc")? }
+        std.sys.Fs.make_dir_all("$dir/e.png")?
+        std.sys.Fs.symlink("b.png", "$dir/f.png")?
+        let all = shots(m.dirs, "mill")?
+        assert all.map { s => s.file.clone() } == ["a.JPG", "b.png"]
+        assert all[0].size == 3 && all[0].taken_ms > all[1].taken_ms
+    }
+}
+
+test "worlds and screenshots go to the trash" {
+    provide { std.sys.Host } {
+        let m = made()?
+        defer std.r#test.TempDir.close_quiet(move m.tmp)
+        let can = "${m.tmp.path()}/Trash"
+        clot.store.write("${m.root}/saves/world/level.dat", "x")?
+        clot.store.write("${m.root}/screenshots/a.png", "x")?
+        std.sys.Fs.symlink("world", "${m.root}/saves/linked")?
+        for bad in ["..", ".", "", "a/b", "/etc", "world/level.dat"] { assert fault_of(try drop_item(m.dirs, "mill", "saves", bad, .Some(can.clone()))) == "Refused" }
+        assert fault_of(try drop_item(m.dirs, "mill", "saves", "none", .Some(can.clone()))) == "Missing"
+        {
+            let lock = clot.library.hold(m.dirs, "mill")?
+            defer std.sys.Fs.close_quiet(move lock)
+            assert fault_of(try drop_item(m.dirs, "mill", "saves", "world", .Some(can.clone()))) == "Busy"
+        }
+        drop_item(m.dirs, "mill", "saves", "linked", .Some(can.clone()))?
+        assert std.sys.Fs.exists("${m.root}/saves/world/level.dat")?
+        drop_item(m.dirs, "mill", "saves", "world", .Some(can.clone()))?
+        drop_item(m.dirs, "mill", "screenshots", "a.png", .Some(can.clone()))?
+        assert !std.sys.Fs.exists("${m.root}/saves/world")? && !std.sys.Fs.exists("${m.root}/screenshots/a.png")?
+        assert std.sys.Fs.exists("$can/files/world/level.dat")? && std.sys.Fs.exists("$can/files/a.png")?
+        // A folder that is a link belongs to someone else.
+        clot.store.write("${m.tmp.path()}/other/world/level.dat", "x")?
+        std.sys.Fs.remove_tree("${m.root}/saves")?
+        std.sys.Fs.symlink("${m.tmp.path()}/other", "${m.root}/saves")?
+        assert fault_of(try drop_item(m.dirs, "mill", "saves", "world", .Some(can.clone()))) == "Refused"
+        assert std.sys.Fs.exists("${m.tmp.path()}/other/world/level.dat")?
+    }
+}
+
+priv const META: str = "{\"pack\":{\"pack_format\":1,\"description\":\"Some resource pack maybe\"}}"
+
+/// The kind of the same files as an archive and as a directory, `=` when both agree.
+priv fn both(dir: str, files: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Random } fails { clot.Fault, zip.Error, std.sys.IoError } {
+    let a = zip.Archive.new()
+    for f in files {
+        a.put(f.0, f.1, .Deflated)?
+        clot.store.write("$dir/x/${f.0}", f.1)?
+    }
+    clot.store.write("$dir/x.zip", a.to_bytes())?
+    let zipped = named(pack_kind("$dir/x.zip"))
+    let plain = named(pack_kind("$dir/x"))
+    std.sys.Fs.remove_tree("$dir/x")?
+    if zipped == plain { zipped } else { "$zipped/$plain" }
+}
+
+priv fn named(k: Option<clot.Kind>) -> str { if k is .Some(x) { std.text.replace("$x", "Kind.", "") } else { "-" } }
+
+test "a dropped file or directory is told apart" {
+    provide { std.sys.Host } {
+        let m = made()?
+        defer std.r#test.TempDir.close_quiet(move m.tmp)
+        let d = m.root.clone()
+        // ResourcePackParse_test: with assets, and with a byte order mark and nothing else.
+        assert both(d, [("pack.mcmeta", META), ("assets/minecraft/textures/blah.txt", "blah")])? == "Resources"
+        assert both(d, [("pack.mcmeta", META), ("pack.nfo", "x"), ("assets/minecraft/textures/blah.txt", "blah")])? == "Resources"
+        assert both(d, [("pack.mcmeta", "\u{feff}$META")])? == "Resources"
+        assert both(d, [("pack.mcmeta", "$META trailing")])? == "Resources"
+        assert both(d, [("pack.mcmeta", META), ("assets/a/b", "x"), ("data/a/b", "x")])? == "Resources"
+        assert both(d, [("pack.mcmeta", "{\"pack\":1}"), ("assets/a/b", "x")])? == "-"
+        // DataPackParse_test.
+        assert both(d, [("pack.mcmeta", META), ("data/dummy/tags/item/foo_proof/bar.json", "{}")])? == "-"
+        // TexturePackParse_test.
+        assert both(d, [("pack.txt", "joe biden, wake up")])? == "Resources"
+        assert both(d, [("pack.txt", "Some texture pack surely"), ("assets/minecraft/textures/blah.txt", "blah")])? == "Resources"
+        // ShaderPackParse_test, and a pack inside one more directory.
+        assert both(d, [("shaders/shaders.properties", "")])? == "Shader"
+        assert both(d, [("no_shaders_here/x", "")])? == "-"
+        assert both(d, [("Pack v1/Shaders/final.fsh", "")])? == "Shader/-"
+        // WorldSaveParse_test, and the directory of a world.
+        assert both(d, [("world_1/level.dat", "")])? == "-"
+        assert both(d, [("saves/world_2/level.dat", ""), ("saves/shaders/x", "")])? == "-"
+        assert both(d, [("level.dat", ""), ("shaders/x", "")])? == "-"
+        // A mod may hold a pack.
+        for f in MOD_FILES.split(" ") { assert both(d, [(f.clone(), "{}"), ("pack.mcmeta", META), ("assets/a/b", "x")])? == "Mod/Resources" }
+        clot.store.write("$d/supercoolmod.jar", "not an archive")?
+        assert named(pack_kind("$d/supercoolmod.jar")) == "-"
+        assert named(pack_kind("$d/none")) == "-"
+    }
+}

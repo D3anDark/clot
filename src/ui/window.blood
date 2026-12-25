@@ -1,0 +1,211 @@
+namespace clot.screens
+
+/// Opens the window and runs until it closes. Talks to the disk and the network only through
+/// `cmds` and `job`: it reads `job.out` and may set `job.cancel`. `downloads` is where saved files go by default.
+pub fn run(share: str, downloads: str, lang: clot.Lang, night: bool, cmds: std.sync.Channel<clot.Cmd>, job: clot.Job, look: clot.Job) -> u8 needs { ui.WindowHost, std.sys.Clock } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_fonts(fonts(share))
+    r.set_quit_policy(.LastWindowClosed)
+    let s = start(lang, now_ms(), unix_ms())
+    s.night = night
+    s.downloads = downloads.clone()
+    let inbox: Vec<clot.Event> = []
+    let minute = s.unix_ms / 60000
+    let asked = false
+    // Closing the window frees its pictures.
+    while true {
+        let _ = std.sync.Channel.drain(job.out, mut inbox)
+        let _ = std.sync.Channel.drain(look.out, mut inbox)
+        let changed = !inbox.is_empty()
+        for e in move std.mem.take(mut inbox) { s.apply(e) }
+        let queued = s.slow.len()
+        s.tick(now_ms(), unix_ms())
+        // The bar with Cancel shows what the tick has queued.
+        if s.slow.len() != queued { changed = true }
+        for e in move std.mem.take(mut s.effects) {
+            match e {
+                .SetCancel(on) => job.cancel.store(on, .Release),
+                // window_effects takes these before the loop comes back here.
+                .Frame(_) | .Quit => {}
+                .Send(c) => {
+                    if cmds.try_send(c.clone()) is .Err(_) {
+                        s.unsent(c)
+                        changed = true
+                    }
+                }
+            }
+        }
+        if s.icons.any(|c| c.state == .Received) || !s.drops.is_empty() {
+            let _ = r.with_window(ui.app.MAIN) { mut w => hang_pictures(mut s, mut w) }
+            changed = true
+        }
+        if s.unix_ms / 60000 != minute {
+            minute = s.unix_ms / 60000
+            changed = true
+        }
+        if r.window(ui.app.MAIN) is .Some(i) {
+            if i.w != s.w || i.h != s.h || i.scale != s.scale {
+                s.update(.Window(i))
+                changed = true
+            }
+        }
+        let handle = r.window_handle(ui.app.MAIN)
+        if handle != 0 {
+            if !asked {
+                asked = true
+                let _ = ui.WindowHost.frame_action(handle, 0)
+            }
+            let bits = ui.WindowHost.frame_state(handle)
+            if (bits & 1 != 0) != s.framed || (bits & 2 != 0) != s.filled {
+                s.update(.Framed(bits))
+                changed = true
+            }
+        }
+        if changed { r.invalidate(ui.app.MAIN) }
+        r.set_idle_wait_ms(s.pause_ms())
+        let drawn = s.screen
+        let on = r.next(mut s, |s, mut sh| open_window(s, mut sh), |_w, s, mut v| draw(s, mut v), |mut s, move m, mut _c| s.update(m))
+        if r.has_open_error(ui.app.MAIN) { return 2 }
+        if !on { break }
+        // A window move needs the press that asked for it still fresh, so this cannot wait for the
+        // next pass.
+        for e in s.effects {
+            match e {
+                .Frame(n) => { if handle != 0 { let _ = ui.WindowHost.frame_action(handle, n) } }
+                .Quit => r.request_quit(),
+                _ => {}
+            }
+        }
+        s.effects.retain(|e| match e { .Frame(_) | .Quit => false, _ => true })
+        follow_focus(mut r, mut s, drawn)
+    }
+    0
+}
+
+fn fonts(share: str) -> ui.app.FontSet {
+    let set = ui.app.FontSet.new()
+    set.add(ONEST, "$share/fonts/Onest-Regular.ttf")
+    set.add(ONEST_BOLD, "$share/fonts/Onest-SemiBold.ttf")
+    set.add(CJK, "Noto Sans CJK SC")
+    set.add(CJK_BOLD, "Noto Sans CJK SC", 2)
+    set
+}
+
+priv fn open_window(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Clot", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: 1200.0, h: 700.0 }, min: .Some(ui.app.Size { w: 960.0, h: 640.0 }) }
+        theme: if s.night { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    })
+    sh.on_change(|i| Msg.Window(i))
+}
+
+/// Gives the first field of a form the keyboard once the form was `drawn`, and tells the drawing
+/// which control has it.
+fn follow_focus(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, drawn: Screen) needs { ui.WindowHost } {
+    if s.focus_due && drawn == s.screen {
+        s.focus_due = false
+        let _ = r.send(mut s, ui.app.MAIN, .Ignore, |mut s, move _m, mut c| c.focus(s.first_field()))
+    }
+    // What hops has scrolled the page already, and the scene here is from before that.
+    let hops = !s.hop.is_none()
+    if hops {
+        let _ = r.send(mut s, ui.app.MAIN, .Ignore, |mut s, move _m, mut c| c.focus(std.mem.replace(mut s.hop, ui.Id.none())))
+    }
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let slot = r.take_slot(ix)
+    if move slot is .Some(lw) {
+        let real = lw.session.scene.focused()
+        let at = if lw.session.scene.focus_visible() { real } else { ui.Id.none() }
+        let page = if s.scrolls() && drawn == s.screen { place(lw.session.scene, s.page_id(), real) } else { Option<Place>.None }
+        r.restore_slot(ix, move lw)
+        let was = (s.page, s.page_end, s.tab_on, s.tab_back)
+        s.tab_on = .None
+        s.tab_back = .None
+        if page is .Some(g) {
+            s.page_end = g.end
+            s.tab_on = g.after
+            s.tab_back = g.before
+            // The keyboard may have gone to a control above or below the view.
+            if at != s.focus && g.inside && !hops { s.page += g.by }
+            s.page = std.num.clamp(s.page, 0.0, s.page_end)
+        }
+        if real != s.at {
+            s.at = real
+            s.opt_blur()
+        }
+        if at != s.focus || was != (s.page, s.page_end, s.tab_on, s.tab_back) {
+            s.focus = at
+            r.invalidate(ui.app.MAIN)
+        }
+    }
+}
+
+/// A control in a page, and how far the page scrolls to show it.
+@derive(Copy, Eq) struct Stop { id: ui.Id, by: f32 }
+
+/// How the page lies in its view: how far it scrolls in all, whether the focus is `inside`, how far
+/// to scroll `by` to show it, and the controls around it.
+@derive(Copy) struct Place { end: f32, inside: bool, by: f32, after: Option<Stop>, before: Option<Stop> }
+
+priv fn place(scene: ui.Scene<Msg>, view: ui.Id, focus: ui.Id) -> Option<Place> {
+    let body = view.child("clip").child("all").child("body")
+    if scene.rect_of(view) is .Some(v) && scene.rect_of(body) is .Some(b) {
+        let g = Place { end: std.num.max(0.0, b.h - v.h), inside: false, by: 0.0, after: .None, before: .None }
+        let d = scene.slab.v.decl
+        if d.find(body) is .Some(n) && d.find(focus) is .Some(f) && f > n && f < d.end[n.to_u64()] {
+            g.inside = true
+            g.by = reveal(scene, v, focus)
+            for i in f.to_u64() + 1..d.end[n.to_u64()].to_u64() {
+                if stops(scene, d.id[i]) {
+                    g.after = .Some(Stop { id: d.id[i], by: reveal(scene, v, d.id[i]) })
+                    break
+                }
+            }
+            for k in 1..f.to_u64() - n.to_u64() {
+                let id = d.id[f.to_u64() - k]
+                if stops(scene, id) {
+                    g.before = .Some(Stop { id, by: reveal(scene, v, id) })
+                    break
+                }
+            }
+        }
+        return .Some(g)
+    }
+    .None
+}
+
+/// Whether Tab stops at a control.
+priv fn stops(scene: ui.Scene<Msg>, id: ui.Id) -> bool {
+    !id.is_none() && scene.authority.right(id.bits) is .Some(r) && r.enabled && (r.target.action == ui.engine.Action.Press.to_u32() || r.target.action == ui.engine.Action.Field.to_u32())
+}
+
+/// How far the page in `v` scrolls to show a control.
+priv fn reveal(scene: ui.Scene<Msg>, v: ui.Rect, id: ui.Id) -> f32 {
+    let .Some(c) = scene.rect_of(id) else { return 0.0 }
+    let top = c.y - v.y - REVEAL
+    let under = c.y + c.h + REVEAL - v.y - v.h
+    if top < 0.0 { top } else if under > 0.0 { std.num.min(under, top) } else { 0.0 }
+}
+
+/// What stays free around a control brought into view.
+const REVEAL: f32 = 40.0
+
+/// Moves new pictures to the graphics card and frees the ones nobody shows.
+fn hang_pictures(mut s: State, mut w: ui.Window) needs { ui.WindowHost } {
+    for id in move std.mem.take(mut s.drops) { w.release_image(id) }
+    for i in 0..s.icons.len() {
+        if s.icons[i].state != .Received { continue }
+        let px = std.mem.take(mut s.icons[i].px)
+        let id = w.upload_image(px.view_of(), s.icons[i].w, s.icons[i].h)
+        s.icons[i].image = id
+        s.icons[i].state = if id.is_none() { .Failed } else { .Ready }
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn unix_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() / 1000000 }
+}

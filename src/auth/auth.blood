@@ -1,0 +1,75 @@
+namespace clot.auth
+
+/// Up to 32 saved offline names.
+pub const NAMES_MAX: u64 = 32
+
+/// The rule a name breaks, or none: 3 to 16 characters, letters, digits and `_`.
+@derive(Copy, Eq, Show)
+pub enum NameError { TooShort, TooLong, BadCharacter }
+
+/// The contents of `accounts.json`, the picked name first.
+@derive(std.Json)
+priv struct Saved {
+    names: Vec<str>
+}
+
+pub fn name_error(name: str) -> Option<NameError> {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return .Some(.BadCharacter) }
+    }
+    if name.len() < 3 { return .Some(.TooShort) }
+    if name.len() > 16 { return .Some(.TooLong) }
+    .None
+}
+
+/// The profile for a name. Same UUID as Prism and as servers with `online-mode=false`.
+pub fn offline(name: str) -> clot.Account fails { clot.Fault } {
+    if name_error(name) is .Some(e) {
+        let why = match e {
+            .TooShort => "a name has at least 3 characters"
+            .TooLong => "a name has at most 16 characters"
+            .BadCharacter => "a name has only letters, digits and _"
+        }
+        fail clot.Fault { kind: .Refused, detail: why }
+    }
+    let id = std.crypto.md5("OfflinePlayer:$name")
+    id[6] = (id[6] & 0x0f) | 0x30
+    id[8] = (id[8] & 0x3f) | 0x80
+    clot.Account { name: name.clone(), uuid: std.enc.hex_str(id), token: "0" }
+}
+
+/// Saved names, the picked one first.
+pub fn names(dirs: clot.Dirs) -> Vec<str> needs { std.sys.Fs } fails { clot.Fault } {
+    let path = "${dirs.data}/accounts.json"
+    let raw = clot.store.read(path, clot.store.TEXT_MAX) catch {
+        clot.Fault { kind: .Missing, .. } => return []
+        f => fail f
+    }
+    let saved = std.json.decode_bytes<Saved>(raw) catch { _ => fail clot.Fault { kind: .BadData, detail: path } }
+    if saved.names.len() > NAMES_MAX || saved.names.any(|n| name_error(n).is_some()) {
+        fail clot.Fault { kind: .BadData, detail: path }
+    }
+    saved.names
+}
+
+/// Saves a name if it is new, and puts it first. A full list drops the name picked longest ago.
+pub fn pick(dirs: clot.Dirs, name: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let _ = offline(name)?
+    let path = "${dirs.data}/accounts.lock"
+    try {
+        std.sys.Fs.make_dir_all(dirs.data)?
+        // The window and the command line may pick at the same time.
+        std.sys.Fs.with_lock(path, .Exclusive) {
+            let list: Vec<str> = [name.clone()]
+            for n in names(dirs)? {
+                if n != name && list.len() < NAMES_MAX { list.push(n.clone()) }
+            }
+            clot.store.write("${dirs.data}/accounts.json", std.json.encode(Saved { names: list }))?
+        }?
+    } catch {
+        clot.Fault { kind, detail } => fail clot.Fault { kind, detail }
+        std.sys.IoError { kind, .. } => fail clot.Fault { kind: .Disk, detail: "$path: $kind" }
+    }
+}

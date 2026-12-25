@@ -1,0 +1,80 @@
+namespace clot.content
+
+test "a kept file is shared, checked before each use and removed when nobody has it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let sum = std.enc.hex_str(std.crypto.sha512(std.bytes.of_str("jar")))
+        let from = "${dirs.data}/${kept(sum)}"
+        let target = "${dirs.data}/i/mods/a.jar"
+        clot.store.write(from, "jar")?
+        place(dirs, sum, target)?
+        place(dirs, sum, target)?
+        assert std.sys.Fs.lstat(target)?.nlink == 2
+        assert std.sys.Fs.list("${dirs.data}/i/mods")?.len() == 1
+        tidy(dirs, std.sys.Clock.wall())
+        assert std.sys.Fs.exists(from)?
+        std.sys.write_text(from, "changed")?
+        assert try { place(dirs, sum, "${dirs.data}/b.jar")?; false } catch { f => f.kind == .BadData }
+        assert !std.sys.Fs.exists(from)?
+        for bad in ["", "../x", "g".repeat(128)] { assert try { let _ = wanted("u", bad, 1)?; false } catch { f => f.kind == .BadData } }
+    }
+}
+
+test "tidy takes only old files without a second link" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let used = std.enc.hex_str(std.crypto.sha512(std.bytes.of_str("used")))
+        clot.store.write("${dirs.data}/${kept(used)}", "used")?
+        clot.store.write("${dirs.data}/files/aa/alone", "x")?
+        place(dirs, used, "${dirs.data}/a.jar")?
+        let later = std.sys.Fs.lstat("${dirs.data}/files/aa/alone")?.changed.ns + 90_000_000_000_000
+        tidy(dirs, std.time.Timestamp { ns: later })
+        assert !std.sys.Fs.exists("${dirs.data}/files/aa/alone")?
+        assert std.sys.Fs.exists("${dirs.data}/${kept(used)}")?
+    }
+}
+
+test "tidy takes what a killed copy or pack left, and nothing else" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "/nowhere" }
+        let all = "${dirs.data}/instances"
+        clot.store.write("${t.path()}/out/mine", "x")?
+        clot.store.write("$all/.clot-0123456789abcdef/new/a", "x")?
+        std.sys.Fs.symlink("${t.path()}/out", "$all/.clot-0123456789abcdef/out")?
+        std.sys.Fs.symlink("${t.path()}/out", "$all/.clot-aaaaaaaaaaaaaaaa")?
+        for name in ["One", ".clot-0123456789ABCDEF", ".clot-0123456789abcde", ".clot-0123456789abcdef0"] { clot.store.write("$all/$name/a", "x")? }
+        clot.store.write("$all/.clot-bbbbbbbbbbbbbbbb", "a file")?
+        tidy(dirs, std.sys.Clock.wall())
+        assert std.sys.Fs.list(all)?.len() == 7
+        tidy(dirs, std.time.Timestamp { ns: std.sys.Clock.wall().ns + 90_000_000_000_000 })
+        assert std.sys.Fs.list(all)?.len() == 6 && !std.sys.Fs.exists("$all/.clot-0123456789abcdef")?
+        assert std.sys.Fs.exists("${t.path()}/out/mine")?
+    }
+}
+
+test "a kept file counts as young each time it is used" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let job = clot.Job.new(16)
+        defer clot.Job.close(move job)
+        let d = wanted("https://cdn.modrinth.com/a.jar", std.enc.hex_str(std.crypto.sha512(std.bytes.of_str("jar"))), 3)?
+        let path = "${dirs.data}/${d.path}"
+        clot.store.write(path, "jar")?
+        let first = std.sys.Fs.lstat(path)?
+        std.sys.Clock.sleep(std.time.millis(20))
+        clot.net.fetch(dirs, [d.clone()], .Mods, job)?
+        let second = std.sys.Fs.lstat(path)?
+        assert second.changed.ns > first.changed.ns && second.mode == first.mode
+        std.sys.Clock.sleep(std.time.millis(20))
+        place(dirs, std.path.file_name(d.path)?, "${dirs.data}/a.jar")?
+        assert std.sys.Fs.lstat(path)?.changed.ns > second.changed.ns
+    }
+}

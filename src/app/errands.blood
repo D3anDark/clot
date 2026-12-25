@@ -1,0 +1,202 @@
+namespace clot.app
+
+/// Pixels in one source picture. A 5K screenshot fits, and one costs at most 64 MB while it is made smaller.
+priv const SHOT_PIXELS: u64 = 16_000_000
+priv const SHOT_BYTES: u64 = 64u64 << 20
+/// Icons load `ICONS` at a time, so together they stay under 32 MB.
+priv const ICON_PIXELS: u64 = 1u64 << 20
+priv const ICON_BYTES: u64 = 2u64 << 20
+priv const ICONS: u64 = 6
+
+priv fn errand_lane(what: clot.Errand) -> Lane {
+    if what.lasts() { return .Long }
+    match what {
+        .Search(_) | .Releases { .. } | .Updates(_) => .Look
+        .Pictures { .. } => .Pictures
+        _ => .Quick
+    }
+}
+
+priv fn errand(dirs: clot.Dirs, what: clot.Errand, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    match what {
+        .Addons(id) => addons(dirs, id, job)?
+        .Search(q) => {
+            let page = clot.sites.search(dirs, q, job)?
+            did(job, .Found { query: q.clone(), hits: page.hits, total: page.total })
+        }
+        .Releases { site, project, kind, instance } => did(job, .Releases { project: project.clone(), instance: instance.clone(), list: clot.sites.releases(dirs, site, project, kind, instance, job)? })
+        .Updates(id) => did(job, .Updates { id: id.clone(), list: clot.modrinth.updates(dirs, id, job)? })
+        .Add { id, site, project, version_id } => {
+            let got = clot.sites.add(dirs, id, site, project, version_id, job)?
+            if !got.manual.is_empty() { did(job, .ByHand { id: id.clone(), list: got.manual.clone() }) }
+            did(job, .Added { id: id.clone(), files: got.files.clone() })
+            after(dirs, id, job)
+        }
+        .Update { id, what: list } => {
+            let stayed = clot.modrinth.update(dirs, id, list, job)?
+            did(job, .Updated { id: id.clone(), stayed })
+            after(dirs, id, job)
+        }
+        .Switch { id, kind, file, on } => {
+            clot.content.switch_addon(dirs, id, kind, file, on)?
+            after(dirs, id, job)
+        }
+        .Drop { id, kind, file } => {
+            clot.content.drop_addon(dirs, id, kind, file)?
+            after(dirs, id, job)
+        }
+        .GetPack { site, project, version_id, name } => {
+            let made = clot.sites.get_pack(dirs, site, project, version_id, name, job)?
+            relist(dirs, job)
+            say(job, .Created(made.id.clone()))
+            if !made.manual.is_empty() { did(job, .ByHand { id: made.id.clone(), list: made.manual.clone() }) }
+        }
+        .OpenPack { file, name } => {
+            let made = clot.mrpack.install_pack(dirs, file, name, clot.Pack { name: "", version: "", project: "", version_id: "" }, job)?
+            relist(dirs, job)
+            say(job, .Created(made))
+        }
+        .UpdatePack { id, version_id } => {
+            let report = clot.mrpack.update_pack(dirs, id, version_id, job)?
+            did(job, .PackUpdated { id: id.clone(), report })
+            after(dirs, id, job)
+        }
+        .FinishPack(id) => {
+            clot.mrpack.recover(dirs, id)?
+            after(dirs, id, job)
+        }
+        .AbandonPack(id) => {
+            clot.mrpack.abandon(dirs, id, job)?
+            after(dirs, id, job)
+        }
+        .PackFiles(id) => did(job, .PackFiles { id: id.clone(), list: clot.mrpack.pack_files(dirs, id)? })
+        .SavePack { id, files, to } => did(job, .Saved { id: id.clone(), to: to.clone(), notes: clot.mrpack.save_pack(dirs, id, files, to, job)? })
+        .Worlds(id) => worlds(dirs, id, job)?
+        .DropWorld { id, dir } => {
+            clot.worlds.drop_world(dirs, id, dir)?
+            worlds(dirs, id, job)?
+        }
+        .Servers(id) => did(job, .Servers { id: id.clone(), list: clot.worlds.servers(dirs, id)? })
+        .SaveServers { id, list } => {
+            clot.worlds.save_servers(dirs, id, list)?
+            did(job, .Servers { id: id.clone(), list: clot.worlds.servers(dirs, id)? })
+        }
+        .Shots(id) => did(job, .Shots { id: id.clone(), list: clot.worlds.shots(dirs, id)? })
+        .DropShot { id, file } => {
+            clot.worlds.drop_shot(dirs, id, file)?
+            did(job, .Shots { id: id.clone(), list: clot.worlds.shots(dirs, id)? })
+        }
+        .OpenShot { id, file } => open_shot(dirs, id, file, "xdg-open")?
+        .OpenFolder(id) => {
+            let root = clot.content.root(dirs, id)?
+            clot.content.own_dir(root)?
+            open_with("xdg-open", root)?
+        }
+        .OpenPage(url) => open_page(url, "xdg-open")?
+        .FlameKey(key) => did(job, .KeyKept { ring: clot.flame.save_key(dirs, key)? })
+        .Pictures { list, edge } => pictures(dirs, list, edge, job)
+    }
+    if what.lasts() { did(job, .Done(what.clone())) }
+}
+
+priv fn did(job: clot.Job, move a: clot.Answer) { say(job, .Did(a)) }
+
+priv fn addons(dirs: clot.Dirs, id: str, job: clot.Job) needs { std.sys.Fs } fails { clot.Fault } {
+    did(job, .Addons {
+        id: id.clone(), list: clot.content.addons(dirs, id)?, troubles: clot.jar.troubles(dirs, id)?
+        pack: clot.mrpack.pack_of(dirs, id)?, unfinished: clot.mrpack.unfinished(dirs, id)?
+    })
+}
+
+/// What was done stays done when the lists cannot be read afterwards.
+priv fn after(dirs: clot.Dirs, id: str, job: clot.Job) needs { std.sys.Fs, std.sys.Random } {
+    addons(dirs, id, job) catch { clot.Fault { kind, detail } => say(job, .Failed { cmd: .Do(.Addons(id.clone())), fault: clot.Fault { kind, detail } }) }
+    relist(dirs, job)
+}
+
+priv fn worlds(dirs: clot.Dirs, id: str, job: clot.Job) needs { std.sys.Fs } fails { clot.Fault } { did(job, .Worlds { id: id.clone(), list: clot.worlds.worlds(dirs, id)? }) }
+
+/// `opener` is the program of the desktop, or that of a test. Only a picture that lies in the instance itself
+/// opens, so no link leads out of it and no other kind of file starts anything.
+priv fn open_shot(dirs: clot.Dirs, id: str, file: str, opener: str) needs { std.sys.Fs, std.sys.Process } fails { clot.Fault } {
+    let root = clot.content.root(dirs, id)?
+    let dir = "$root/screenshots"
+    clot.content.own_dir(root)?
+    clot.content.own_dir(dir)?
+    let path = if file.is_empty() { dir } else { "$dir/${clot.content.plain(file)?}" }
+    let st = std.sys.Fs.lstat(path) catch { e => fail clot.Fault { kind: if e.kind == .NotFound { .Missing } else { .Disk }, detail: "$path: ${e.kind}" } }
+    let name = file.lower()
+    if if file.is_empty() { st.kind != .Dir } else { st.kind != .File || !(name.ends_with(".png") || name.ends_with(".jpg")) } {
+        fail clot.Fault { kind: .Refused, detail: "$path is not a screenshot" }
+    }
+    open_with(opener, path)?
+}
+
+/// The address comes from a site, so only a plain web page goes to the desktop.
+priv fn open_page(url: str, opener: str) needs { std.sys.Process } fails { clot.Fault } {
+    let clean = url.starts_with("https://") && url.len() <= 2048
+    for c in std.bytes.of_str(url) { if c <= ' ' || c >= 0x7f { clean = false } }
+    if !clean { fail clot.Fault { kind: .Refused, detail: "this is not the address of a web page" } }
+    open_with(opener, url)?
+}
+
+priv fn open_with(opener: str, what: str) needs { std.sys.Process } fails { clot.Fault } {
+    // setsid ends well even when the program is missing, so that is found out first.
+    run_quiet(opener, ["--version"])?
+    // It starts the program in a session of its own and ends at once. The program then belongs to init, so
+    // nothing here waits for it or keeps it as a zombie.
+    run_quiet("setsid", ["--fork", opener.clone(), what.clone()])?
+}
+
+priv fn run_quiet(program: str, move args: Vec<str>) needs { std.sys.Process } fails { clot.Fault } {
+    let cmd = std.sys.Command { args, timeout_ns: 5_000_000_000, ..std.sys.command(program) }
+    let exit = try {
+        std.sys.IoChild.wait(std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, ..std.sys.SpawnOptions.piped() })?)?
+    } catch { e => fail clot.Fault { kind: .Refused, detail: if e.kind == .NotFound { "$program is not installed" } else { "$program: ${e.kind}" } } }
+    if !(exit is .Code { code: 0 }) { fail clot.Fault { kind: .Refused, detail: "$program failed" } }
+}
+
+/// Icons come side by side, files one after another: they are large. A picture that cannot be had is answered empty.
+priv fn pictures(dirs: clot.Dirs, list: Vec<clot.Picture>, edge: u64, job: clot.Job) needs { std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let icons: Vec<clot.Picture> = []
+    let files: Vec<clot.Picture> = []
+    for p in list { if p is .Icon(_) { icons.push(p.clone()) } else { files.push(p.clone()) } }
+    for p in files { picture(dirs, p, edge, job) }
+    let _ = std.tasks.all_n<(), clot.Fault>(icons.len(), ICONS) { i =>
+        picture(dirs, icons[i], edge, job)
+        Result.Ok(())
+    }
+}
+
+priv fn picture(dirs: clot.Dirs, of: clot.Picture, edge: u64, job: clot.Job) needs { std.sys.Fs, http.Client } {
+    let got: Option<image.Image> = try { .Some(small(load(dirs, of, job)?, if of is .Shot { .. } || of is .Cover(_) { SHOT_PIXELS } else { ICON_PIXELS }, edge)?) } catch { clot.Fault { .. } => .None }
+    did(job, match move got {
+        .Some(i) => .Picture { of: of.clone(), edge, w: i.w.to_u64(), h: i.h.to_u64(), px: i.pixels }
+        .None => .Picture { of: of.clone(), edge, w: 0, h: 0, px: [] }
+    })
+}
+
+priv fn load(dirs: clot.Dirs, of: clot.Picture, job: clot.Job) -> Vec<u8> needs { std.sys.Fs, http.Client } fails { clot.Fault } {
+    match of {
+        .Icon(url) => clot.net.bytes(url, ICON_BYTES, job)?
+        .World { id, dir } => clot.store.read("${clot.content.root(dirs, id)?}/saves/${clot.content.plain(dir)?}/icon.png", ICON_BYTES)?
+        .Cover(id) => {
+            let list = clot.worlds.shots(dirs, id)?
+            if list.is_empty() { fail clot.Fault { kind: .Missing, detail: "" } }
+            clot.store.read("${clot.content.root(dirs, id)?}/screenshots/${clot.content.plain(list[0].file)?}", SHOT_BYTES)?
+        }
+        .Shot { id, file } => clot.store.read("${clot.content.root(dirs, id)?}/screenshots/${clot.content.plain(file)?}", SHOT_BYTES)?
+    }
+}
+
+/// Decodes a picture of at most `most` pixels and makes its longer side `edge`. A smaller one stays as it is.
+priv fn small(raw: Vec<u8>, most: u64, edge: u64) -> image.Image fails { clot.Fault } {
+    try {
+        let full = image.decode(raw, image.Caps { max_pixels: most })?
+        let long = std.num.max(full.w, full.h).to_u64()
+        if long <= edge { return full }
+        let w = std.num.max(full.w.to_u64() * edge / long, 1)
+        let h = std.num.max(full.h.to_u64() * edge / long, 1)
+        image.resize_with_cap(full, w.to_u32(), h.to_u32(), edge * edge)?
+    } catch { _ => fail clot.Fault { kind: .BadData, detail: "picture" } }
+}

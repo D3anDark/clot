@@ -1,0 +1,171 @@
+namespace clot
+
+test "words of the command line" {
+    assert step_words(.Assets) == "assets"
+    assert fault_words(.Busy) == "in use"
+    assert phase_words(Phase.Exited { code: 3 }) == "exited 3"
+}
+
+test "a relative share is refused" {
+    for (share, want) in [("share/clot", Option.Some(FaultKind.Refused)), ("/usr/share/clot", .None)] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("CLOT_DATA", "/d"), ("CLOT_SHARE", share.clone())])?) } {
+            let got: Option<FaultKind> = try { let _ = dirs("/usr/bin/clot")?; .None } catch { f => .Some(f.kind) }
+            assert got == want
+        }
+    }
+}
+
+test "instances are managed from the command line" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-main")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let d = Dirs { data: tmp.path().clone(), share: "" }
+        let id = clot.store.create(d, "One", "1.20.1", .Forest, [])?.id
+        clot.store.write("${d.data}/instances/$id/minecraft/options.txt", "version:3465\nfov:0.5\n")?
+        let job = Job.new(16)
+        defer Job.close(move job)
+        provide { std.sys.Stdio.Capture } {
+            for line in ["set - MaxMemAlloc 3000", "set $id MaxMemAlloc 5000", "group $id Mine", "sharing on $id", "sharing topic camera off", "sharing topic performance on", "sharing instance $id off", "component $id net.fabricmc.fabric-loader 0.16.0", "component $id net.fabricmc.fabric-loader off"] {
+                assert manage(d, line.split(" "), job)? == 0
+            }
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            for line in ["settings", "settings $id", "groups", "sharing"] { assert manage(d, line.split(" "), job)? == 0 }
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            for want in ["MaxMemAlloc\t3000\n", "MaxMemAlloc\t5000\n", "Mine\t$id\n", "sharing\ton\n", "camera\toff\n", "performance\ton\n", "instance $id\toff\n"] { assert out.contains(want) }
+            for line in ["set $id", "sharing topic", "nonsense"] { assert manage(d, line.split(" "), job)? == 2 }
+        }
+        let pack = std.text.from_utf8(clot.store.read("${d.data}/instances/$id/mmc-pack.json", 100000)?)?
+        assert pack.contains("0.16.0") && pack.contains("disabled")
+    }
+}
+
+priv fn listed(id: str, loader: str) -> str {
+    let file = "{\"hashes\":{\"sha512\":\"${"a".repeat(128)}\"},\"url\":\"https://cdn.modrinth.com/a.jar\",\"filename\":\"a.jar\",\"primary\":true,\"size\":1}"
+    "{\"id\":\"$id\",\"project_id\":\"P\",\"version_number\":\"1\",\"version_type\":\"release\",\"date_published\":\"2026-01-01T00:00:00Z\",\"game_versions\":[\"1.21.1\"],\"loaders\":[\"$loader\"],\"files\":[$file],\"dependencies\":[]}"
+}
+
+test "releases for an instance leave out mods of another loader" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = Job.new(64)
+        defer Job.close(move job)
+        let d = Dirs { data: t.path().clone(), share: "" }
+        let part = Part { uid: Loader.uid(.Fabric), version: "0.16.0", auto: false, on: true, patch: "" }
+        let id = clot.store.create(d, "a", "1.21.1", .Forest, [part])?.id
+        http.ClientStubCtrl.on_get("/v2/project/P/version", 200, "[${listed("n", "neoforge")},${listed("r", "minecraft")}]")
+        let got: Vec<str> = []
+        for r in fitting(d, "P", id, job)? { got.push(r.id.clone()) }
+        // The stub ignores the query, so the loader that was asked for filters here as it does at the site.
+        std.r#test.assert_msg(got == ["r"], "$got")
+    }
+}
+
+test "a name that two addons share is asked back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = Dirs { data: t.path().clone(), share: "" }
+        let id = clot.store.create(d, "a", "1.21.1", .Forest, [])?.id
+        let game = "${d.data}/instances/$id/minecraft"
+        for file in ["mods/x.zip", "resourcepacks/x.zip", "mods/y.jar", "mods/y.jar.disabled"] { clot.store.write("$game/$file", "x")? }
+        let said = ""
+        let got: Option<FaultKind> = try { let _ = addon(d, id, "x.zip")?; .None } catch { f => { said = f.detail.clone(); .Some(f.kind) } }
+        assert got == .Some(.Refused) && said.contains("mods/x.zip") && said.contains("resourcepacks/x.zip")
+        assert addon(d, id, "resourcepacks/x.zip")?.kind == .Resources && addon(d, id, "mods/x.zip")?.kind == .Mod
+        assert addon(d, id, "y.jar")?.file == "y.jar" && addon(d, id, "mods/y.jar")?.file == "y.jar"
+    }
+}
+
+priv fn sum_of(x: str) -> str { std.enc.hex_str(std.crypto.sha512(std.bytes.of_str(x))) }
+
+test "a locked addon is only updated when it is named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = Job.new(64)
+        defer Job.close(move job)
+        let d = Dirs { data: t.path().clone(), share: "" }
+        let part = Part { uid: Loader.uid(.Fabric), version: "0.16.0", auto: false, on: true, patch: "" }
+        let id = clot.store.create(d, "a", "1.21.1", .Forest, [part])?.id
+        let mods = "${d.data}/instances/$id/minecraft/mods"
+        clot.store.write("$mods/o.jar", "o")?
+        clot.store.write("$mods/.index/p.pw.toml", "filename = \"o.jar\"\nname = \"P\"\nside = \"both\"\nx-prismlauncher-lock-update = true\n[download]\nhash = \"${sum_of("o")}\"\nhash-format = \"sha512\"\nmode = \"url\"\nurl = \"https://cdn.modrinth.com/o.jar\"\n[update.modrinth]\nmod-id = \"P\"\nversion = \"old\"\n")?
+        let new = listed("new", "fabric").replace("a".repeat(128), sum_of("n")).replace("2026-01-01", "2026-01-02")
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{\"${sum_of("o")}\":${listed("old", "fabric")}}")
+        http.ClientStubCtrl.on_get("/v2/version_files/update", 200, "{\"${sum_of("o")}\":$new}")
+        http.ClientStubCtrl.on_get("/v2/versions", 200, "[$new]")
+        http.ClientStubCtrl.on_get("/v2/projects", 200, "[{\"id\":\"P\",\"slug\":\"p\",\"project_type\":\"mod\",\"title\":\"P\",\"categories\":[],\"client_side\":\"required\",\"server_side\":\"required\"}]")
+        http.ClientStubCtrl.on_get("/a.jar", 200, "n")
+        provide { std.sys.Stdio.Capture } {
+            assert contents(d, ["update", id.clone()], job)? == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("o.jar\t1\t1\tnew\tlocked\n")
+            assert std.sys.Fs.exists("$mods/o.jar")? && !std.sys.Fs.exists("$mods/a.jar")?
+            assert contents(d, ["update", id.clone(), "mods/o.jar"], job)? == 0
+        }
+        let notes = clot.content.notes(d, id)?
+        assert notes.len() == 1 && notes[0].file == "a.jar" && notes[0].locked
+        assert !std.sys.Fs.exists("$mods/o.jar")? && std.sys.Fs.exists("$mods/a.jar")?
+    }
+}
+
+test "saved files go where the desktop puts downloads, or home" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/x")])?) } {
+        assert downloads() == "/home/x"
+        std.sys.Fs.make_dir_all("/home/x/.config")?
+        std.sys.write_text("/home/x/.config/user-dirs.dirs", "# note\nXDG_DESKTOP_DIR=\"$$HOME/Pulpit\"\nXDG_DOWNLOAD_DIR=\"$$HOME/Pobrane\"\n")?
+        assert downloads() == "/home/x/Pobrane"
+    }
+    provide { std.sys.MemFs, std.sys.Env.Empty } { assert downloads() == "" }
+}
+
+test "words that fit no form of a command do nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        provide { std.sys.Stdio.Capture } {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let job = Job.new(16)
+            defer Job.close(move job)
+            let d = Dirs { data: t.path().clone(), share: "" }
+            // A mistyped flag must neither send nor install, and a key never comes from the arguments.
+            for line in ["flame-key SECRET", "flame-install", "share", "share a --sent", "share a b --send", "code", "code AS26BF --instal", "code AS26BF name", "unshare", "shares x"] {
+                assert exchange(d, line.split(" "), job)? == 2
+            }
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        }
+    }
+}
+test "a share lists the files and sends only when told to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        provide { std.sys.Stdio.Capture } {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let job = Job.new(64)
+            defer Job.close(move job)
+            let d = Dirs { data: t.path().clone(), share: "" }
+            let id = clot.store.create(d, "a", "1.21.1", .Forest, [])?.id
+            clot.store.write("${d.data}/instances/$id/minecraft/config/a.toml", "x=1")?
+            provide { std.sys.Env.Empty } {
+                assert exchange(d, ["share", id.clone()], job)? == 0
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("file\tconfig/a.toml\t3\t\n")
+                let got: Option<FaultKind> = try { let _ = exchange(d, ["share", id.clone(), "--send"], job)?; .None } catch { Fault { kind, .. } => .Some(kind)
+                    std.sys.IoError { .. } => .None }
+                assert got == .Some(.Missing)
+                assert clot.share.mine(d)?.is_empty()
+            }
+        }
+    }
+}
+test "an empty CurseForge key is not saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        provide { std.sys.Stdio.Capture } {
+            let job = Job.new(16)
+            defer Job.close(move job)
+            // Refused before the keyring or any file is touched.
+            std.sys.Stdio.Capture.feed_text("  \n")
+            let got: Option<FaultKind> = try { let _ = exchange(Dirs { data: "/nonexistent", share: "" }, ["flame-key"], job)?; .None } catch { Fault { kind, .. } => .Some(kind)
+                std.sys.IoError { .. } => .None }
+            assert got == .Some(.Refused)
+        }
+    }
+}

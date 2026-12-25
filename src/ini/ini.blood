@@ -1,0 +1,216 @@
+namespace clot.ini
+
+/// Where a key's value lies in the file.
+priv struct Slot {
+    key: str
+    from: u64
+    to: u64
+}
+
+/// The `[General]` keys of an `instance.cfg`. Prism has two formats: what Qt's QSettings writes, and
+/// an older one without `ConfigVersion`, where sections mean nothing and `#` starts a comment.
+pub struct Ini {
+    slots: Vec<Slot>
+    version: str
+}
+
+pub fn ini_of(data: [u8]) -> Ini {
+    let ini = Ini { slots: qt_slots(data), version: "1.3" }
+    if value_of(ini, data, "ConfigVersion") is .Some(v) { ini.version = v } else { ini = Ini { slots: old_slots(data), version: "" } }
+    ini
+}
+
+/// The last value of `key`, decoded.
+pub fn value_of(ini: Ini, data: [u8], key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for s in ini.slots {
+        if s.key == key {
+            let raw = data[s.from..s.to]
+            let text = if ini.version.is_empty() { old_text(raw) } else { qt_text(raw) }
+            // These two formats kept the quotes as part of the text.
+            found = .Some(if ini.version.is_empty() || ini.version == "1.1" { unquoted(text) } else { text })
+        }
+    }
+    found
+}
+
+/// A number, or 0 where the key is absent, negative or not a number.
+pub fn count_of(ini: Ini, data: [u8], key: str) -> u64 { (value_of(ini, data, key) ?? "").parse_u64() ?? 0 }
+
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+priv fn slot(data: [u8], start: u64, eq: u64, end: u64) -> Slot {
+    let from = eq + 1
+    let to = end
+    while from < to && blank(data[from]) { from += 1 }
+    while to > from && blank(data[to - 1]) { to -= 1 }
+    Slot { key: std.text.from_utf8_lossy(data[start..eq]).trim(), from: from, to: to }
+}
+
+/// Splits lines the way QSettings does: quotes may span lines, a backslash hides the next byte,
+/// and an unquoted `;` starts a comment.
+priv fn qt_slots(data: [u8]) -> Vec<Slot> {
+    let slots: Vec<Slot> = []
+    let end = data.len()
+    let general = true
+    let at: u64 = if end >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF { 3 } else { 0 }
+    while at < end {
+        if blank(data[at]) {
+            at += 1
+            continue
+        }
+        if data[at] == ';' {
+            at = std.bytes.find_byte(data, at, end, '\n')
+            continue
+        }
+        let start = at
+        let eq = end
+        let quoted = false
+        while at < end {
+            let c = data[at]
+            if !quoted && (c == ';' || c == '\n' || c == '\r') { break }
+            if c == '"' { quoted = !quoted }
+            if c == '=' && !quoted && eq == end { eq = at }
+            if c == '\\' {
+                at += 1
+                if at + 1 < end && ((data[at] == '\r' && data[at + 1] == '\n') || (data[at] == '\n' && data[at + 1] == '\r')) { at += 1 }
+            }
+            at += 1
+        }
+        if at > end { at = end }
+        if data[start] == '[' {
+            let name = std.text.from_utf8_lossy(data[start + 1..std.bytes.find_byte(data, start + 1, at, ']')])
+            general = name.trim().eq_ignore_ascii_case("general")
+        } else if general && eq < at {
+            slots.push(slot(data, start, eq, at))
+        }
+    }
+    slots
+}
+
+priv fn old_slots(data: [u8]) -> Vec<Slot> {
+    let slots: Vec<Slot> = []
+    let start: u64 = 0
+    while start < data.len() {
+        let next = std.bytes.find_byte(data, start, data.len(), '\n')
+        let end = next
+        for i in start + 1..next {
+            if data[i] == '#' && data[i - 1] != '\\' {
+                end = i
+                break
+            }
+        }
+        let eq = std.bytes.find_byte(data, start, end, '=')
+        if eq < end { slots.push(slot(data, start, eq, end)) }
+        start = next + 1
+    }
+    slots
+}
+
+priv fn old_text(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let escaped = false
+    for b in raw {
+        if !escaped && b == '\\' {
+            escaped = true
+            continue
+        }
+        out.push_byte(if escaped && b == 'n' { '\n' } else if escaped && b == 't' { '\t' } else { b })
+        escaped = false
+    }
+    out.into_str_lossy()
+}
+
+priv fn unquoted(text: str) -> str {
+    let wrapped = text.len() > 1 && text.starts_with("\"") && text.ends_with("\"")
+    if wrapped && (text.contains(";") || text.contains("=") || text.contains(",")) { text[1..text.len() - 1].clone() } else { text.clone() }
+}
+
+priv fn qt_text(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let high: u32 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        i += 1
+        if b == '"' { continue }
+        if b != '\\' || i == raw.len() {
+            out.push_byte(b)
+            continue
+        }
+        let e = raw[i]
+        i += 1
+        if e == 'x' {
+            // UTF-16 units, so a character outside the basic plane takes two escapes.
+            let unit: u32 = 0
+            while i < raw.len() && hex_digit(raw[i]) is .Some(d) {
+                unit = ((unit << 4) | d) & 0xffff
+                i += 1
+            }
+            if unit >= 0xd800 && unit < 0xdc00 {
+                high = unit
+            } else if unit >= 0xdc00 && unit < 0xe000 {
+                if high != 0 { out.push_scalar(0x10000 + ((high - 0xd800) << 10) + (unit - 0xdc00)) }
+                high = 0
+            } else {
+                out.push_scalar(unit)
+                high = 0
+            }
+        } else if e == 'n' {
+            out.push_byte('\n')
+        } else if e == 't' {
+            out.push_byte('\t')
+        } else if e == 'r' {
+            out.push_byte('\r')
+        } else if e == '"' || e == '\\' || e == '\'' || e == '?' {
+            out.push_byte(e)
+        }
+    }
+    let text = out.into_str_lossy()
+    if text == "@Invalid()" { "" } else if text.starts_with("@@") { text[1..].clone() } else { text }
+}
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) } else if b >= 'a' && b <= 'f' { .Some((b - 'a').to_u32() + 10) } else if b >= 'A' && b <= 'F' { .Some((b - 'A').to_u32() + 10) } else { .None }
+}
+
+/// `text` as QSettings reads it back. It has no control characters.
+pub fn quoted(text: str) -> str {
+    let at = if text.starts_with("@") { "@" } else { "" }
+    "\"$at${text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+pub fn with_number(data: [u8], key: str, n: u64) -> Vec<u8> { with_raw(data, key, "$n") }
+
+pub fn with_text(data: [u8], key: str, text: str) -> Vec<u8> { with_raw(data, key, quoted(text)) }
+
+/// The file with `key` set, every other byte as it was.
+priv fn with_raw(data: [u8], key: str, raw: str) -> Vec<u8> {
+    let ini = ini_of(data)
+    let out = std.bytes.Bytes.with_capacity(data.len() + 64)
+    let last = data.len()
+    for s in ini.slots {
+        if s.key == key {
+            out.clear()
+            out.push_bytes(data[0..s.from])
+            out.push_str(raw)
+            out.push_bytes(data[s.to..])
+        }
+        last = s.to
+    }
+    if out.len() > 0 { return out.into_vec() }
+    // After the last key, so it stays in [General] with the sections below untouched.
+    let nl = std.bytes.find_byte(data, 0, data.len(), '\n')
+    let eol = if nl > 0 && nl < data.len() && data[nl - 1] == '\r' { "\r\n" } else { "\n" }
+    let at = std.bytes.find_byte(data, last, data.len(), '\n') + 1
+    if at > data.len() {
+        out.push_bytes(data)
+        if data.len() > 0 { out.push_str(eol) }
+        at = data.len()
+    } else {
+        out.push_bytes(data[0..at])
+    }
+    out.push_str("$key=$raw$eol")
+    out.push_bytes(data[at..])
+    out.into_vec()
+}

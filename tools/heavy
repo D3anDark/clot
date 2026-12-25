@@ -1,0 +1,28 @@
+#!/bin/bash
+# Runs one heavy command at a time for the whole machine: tools/heavy blood test
+# Waits while another compiler or build is busy, or less than 8 GB of memory is available.
+set -u
+lock="${XDG_CACHE_HOME:-$HOME/.cache}/clot-heavy.lock"
+if [ "${CLOT_HEAVY_HELD:-}" != 1 ]; then
+    # -o: a child that outlives the command must not keep the lock.
+    CLOT_HEAVY_HELD=1 exec flock -o "$lock" "$0" "$@"
+fi
+export PATH="$HOME/.blood/bin:$PATH"
+here="$(cd "$(dirname "$0")" && pwd)"
+[ -n "${BLOOD_CC:-}" ] || { "$here/toolchain" || exit 1; export BLOOD_CC="${here%/tools}/build/toolchain/bin/cc"; }
+busy() {
+    # Exact process names: long-lived helpers such as thermald or an idle node server do not count.
+    ps -eo pcpu=,comm= | awk '$2 ~ /^(cargo|rustc|gradle|clang.*|cc1.*|ld|ld\..*|lld|tsc|go|zig|blood)$/ && $1 > 5 {print $2; exit}'
+}
+last=""
+for _ in $(seq 1 300); do
+    who="$(busy)"
+    free_mb="$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)"
+    if [ -z "$who" ] && [ "$free_mb" -ge 8192 ]; then exec "$@"; fi
+    why="${who:-memory ${free_mb} MB}"
+    [ "$why" != "$last" ] && echo "heavy: waiting for $why" >&2
+    last="$why"
+    sleep 2
+done
+echo "heavy: gave up after 10 minutes, still busy: $last" >&2
+exit 75

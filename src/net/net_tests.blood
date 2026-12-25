@@ -1,0 +1,312 @@
+namespace clot.net
+
+priv const JAR: str = "https://libraries.minecraft.net/a.jar"
+priv const ABC: str = "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+/// Answers for one address in order; the last one stays.
+priv shareable service Script {
+    fn push(move r: http.StubReply)
+    fn next() -> Option<http.StubReply>
+}
+
+priv layer ScriptMem: Script {
+    let queue: std.sync.Mutex<Vec<http.StubReply>> = std.sync.Mutex.new<Vec<http.StubReply>>([])
+    fn push(move r: http.StubReply) { std.sync.Mutex.with(queue, |mut q: Vec<http.StubReply>| q.push(r.clone())) }
+    fn next() -> Option<http.StubReply> {
+        std.sync.Mutex.with(queue, |mut q: Vec<http.StubReply>| -> Option<http.StubReply> {
+            try { Option.Some(q.remove(0)?) } catch { std.NotFound { .. } => Option.None }
+        })
+    }
+}
+
+priv layer Scripted: http.Client needs { http.Client, http.ClientStubCtrl, Script } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if Script.next() is .Some(r) { http.ClientStubCtrl.set_default_reply(Option.Some(r)) }
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+/// Asks through the stubbed client, so one stub serves both ways out.
+pub layer ViaHttp: Web needs { http.Client } {
+    fn ask(q: Ask, job: clot.Job) -> Answer fails { Miss } {
+        alive(job) catch { f => fail Miss { fault: f, again: false } }
+        let opened = http.Client.open(http.ClientRequest.get(q.url)) catch { e => fail refused(e, q.url) }
+        let a = Answer { status: opened.status, location: opened.header("Location"), pause_ms: (opened.retry_after_secs() ?? 0) * 1000 }
+        let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+        defer http.Client.close_body_quiet(move body)
+        loop {
+            let c = chunk(mut body, q.url, job)?
+            a.body.append_copy(c.data)
+            if a.body.len() > q.max { fail miss(.Refused, "over ${q.max} bytes: ${q.url}", false) }
+            if c.done { return a }
+        }
+    }
+}
+
+priv fn reply(status: u16, name: str, value: str, body: str) -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    if !name.is_empty() { headers.set(name, value) ?? () }
+    http.StubReply.Ok { status, headers, body: std.bytes.of_str(body) }
+}
+
+priv fn jar(sum: str, size: u64) -> clot.Download {
+    clot.Download { url: JAR, path: "libraries/a.jar", sum: .Sha1(sum.clone()), size }
+}
+
+priv fn outcome(dir: str, items: Vec<clot.Download>, job: clot.Job) -> Option<clot.FaultKind> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } {
+    try {
+        fetch(clot.Dirs { data: dir.clone(), share: "/nowhere" }, items, .Libraries, job)?
+        Option.None
+    } catch { f => Option.Some(f.kind) }
+}
+
+priv fn got(max: u64, job: clot.Job) -> Option<clot.FaultKind> needs { std.sys.Clock, Web } {
+    try {
+        let _ = get(JAR, max, job)?
+        Option.None
+    } catch { f => Option.Some(f.kind) }
+}
+
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+test "an address off the list never leaves" {
+    for u in ["http://libraries.minecraft.net/a", "https://example.com/a", "https://libraries.minecraft.net:8443/a", "https://libraries.minecraft.net.example.com/a", "https://a@libraries.minecraft.net/a"] {
+        let ok = try { let _ = allowed(u)?; true } catch { m => { assert m.fault.kind == .Refused; false } }
+        assert !ok
+    }
+    let _ = allowed(JAR) catch { _ => { assert false; return } }
+}
+
+test "each file is fetched once and a second run asks for nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), ScriptMem, Scripted, ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        http.ClientStubCtrl.on_get("/a.jar", 200, "abc")
+        http.ClientStubCtrl.on_get("/b.jar", 200, "abc")
+        let items: Vec<clot.Download> = [jar(ABC, 3), jar(ABC, 3), clot.Download { url: "https://libraries.minecraft.net/b.jar", path: "x/./b.jar", sum: .Sha256("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), size: 0 }]
+        assert outcome(t.path(), items, job) == Option.None
+        assert http.ClientStubCtrl.request_count() == 2
+        assert std.sys.Fs.read_text(t.join("libraries/a.jar")?)? == "abc"
+        assert names(t.join("x")?) == ["b.jar"]
+        assert outcome(t.path(), items, job) == Option.None
+        assert http.ClientStubCtrl.request_count() == 2
+        assert outcome(t.path(), [jar(ABC, 3), jar("00", 3)], job) == Option.Some(clot.FaultKind.BadData)
+        assert outcome(t.path(), [clot.Download { url: JAR, path: "../a", sum: .None, size: 0 }], job) == Option.Some(clot.FaultKind.Refused)
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+priv struct Case {
+    replies: Vec<http.StubReply>
+    want: Option<clot.FaultKind>
+    asked: u64
+    waited_ms: u64
+}
+
+test "retries, pauses, redirects and wrong bodies" {
+    let cases: Vec<Case> = [
+        Case { replies: [reply(503, "", "", ""), reply(503, "", "", ""), reply(500, "", "", ""), reply(200, "", "", "abc")], want: Option.None, asked: 4, waited_ms: 3500 },
+        Case { replies: [reply(503, "", "", "")], want: Option.Some(.Offline), asked: 4, waited_ms: 3500 },
+        Case { replies: [reply(429, "Retry-After", "7", ""), reply(200, "", "", "abc")], want: Option.None, asked: 2, waited_ms: 7000 },
+        Case { replies: [reply(429, "Retry-After", "99999", ""), reply(200, "", "", "abc")], want: Option.None, asked: 2, waited_ms: 20000 },
+        Case { replies: [reply(404, "", "", "")], want: Option.Some(.Missing), asked: 1, waited_ms: 0 },
+        Case { replies: [reply(403, "", "", "")], want: Option.Some(.Refused), asked: 1, waited_ms: 0 },
+        Case { replies: [reply(302, "Location", "/b.jar", ""), reply(200, "", "", "abc")], want: Option.None, asked: 2, waited_ms: 0 },
+        Case { replies: [reply(302, "Location", "https://example.com/b.jar", "")], want: Option.Some(.Refused), asked: 1, waited_ms: 0 },
+        Case { replies: [reply(302, "Location", "http://libraries.minecraft.net/b.jar", "")], want: Option.Some(.Refused), asked: 1, waited_ms: 0 },
+        Case { replies: [reply(302, "Location", "/a.jar", "")], want: Option.Some(.Refused), asked: 6, waited_ms: 0 },
+        Case { replies: [reply(200, "", "", "ab")], want: Option.Some(.BadData), asked: 4, waited_ms: 3500 },
+        Case { replies: [reply(200, "", "", "abcd")], want: Option.Some(.BadData), asked: 4, waited_ms: 3500 },
+        Case { replies: [reply(200, "", "", "abd"), reply(200, "", "", "abc")], want: Option.None, asked: 2, waited_ms: 500 },
+        Case { replies: [reply(200, "", "", "abd")], want: Option.Some(.BadData), asked: 4, waited_ms: 3500 },
+        Case { replies: [http.StubReply.Err { kind: .Dns { host: "x", detail: "down" } }], want: Option.Some(.Offline), asked: 4, waited_ms: 3500 },
+        Case { replies: [http.StubReply.Err { kind: .Tls { kind: .UnknownCa, detail: "ca" } }], want: Option.Some(.BadData), asked: 1, waited_ms: 0 },
+        Case { replies: [http.StubReply.BodyErr { status: 200, headers: http.ClientHeaders.new(), prefix: std.bytes.of_str("ab"), kind: .BodyRead { detail: "cut" } }], want: Option.Some(.Offline), asked: 4, waited_ms: 3500 },
+    ]
+    for i in 0..cases.len() {
+        let c = cases[i]
+        provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), ScriptMem, Scripted, ViaHttp } {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let job = clot.Job.new(4)
+            defer clot.Job.close(move job)
+            for r in c.replies { Script.push(r.clone()) }
+            let from = std.sys.Clock.now()
+            let end = outcome(t.path(), [jar(ABC, 3)], job)
+            assert (i, end, http.ClientStubCtrl.request_count(), (std.sys.Clock.now() - from) / 1_000_000) == (i, c.want, c.asked, c.waited_ms)
+            assert http.ClientStubCtrl.open_body_count() == 0
+            let left: Vec<str> = if c.want is .None { ["a.jar"] } else { [] }
+            assert names(t.join("libraries")?) == left
+        }
+    }
+}
+
+test "get keeps its limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), ScriptMem, Scripted, ViaHttp } {
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        http.ClientStubCtrl.on_get("/a.jar", 200, "abc")
+        assert (get(JAR, 3, job) catch { clot.Fault { .. } => [] }) == std.bytes.of_str("abc")
+        assert got(2, job) == Option.Some(clot.FaultKind.Refused)
+        assert http.ClientStubCtrl.open_body_count() == 0
+        job.cancel.store(true, .Release)
+        assert got(3, job) == Option.Some(clot.FaultKind.Canceled)
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "one missing file stops the rest and leaves no temporary files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), ScriptMem, Scripted, ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        http.ClientStubCtrl.set_chunk_size(1)
+        http.ClientStubCtrl.on_get("/gone", 404, "")
+        http.ClientStubCtrl.set_default_reply(Option.Some(reply(200, "", "", "abc")))
+        let items: Vec<clot.Download> = []
+        for i in 0..200 { items.push(clot.Download { url: "https://libraries.minecraft.net/$i", path: "d/$i", sum: .Sha1(ABC), size: 3 }) }
+        items.push(clot.Download { url: "https://libraries.minecraft.net/gone", path: "d/100a", sum: .Sha1(ABC), size: 3 })
+        assert outcome(t.path(), items, job) == Option.Some(clot.FaultKind.Missing)
+        assert http.ClientStubCtrl.open_body_count() == 0
+        for n in names(t.join("d")?) { assert !n.contains(".part") }
+    }
+}
+
+test "cancel during a download leaves nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), ScriptMem, Scripted, ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        let size = 4u64 << 20
+        http.ClientStubCtrl.set_chunk_size(16)
+        http.ClientStubCtrl.on_bytes(.Get, .Any, 200, std.bytes.of_str("0".repeat(size)))
+        let dir = t.path().clone()
+        let seen = false
+        let ended = scope {
+            let work = fork { outcome(dir, [jar(ABC, size)], job) }
+            for _ in 0..1_000_000 {
+                if !names("$dir/libraries").is_empty() { seen = true; break }
+                std.tasks.fiber_yield()
+            }
+            job.cancel.store(true, .Release)
+            work.join_ok()
+        }
+        assert seen && ended == Option.Some(clot.FaultKind.Canceled)
+        assert names(t.join("libraries")?).is_empty()
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "cancel ends the wait before a retry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), ViaHttp } {
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        http.ClientStubCtrl.set_default_reply(Option.Some(reply(503, "Retry-After", "20", "")))
+        let from = std.sys.Clock.now()
+        let seen = false
+        let ended = scope {
+            let work = fork { got(9, job) }
+            for _ in 0..1_000_000 {
+                if http.ClientStubCtrl.request_count() > 0 { seen = true; break }
+                std.tasks.fiber_yield()
+            }
+            job.cancel.store(true, .Release)
+            work.join_ok()
+        }
+        assert seen && ended == Option.Some(clot.FaultKind.Canceled)
+        assert http.ClientStubCtrl.request_count() == 1
+        assert std.sys.Clock.now() - from < 5_000_000_000
+    }
+}
+
+test "a checksum may be in upper case" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        http.ClientStubCtrl.on_get("/a.jar", 200, "abc")
+        assert outcome(t.path(), [jar(ABC.upper(), 3), jar(ABC, 3)], job) == Option.None
+    }
+}
+
+test "what a killed download left is removed, a live one stays" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(4)
+        defer clot.Job.close(move job)
+        let dir = t.join("libraries")?
+        std.sys.Fs.make_dir_all(dir)?
+        for name in ["a.jar.0011223344556677.part", "a.jar.8899aabbccddeeff.part", "b.jar.0011223344556677.part", "a.jar.mine.part"] { std.sys.Fs.write_atomic("$dir/$name", "half")? }
+        let live = std.sys.Fs.open("$dir/a.jar.8899aabbccddeeff.part", .Read)?
+        defer std.sys.Fs.close_quiet(move live)
+        std.sys.Fs.lock(live, .ExclusiveNonBlocking)?
+        http.ClientStubCtrl.on_get("/a.jar", 200, "abc")
+        assert outcome(t.path(), [jar(ABC, 3)], job) == Option.None
+        assert names(dir) == ["a.jar", "a.jar.8899aabbccddeeff.part", "a.jar.mine.part", "b.jar.0011223344556677.part"]
+    }
+}
+
+test "a request quotes everything for curl" {
+    let text = request(Ask { url: "https://api.modrinth.com/v2", body: .Some("{\"a\":\"b\\n\"}\n--next = x"), max: 1 })
+    assert text.contains("url = \"https://api.modrinth.com/v2\"\n")
+    assert text.ends_with("data-raw = \"{\\\"a\\\":\\\"b\\\\n\\\"}\\n--next = x\"\n")
+}
+
+test "a modpack and a key reach curl through its input" {
+    let send = request(Ask { url: "https://codes.example/v1/packs", max: 1, pack: "/a \"b\"/p" })
+    assert send.contains("proto = \"=https\"\n") && send.ends_with("header = \"Content-Type: application/x-modrinth-modpack+zip\"\ndata-binary = \"@/a \\\"b\\\"/p\"\n")
+    let drop = request(Ask { url: "http://127.0.0.1:1/v1/packs/A", max: 1, bearer: "ab" })
+    assert drop.contains("proto = \"=http\"\n") && drop.ends_with("request = \"DELETE\"\nheader = \"Authorization: Bearer ab\"\n")
+}
+
+test "a server from a setting needs HTTPS or this computer" {
+    for (url, from) in [("https://codes.example/v1/x", "https://codes.example"), ("https://codes.example:8443", "https://codes.example:8443"), ("http://127.0.0.1:80/x?y", "http://127.0.0.1:80"), ("http://127.0.0.1", "http://127.0.0.1")] { assert origin(url)? == from }
+    for url in ["", "https://", "http://codes.example", "http://localhost", "http://127.0.0.1.evil.com", "http://127.0.0.1@evil.com", "http://127.0.0.1:80@evil.com", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:+1", "https://a:1:2", "https://a?b", "https://http://a", "HTTPS://a", "ftp://127.0.0.1", "https://a\nb"] {
+        assert (try { let _ = origin(url)?; "ok" } catch { f => "${f.kind}" }).ends_with("Refused")
+    }
+}
+
+test "an answer is read past the informational blocks" {
+    let q = Ask { url: JAR, max: 3 }
+    let a = answer("HTTP/1.1 100 Continue\r\n\r\nHTTP/2 429 \r\nRetry-After: 7\r\nlocation: /b\r\n\r\nabc", q) catch { _ => { assert false; return } }
+    assert a == Answer { status: 429, location: .Some("/b"), pause_ms: 7000, body: std.bytes.of_str("abc") }
+    for bad in ["", "HTTP/2 200", "nonsense\r\n\r\n", "HTTP/2 200\r\n\r\nabcd"] {
+        assert (try { let _ = answer(bad, q)?; "read" } catch { m => m.fault.detail }).ends_with(": $JAR")
+    }
+}
+
+test "files of unknown size have a limit together" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        http.ClientStubCtrl.on_get("/a.jar", 200, "abc")
+        let dirs = clot.Dirs { data: t.path().clone(), share: "" }
+        let items = [clot.Download { url: JAR, path: "x/$i.jar", sum: .None, size: 0 } for i in 0..3]
+        assert fetch_upto(dirs, items, 9, .Mods, job)? == 9
+        assert (try { let _ = fetch_upto(dirs, items, 8, .Mods, job)?; "ok" } catch { f => "${f.kind}" }) == "FaultKind.Disk"
+    }
+}
+
+test "a pack may name any server on the internet and none at home" {
+    for u in ["https://example.org/a.zip", "https://www.dropbox.com/s/x/a.zip?dl=1"] { let _ = public(u) catch { _ => { assert false; return } } }
+    for u in ["http://example.org/a", "https://example.org:8443/a", "https://127.0.0.1/a", "https://[::1]/a", "https://localhost/a", "https://router.lan/a", "https://nas.local./a", "https://0x7f.1/a", "https://printer/a"] {
+        let ok = try { let _ = public(u)?; true } catch { m => { assert m.fault.kind == .Refused; false } }
+        assert !ok
+    }
+}

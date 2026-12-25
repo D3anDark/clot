@@ -1,0 +1,155 @@
+namespace clot.screens
+
+// Where the pages of an instance meet: each was written alone.
+
+/// What the pages asked for since the last call, pictures and the Home list of worlds left out.
+priv fn seam_asks(mut s: State) -> Vec<clot.Errand> {
+    let out: Vec<clot.Errand> = []
+    for e in s.effects { if e is .Send(c) && c is .Do(what) && !(what is .Pictures { .. }) { out.push(what.clone()) } }
+    s.effects.clear()
+    out
+}
+
+priv fn seam_list(files: Vec<str>) -> clot.Event {
+    .Did(.Addons { id: "b", list: [an_addon(.Mod, f.clone(), f.clone()) for f in files], troubles: [], pack: .None, unfinished: false })
+}
+
+/// The Mods tab of "b", with a loader and one mod.
+priv fn on_mods() -> State {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Mods))
+    s.apply(parts_sheet("b", "custom.optifine"))
+    s.apply(seam_list(["a.jar"]))
+    s.effects.clear()
+    s
+}
+
+priv fn seam_hit() -> clot.Hit { a_hit(3, "Mod 3") }
+
+test "Find opens from Mods, installs there, and back on Mods shows the new list" {
+    let s = on_mods()
+    s.update(.Mods(.Find("")))
+    assert s.screen == .Find && s.finder.instance == "b" && s.finder.have.is_empty()
+    s.tick(1, 1000000)
+    assert seam_asks(mut s).contains(.Addons("b"))
+    s.apply(seam_list(["a.jar"]))
+    s.apply(.Did(.Found { query: find_query(.Mod, "", "b", 0), hits: [seam_hit()], total: 1 }))
+    s.update(.Finder(.Open("p3")))
+    s.tick(2, 1000000)
+    s.apply(.Did(.Releases { project: "p3", instance: "b", list: [a_release("9", "release")] }))
+    s.update(.Finder(.Install))
+    let what: clot.Errand = .Add { id: "b", site: .Modrinth, project: "p3", version_id: "9" }
+    s.tick(3, 1000000)
+    assert seam_asks(mut s).contains(what)
+    s.apply(.Did(.Added { id: "b", files: ["new.jar"] }))
+    // The list the worker sends by itself, with the project of the new file.
+    let new = an_addon(.Mod, "new.jar", "new.jar")
+    new.project = "p3"
+    s.apply(a_list("b", [an_addon(.Mod, "a.jar", "a.jar"), new]))
+    s.apply(.Did(.Done(what)))
+    assert s.mods.list.len() == 2 && s.finder.have.contains("p3") && !s.working()
+    s.update(.Back)
+    s.update(.Back)
+    assert s.screen == .Instance && s.tab == .Mods && s.mods.list.len() == 2
+    s.apply(seam_list(["a.jar", "new.jar"]))
+    assert s.mods.due == 0 && s.mods.list.len() == 2
+}
+
+test "Find for a missing mod asks by its name at once, also over earlier results" {
+    let s = on_mods()
+    s.update(.Mods(.Find("")))
+    s.tick(1, 1000000)
+    s.apply(.Did(.Found { query: find_query(.Mod, "", "b", 0), hits: [seam_hit()], total: 1 }))
+    s.update(.Back)
+    s.effects.clear()
+    s.update(.Mods(.Find("Sodium")))
+    s.tick(s.now_ms, 1000000)
+    assert seam_asks(mut s).contains(.Search(find_query(.Mod, "Sodium", "b", 0)))
+}
+
+test "releases reach the page that asked" {
+    let pack: clot.Errand = .Releases { site: .Modrinth, project: "pk", kind: .Pack, instance: "" }
+    let s = on_mods()
+    s.apply(.Did(.Addons { id: "b", list: [an_addon(.Mod, "a.jar", "a")], troubles: [], pack: .Some(clot.Pack { project: "pk", version_id: "1", name: "Pack", version: "1" }), unfinished: false }))
+    s.effects.clear()
+    s.update(.Mods(.Versions))
+    assert seam_asks(mut s) == [pack]
+    s.apply(.Did(.Releases { project: "pk", instance: "", list: [a_release("9", "release")] }))
+    assert s.mods.releases.len() == 1 && s.mods.leaf_load == .Ready && s.finder.releases is .None
+    // An open project of Find is not the pack of the instance.
+    s.update(.Back)
+    s.update(.Mods(.Find("")))
+    s.tick(1, 1000000)
+    s.apply(.Did(.Found { query: find_query(.Mod, "", "b", 0), hits: [seam_hit()], total: 1 }))
+    s.update(.Finder(.Open("p3")))
+    s.tick(2, 1000000)
+    s.apply(.Did(.Releases { project: "p3", instance: "b", list: [a_release("7", "release"), a_release("6", "beta")] }))
+    assert s.finder.releases is .Some(r) && r.len() == 2
+    assert s.mods.releases.len() == 1
+}
+
+test "a fault of releases ends the wait of the page that asked and of no other" {
+    let s = on_mods()
+    s.update(.Mods(.Find("")))
+    s.tick(1, 1000000)
+    s.apply(.Did(.Found { query: find_query(.Mod, "", "b", 0), hits: [seam_hit()], total: 1 }))
+    s.update(.Finder(.Open("p3")))
+    s.tick(2, 1000000)
+    s.apply(fault(.Do(.Releases { site: .Modrinth, project: "p3", kind: .Mod, instance: "b" }), .Offline))
+    assert s.finder.releases_why is .Some(_) && s.finder.listing is .None && s.trouble is .None && s.mods.leaf == .List
+}
+
+test "tabs switched while answers are under way leave no page waiting and show no other instance" {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    for t in [Tab.Mods, .Worlds, .Servers, .Shots, .Mods, .Shots, .Servers, .Worlds, .Mods] {
+        s.update(.Tab(t))
+    }
+    let asked = seam_asks(mut s)
+    s.update(.Show("a"))
+    s.update(.Tab(.Worlds))
+    s.update(.Tab(.Mods))
+    let again = seam_asks(mut s)
+    // The answers come late: the first ones are of the instance that was left.
+    for what in asked { s.apply(fault(.Do(what.clone()), .Offline)) }
+    assert s.mods.load != .Failed && s.mods.of == "a"
+    s.apply(seam_list(["b.jar"]))
+    assert s.mods.list.is_empty()
+    for what in again { s.apply(fault(.Do(what.clone()), .Offline)) }
+    s.tick(1, 1000000)
+    assert !s.mods_wait() && !s.places_wait() && !s.shots_wait() && !s.finder_waits()
+    assert s.mods.load == .Failed
+}
+
+test "Back leaves a page of a tab before it leaves the instance" {
+    let s = on_mods()
+    s.update(.Mods(.Saving))
+    s.update(.Back)
+    assert s.screen == .Instance && s.mods.leaf == .List
+    s.update(.Back)
+    assert s.screen == .Home
+}
+
+test "a pack opened from New makes an instance" {
+    let s = loaded()
+    s.update(.Go(.New))
+    s.update(.Finder(.Packs))
+    assert s.screen == .Find && s.finder.instance.is_empty()
+    s.update(.Finder(.File("/packs/a.mrpack")))
+    s.update(.Finder(.OpenFile))
+    let what: clot.Errand = .OpenPack { file: "/packs/a.mrpack", name: "" }
+    s.tick(1, 1000000)
+    assert seam_asks(mut s).contains(what)
+    let had = s.instances.len()
+    let list = s.instances.clone()
+    let made = list[0].clone()
+    made.id = "made"
+    list.push(made)
+    // What the worker sends once the pack is in.
+    s.apply(.Instances(list))
+    s.apply(.Created("made"))
+    s.apply(.Did(.Done(what)))
+    assert s.instances.len() == had + 1 && s.screen == .Instance && s.selected == "made"
+    assert !s.working() && s.finder.file.is_empty()
+}

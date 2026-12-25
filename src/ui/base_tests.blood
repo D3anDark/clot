@@ -1,0 +1,195 @@
+namespace clot.screens
+
+priv fn list_of(ids: Vec<str>) -> Vec<clot.Version> { [clot.Version { id: id.clone(), kind: if id.contains("beta") { "beta" } else { "release" }, released: "" } for id in ids] }
+
+priv fn answered(loader: clot.Loader, version: str, ids: Vec<str>) -> clot.Event { .Loaders { loader, version: version.clone(), list: list_of(ids) } }
+
+/// The New form with the versions 2.0, 1.9 and 1.8, the first one chosen.
+priv fn on_new() -> State {
+    let s = loaded()
+    s.update(.Go(.New))
+    s.apply(.Versions(list_of(["2.0", "1.9", "1.8"])))
+    let _ = turn(mut s, 1)
+    s.apply(.Versions(list_of(["2.0", "1.9", "1.8"])))
+    s
+}
+
+priv fn parts_of(id: str, version: str, build: str, more: Vec<str>) -> clot.Event {
+    let parts: Vec<clot.Part> = [clot.Part { uid: "net.minecraft", version: version.clone() }]
+    if !build.is_empty() { parts.push(clot.Part { uid: "net.fabricmc.fabric-loader", version: build.clone() }) }
+    for uid in more { parts.push(clot.Part { uid: uid.clone(), version: "1" }) }
+    .Sheet { id: id.clone(), own: [], common: [], parts, asks: [] }
+}
+
+/// The Version tab of instance "b", which runs 1.9 with Fabric 0.5 and has one other part.
+priv fn on_tab() -> State {
+    let s = loaded()
+    s.versions = list_of(["2.0", "1.9", "1.8"])
+    s.update(.Show("b"))
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Version))
+    s.apply(parts_of("b", "1.9", "0.5", ["extra"]))
+    let _ = turn(mut s, 1)
+    s
+}
+
+test "a new instance waits for the loader version and takes the best one" {
+    let s = on_new()
+    s.update(.Base(.Loader(.Some(.Fabric))))
+    assert s.create_problem() is .Some(.BuildsLoading)
+    s.update(.Create)
+    assert !s.creating
+    assert turn(mut s, 2).contains("loaders:net.fabricmc.fabric-loader:2.0")
+    assert !turn(mut s, 3).contains("loaders:")
+    s.apply(answered(.Fabric, "2.0", ["0.7-beta", "0.6", "0.5"]))
+    assert s.build() == "0.6" && s.create_problem() is .None
+    s.update(.Base(.Move(1)))
+    assert s.build() == "0.5"
+    s.effects.clear()
+    s.update(.Create)
+    assert s.effects.any(|e| e is .Send(.Create { version, loader: .Some(.Fabric), loader_version, .. }) && version == "2.0" && loader_version == "0.5")
+}
+
+test "a late answer is dropped and a held list is not asked for again" {
+    let s = on_new()
+    s.update(.Base(.Loader(.Some(.Fabric))))
+    let _ = turn(mut s, 2)
+    s.update(.PickVersion("1.9"))
+    // One question at a time.
+    assert !turn(mut s, 3).contains("loaders:")
+    s.apply(answered(.Fabric, "2.0", ["0.6"]))
+    assert s.build().is_empty() && s.base.held.is_empty()
+    assert turn(mut s, 4).contains("loaders:net.fabricmc.fabric-loader:1.9")
+    s.apply(answered(.Fabric, "1.9", ["0.4"]))
+    s.update(.Base(.Loader(.Some(.Quilt))))
+    assert turn(mut s, 5).contains("loaders:org.quiltmc.quilt-loader:1.9")
+    s.update(.Base(.Loader(.None)))
+    s.apply(answered(.Quilt, "1.9", ["1"]))
+    assert s.base.held.len() == 1 && s.create_problem() is .None
+    s.update(.Base(.Loader(.Some(.Fabric))))
+    assert s.build() == "0.4" && !turn(mut s, 6).contains("loaders:")
+}
+
+test "a loader version picked for one game version does not follow to another" {
+    let s = on_new()
+    s.update(.Base(.Loader(.Some(.Fabric))))
+    s.apply(answered(.Fabric, "2.0", ["0.6", "0.5"]))
+    s.update(.Base(.Build("0.5")))
+    s.update(.PickVersion("1.9"))
+    assert s.build().is_empty()
+    s.apply(answered(.Fabric, "1.9", ["0.3"]))
+    assert s.build() == "0.3"
+}
+
+test "no loader version and a failure keep Create off, and a retry asks again" {
+    let s = on_new()
+    s.update(.Base(.Loader(.Some(.Forge))))
+    let _ = turn(mut s, 2)
+    s.apply(fault(.Loaders { loader: .Forge, version: "2.0" }, .Offline))
+    assert s.create_problem() is .Some(.BuildsFailed) && !turn(mut s, 3).contains("loaders:")
+    s.update(.Base(.Retry))
+    assert turn(mut s, 4).contains("loaders:net.minecraftforge:2.0")
+    s.apply(answered(.Forge, "2.0", []))
+    assert s.create_problem() is .Some(.BuildsNone) && !turn(mut s, 5).contains("loaders:")
+}
+
+test "a bounded number of lists is held" {
+    let s = on_new()
+    s.update(.Base(.Loader(.Some(.Fabric))))
+    for i in 0..20u64 {
+        s.update(.PickVersion("1.$i"))
+        s.apply(answered(.Fabric, "1.$i", ["0.1"]))
+    }
+    assert s.base.held.len() == HELD && s.build() == "0.1"
+}
+
+test "an open instance shows what it runs and changes only what was picked" {
+    let s = on_tab()
+    assert s.chosen() == "1.9" && s.loader() is .Some(.Fabric) && s.build() == "0.5"
+    assert s.change_problem() is .Some(.SameVersion)
+    s.update(.Base(.Change))
+    assert turn(mut s, 2).is_empty()
+    // The list of loader versions is asked for once somebody looks.
+    s.update(.Base(.Side(.Loader)))
+    assert turn(mut s, 3).contains("loaders:net.fabricmc.fabric-loader:1.9")
+    s.apply(answered(.Fabric, "1.9", ["0.6", "0.5"]))
+    assert s.build() == "0.5" && s.change_problem() is .Some(.SameVersion)
+    s.update(.Base(.Build("0.6")))
+    s.update(.Base(.Change))
+    s.update(.Base(.Change))
+    assert turn(mut s, 4) == "base:1.9:0.6:b"
+    // The failed change leaves the pick, the finished one becomes what runs.
+    s.apply(fault(.Change { id: "b", change: .Base { version: "1.9", loader: .Some(.Fabric), loader_version: "0.6" } }, .Disk))
+    s.apply(parts_of("b", "1.9", "0.5", ["extra"]))
+    assert s.build() == "0.6" && s.change_problem() is .None
+    s.apply(parts_of("b", "1.9", "0.6", ["extra"]))
+    assert s.change_problem() is .Some(.SameVersion)
+    s.update(.Base(.Loader(.None)))
+    s.update(.Base(.Change))
+    assert turn(mut s, 5) == "base:1.9::b"
+}
+
+test "a filter hides the version of an instance and does not change it" {
+    let s = on_tab()
+    s.update(.Search("2.0"))
+    s.update(.Filter(.Old))
+    assert s.chosen() == "1.9" && s.change_problem() is .Some(.SameVersion)
+    s.version = "1.8"
+    s.update(.Go(.Home))
+    s.update(.Go(.New))
+    assert s.version == "1.8" && s.search.is_empty() && s.kind == .Release && s.loader() is .None
+}
+
+test "a running game locks its version and parts" {
+    let s = on_tab()
+    s.update(.PickVersion("2.0"))
+    s.apply(.Started(a_run("r1", "b", .Running)))
+    assert s.change_problem() is .Some(.PartsGameRuns)
+    s.update(.Base(.Change))
+    s.update(.Base(.Enable { uid: "extra", on: false }))
+    s.update(.Base(.Drop("extra")))
+    s.update(.Base(.Drop("extra")))
+    let out = turn(mut s, 2)
+    assert !out.contains("base:") && !out.contains("enable:") && !out.contains("drop:")
+}
+
+test "a part turned off stays in reach and a removal needs two presses" {
+    let s = on_tab()
+    s.update(.Base(.Enable { uid: "extra", on: false }))
+    assert turn(mut s, 2) == "enable:extra:false:b"
+    s.apply(.Sheet { id: "b", own: [], common: [], parts: [clot.Part { uid: "net.minecraft", version: "1.9" }, clot.Part { uid: "net.fabricmc.fabric-loader", version: "0.5", on: false }, clot.Part { uid: "extra", version: "1", on: false }], asks: [] })
+    assert s.base.now.loader is .None
+    s.update(.Base(.Enable { uid: "extra", on: true }))
+    assert turn(mut s, 3) == "enable:extra:true:b"
+    s.apply(parts_of("b", "1.9", "0.5", ["extra", "more"]))
+    s.update(.Base(.Drop("extra")))
+    s.update(.Base(.Drop("more")))
+    s.update(.Base(.Keep))
+    s.update(.Base(.Drop("extra")))
+    assert turn(mut s, 4).is_empty()
+    s.update(.Base(.Drop("extra")))
+    assert turn(mut s, 5) == "drop:extra:b"
+}
+
+test "a canceled loader list is not a failure" {
+    let s = used(.En)
+    s.update(.Go(.New))
+    s.apply(.Versions(some_versions()))
+    s.update(.Base(.Loader(.Some(.Fabric))))
+    s.tick(1, 1000000000)
+    s.apply(fault(.Loaders { loader: .Fabric, version: s.chosen() }, .Canceled))
+    assert s.base.failed is .None && !s.slow.contains(.Loaders)
+}
+
+test "a new instance with an old id has no pick of the old one" {
+    let s = on_tab()
+    s.update(.PickVersion("2.0"))
+    s.apply(.Instances([an_instance("a", "Alpha", 5)]))
+    s.apply(.Trashed("b"))
+    s.apply(.Instances([an_instance("a", "Alpha", 5), an_instance("b", "Beta", 0)]))
+    s.update(.Show("b"))
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Version))
+    s.apply(parts_of("b", "1.9", "", []))
+    assert s.chosen() == "1.9"
+}

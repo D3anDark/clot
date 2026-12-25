@@ -1,0 +1,168 @@
+namespace clot.jar
+
+/// What a mod says about itself.
+@derive(Eq, Show)
+pub struct About {
+    pub id: str
+    pub name: str
+    pub version: str
+    /// `fabric`, `quilt`, `forge` or `neoforge`. Empty when the file does not say.
+    pub loaders: Vec<str>
+    /// Ids of the mods it does not start without, and those it does not start with.
+    pub needs: Vec<Wants>
+    pub breaks: Vec<Wants>
+    /// Other ids it answers to, nested jars included.
+    pub provides: Vec<str>
+}
+
+/// `range` is as written, in the syntax of the loader.
+@derive(Eq, Show)
+pub struct Wants { pub id: str, pub range: str }
+
+priv const METADATA_MAX: u64 = 1_048_576
+/// A signed jar lists every file in its manifest.
+priv const MANIFEST_MAX: u64 = 4_194_304
+/// How deep a jar inside a jar is read and how many of them.
+priv const DEPTH_MAX: u64 = 3
+priv const NESTED_MAX: u64 = 256
+/// Everything read or unpacked from one file, nested jars and metadata.
+priv const UNPACKED_MAX: u64 = 134_217_728
+priv const JAR_MAX: u64 = 33_554_432
+/// More mods than any pack has.
+priv const FILES_MAX: u64 = 5000
+
+/// `fault` is the first thing that could not be read, so the rest may be incomplete.
+priv struct Found { mods: Vec<About>, fault: Option<clot.Fault> }
+
+/// What one file may still use.
+@derive(Copy)
+priv struct Left { jars: u64, bytes: u64 }
+
+/// Reads a mod without running anything in it. Nothing for a jar no loader knows.
+pub fn about(path: str) -> Vec<About> needs { std.sys.Fs } fails { clot.Fault } {
+    let found = look(path)?
+    let mods = found.mods.filter(|a: About| !a.id.is_empty())
+    if mods.is_empty() && found.fault is .Some(f) { fail clot.Fault { kind: f.kind, detail: "$path: ${f.detail}" } }
+    mods
+}
+
+priv fn look(path: str) -> Found needs { std.sys.Fs } fails { clot.Fault } {
+    // Without waiting, so that a pipe named like a mod cannot hold the launcher.
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail clot.Fault { kind: if e.kind == .NotFound { .Missing } else { .Disk }, detail: "$path: ${e.kind}" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail clot.Fault { kind: .Disk, detail: "$path: ${e.kind}" } }
+    if st.kind != .File { fail clot.Fault { kind: .BadData, detail: "$path is not a file" } }
+    let left = Left { jars: NESTED_MAX, bytes: UNPACKED_MAX }
+    scan(fd, [], st.len, 0, mut left) catch { f => fail clot.Fault { kind: f.kind, detail: "$path: ${f.detail}" } }
+}
+
+priv fn scan(fd: std.os.Fd, held: [u8], size: u64, depth: u64, mut left: Left) -> Found needs { std.sys.Fs } fails { clot.Fault } {
+    let all = slots(fd, held, size)?
+    let out = Found { mods: [], fault: .None }
+    for name in ["quilt.mod.json", "fabric.mod.json", "META-INF/neoforge.mods.toml", "META-INF/mods.toml", "mcmod.info", "litemod.json"] {
+        let .Some(s) = entry(all, name) else { continue }
+        // Newer mods for Forge often still carry it, out of date.
+        if name == "mcmod.info" && !(out.mods.is_empty() && out.fault.is_none()) { continue }
+        try {
+            let raw = draw(fd, held, s, METADATA_MAX, mut left)?
+            let mods = match name {
+                "quilt.mod.json" => quilt(raw)?
+                "fabric.mod.json" => fabric(raw)?
+                "mcmod.info" => old_forge(raw)?
+                "litemod.json" => litemod(raw)?
+                _ => {
+                    let built = if entry(all, "META-INF/MANIFEST.MF") is .Some(m) { built_version(draw(fd, held, m, MANIFEST_MAX, mut left)?) } else { "" }
+                    forge(raw, name[9..], built)?
+                }
+            }
+            // Beside its own file NeoForge leaves this one to Forge.
+            let only_forge = name == "META-INF/mods.toml" && entry(all, "META-INF/neoforge.mods.toml").is_some()
+            for a in mods { out.mods.push(if only_forge { About { loaders: ["forge"], ..a.clone() } } else { a.clone() }) }
+        } catch { f => note(mut out, f) }
+    }
+    let inner = About { id: "", name: "", version: "", loaders: [], needs: [], breaks: [], provides: [] }
+    for s in all {
+        if !s.name.ends_with(".jar") { continue }
+        if depth == DEPTH_MAX || left.jars == 0 {
+            note(mut out, clot.Fault { kind: .Refused, detail: "too many jars inside" })
+            break
+        }
+        left.jars -= 1
+        try {
+            let raw = draw(fd, held, s, JAR_MAX, mut left)?
+            if raw.is_empty() { fail clot.Fault { kind: .BadData, detail: "${s.name} is empty" } }
+            let found = scan(fd, raw, raw.len(), depth + 1, mut left)?
+            for a in found.mods {
+                provide_id(mut inner, a.id)
+                for p in a.provides { provide_id(mut inner, p) }
+            }
+            if found.fault is .Some(f) { note(mut out, f) }
+        } catch { f => note(mut out, f) }
+    }
+    if inner.provides.len() == LIST_MAX { note(mut out, clot.Fault { kind: .Refused, detail: "too many mods inside" }) }
+    if inner.provides.is_empty() { return out }
+    if out.mods.is_empty() { out.mods.push(inner) } else {
+        for p in inner.provides { provide_id(mut out.mods[0], p) }
+    }
+    out
+}
+
+priv fn draw(fd: std.os.Fd, held: [u8], s: Slot, max: u64, mut left: Left) -> Vec<u8> needs { std.sys.Fs } fails { clot.Fault } {
+    let room = std.num.min(max, left.bytes)
+    // Counted first, so that damaged entries use it up as well.
+    left.bytes -= std.num.min(std.num.max(s.size, s.packed), room)
+    unpack(fd, held, s, room)?
+}
+
+priv fn entry(all: Vec<Slot>, name: str) -> Option<Slot> {
+    for s in all {
+        if s.name == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn note(mut out: Found, f: clot.Fault) {
+    if out.fault.is_none() { out.fault = .Some(f.clone()) }
+}
+
+/// What would keep the game from starting, from the files alone, without the network.
+pub fn troubles(dirs: clot.Dirs, id: str) -> Vec<clot.Trouble> needs { std.sys.Fs } fails { clot.Fault } {
+    let parts = clot.store.parts(dirs, id)?
+    let every: Vec<clot.Loader> = [.Fabric, .Quilt, .Forge, .NeoForge]
+    let loaders = every.filter(|l: clot.Loader| parts.any(|p: clot.Part| p.on && p.uid == l.uid()))
+    let files: Vec<str> = []
+    for a in clot.content.addons(dirs, id)? {
+        if a.kind == .Mod && a.on { files.push(a.file.clone()) }
+    }
+    let runs: Vec<(str, str)> = []
+    // Only under its own name. Quilt answers for Fabric's loader with a version of its own choosing.
+    let named: Vec<(clot.Loader, str)> = [(.Fabric, "fabricloader"), (.Quilt, "quilt_loader"), (.Forge, "forge"), (.NeoForge, "neoforge")]
+    for (loader, name) in named {
+        for p in parts { if p.on && p.uid == loader.uid() { runs.push((name.clone(), p.version.clone())) } }
+    }
+    survey(clot.content.root(dirs, id)?, files, clot.store.instance(dirs, id)?.version, loaders, runs)?
+}
+
+/// A file that cannot be read has its own place in the list of mods. Here it only means that
+/// nobody can say what is missing.
+priv fn survey(root: str, all: Vec<str>, game: str, loaders: Vec<clot.Loader>, runs: Vec<(str, str)>) -> Vec<clot.Trouble> needs { std.sys.Fs } fails { clot.Fault } {
+    // The loader passes over any other name, such as a backup beside the jar. Forge took archives too until 1.13.
+    let zip = loaders.contains(.Forge) && fits("[1.13,)", game, "forge") != .Some(true)
+    let files = all.filter(|f| f.ends_with(".jar") || (loaders.contains(.Forge) && f.lower().ends_with(".jar")) || (zip && f.lower().ends_with(".zip")))
+    if files.is_empty() || loaders.is_empty() { return [] }
+    let mods = "$root/${clot.content.folder(.Mod)?}"
+    let whole = files.len() <= FILES_MAX
+    let held: Vec<Held> = []
+    for i in 0..std.num.min(files.len(), FILES_MAX) {
+        let found = try { look("$mods/${clot.content.plain(files[i])?}")? } catch { f => Found { mods: [], fault: .Some(f) } }
+        whole = whole && found.fault.is_none()
+        held.push(Held { file: files[i].clone(), mods: found.mods.clone(), sure: found.fault.is_none() })
+    }
+    let strict = try {
+        // Quilt also loads mods from directories under `mods`.
+        if loaders.contains(.Quilt) && whole { whole = !std.sys.Fs.list(mods)?.any(|e: std.sys.DirEntry| e.kind != .File && !e.name.starts_with(".")) }
+        // With these files the player overrules what mods ask for.
+        !(std.sys.Fs.exists("$root/config/fabric_loader_dependencies.json")? || std.sys.Fs.exists("$root/config/quilt-loader-overrides.json")?)
+    } catch { e => fail clot.Fault { kind: .Disk, detail: "$root: ${e.kind}" } }
+    judge(held, Setting { game: game.clone(), loaders: loaders.clone(), whole, strict, runs: runs.clone() })
+}

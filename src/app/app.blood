@@ -1,0 +1,204 @@
+namespace clot.app
+
+/// Prepares an instance and starts it. The window and the command line both come through here.
+pub fn play(dirs: clot.Dirs, exe: str, id: str, name: str, join: clot.Join, job: clot.Job) -> clot.Run needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    clot.launch.ready(dirs)?
+    let who = clot.auth.offline(name)?
+    let inst = clot.store.instance(dirs, id)?
+    // An update of the pack that was cut off is finished first.
+    clot.mrpack.recover(dirs, id)?
+    let parts = clot.store.parts(dirs, id)?
+    job.report(.Metadata, 0, 1)
+    let game = clot.meta.install(dirs, id, parts, job)?
+    let set = clot.config.settings(dirs, id)?
+    let java = if !set.java.is_empty() { clot.launch.chosen_java(set.java, set.any_java, game.java_majors, job)? } else {
+        clot.launch.find_java(dirs, game.java_majors, job) catch {
+            f => {
+                if f.kind != .NoJava { fail f }
+                clot.meta.bring_java(dirs, game.java_majors, job)?
+                clot.launch.find_java(dirs, game.java_majors, job)?
+            }
+        }
+    }
+    job.report(.Starting, 0, 1)
+    clot.launch.start(dirs, exe, inst, game, who, java, join)?
+}
+
+priv fn handle(dirs: clot.Dirs, exe: str, cmd: clot.Cmd, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    match cmd {
+        .Load => {
+            say(job, .Names(clot.auth.names(dirs)?))
+            lists(dirs, job)?
+            say(job, .Runs(clot.launch.runs(dirs)?))
+        }
+        .Versions => say(job, .Versions(clot.meta.versions(dirs, job)?))
+        .PickName(n) => {
+            clot.auth.pick(dirs, n)?
+            say(job, .Names(clot.auth.names(dirs)?))
+        }
+        .KeepNight(on) => clot.store.keep_night(dirs, on)?
+        .Create { name, version, biome, loader, loader_version } => {
+            let more: Vec<clot.Part> = []
+            if loader is .Some(l) { more.push(clot.Part { uid: l.uid(), version: loader_version.clone() }) }
+            let made = clot.store.create(dirs, name, version, biome, more)?
+            relist(dirs, job)
+            say(job, .Created(made.id.clone()))
+        }
+        .Play { id, without, join } => {
+            if !without && !clot.config.asks(dirs, id)?.is_empty() { say(job, .Held(id.clone())); return }
+            let names = clot.auth.names(dirs)?
+            if names.is_empty() { fail clot.Fault { kind: .Refused, detail: "no name" } }
+            say(job, .Started(play(dirs, exe, id, names[0], join, job)?))
+        }
+        .Stop(run) => clot.launch.stop(dirs, run)?
+        .Tail { instance, from } => {
+            let chunk = clot.launch.tail(dirs, instance, from, 1u64 << 20)?
+            say(job, .Log { instance: instance.clone(), chunk })
+        }
+        .Runs => say(job, .Runs(clot.launch.runs(dirs)?))
+        .Open(id) => sheet(dirs, id, job)?
+        .Change { id, change: c } => {
+            // Whatever came of it, the window then shows what is on the disk.
+            try {
+                change(dirs, id, c)?
+                if c is .Rename(_) || c is .Group(_) || c is .Base { .. } { relist(dirs, job) }
+            } catch { clot.Fault { kind, detail } => say(job, .Failed { cmd: .Change { id: id.clone(), change: c.clone() }, fault: clot.Fault { kind, detail } }) }
+            sheet(dirs, id, job) catch { clot.Fault { kind, detail } => say(job, .Failed { cmd: .Open(id.clone()), fault: clot.Fault { kind, detail } }) }
+        }
+        .Copy { id, name } => {
+            let made = clot.library.copy(dirs, id, name, job)?
+            relist(dirs, job)
+            say(job, .Copied { from: id.clone(), id: made })
+        }
+        .Trash(id) => {
+            clot.library.trash(dirs, id)?
+            relist(dirs, job)
+            say(job, .Trashed(id.clone()))
+        }
+        .HideGroup { name, hidden } => {
+            clot.library.hide_group(dirs, name, hidden)?
+            relist(dirs, job)
+        }
+        .RenameGroup { from, to } => {
+            clot.library.rename_group(dirs, from, to)?
+            relist(dirs, job)
+        }
+        .Sharing => say(job, .Sharing(clot.options.sharing(dirs)?))
+        .Share { sharing, source } => {
+            clot.options.share(dirs, sharing, source)?
+            say(job, .Sharing(clot.options.sharing(dirs)?))
+        }
+        .Loaders { loader, version } => say(job, .Loaders { loader, version: version.clone(), list: clot.meta.loaders(dirs, loader, version, job)? })
+        .Homes => say(job, .Homes(clot.library.prism_homes()?))
+        .Shelf(from) => say(job, .Shelf { home: from.clone(), list: clot.library.prism_instances(from)? })
+        .Import { home, ids } => {
+            let made = clot.library.import(dirs, home, ids, job)?
+            relist(dirs, job)
+            say(job, .Imported(made))
+        }
+        .Do(what) => errand(dirs, what, job)?
+    }
+}
+
+priv fn change(dirs: clot.Dirs, id: str, c: clot.Change) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    match c {
+        .Set { key, value } => clot.config.set(dirs, id, key, value)?
+        // A list that changed meanwhile comes back with the sheet, and the player reads it again.
+        .Approve { seen } => { let _ = clot.config.approve(dirs, id, seen)? }
+        .Rename(name) => clot.library.rename(dirs, id, name)?
+        .Group(name) => clot.library.set_group(dirs, id, name)?
+        .Base { version, loader, loader_version } => clot.library.rebase(dirs, id, version, loader, loader_version)?
+        .Enable { uid, on } => clot.library.enable_part(dirs, id, uid, on)?
+        .Drop(uid) => clot.library.drop_part(dirs, id, uid)?
+    }
+}
+
+priv fn sheet(dirs: clot.Dirs, id: str, job: clot.Job) needs { std.sys.Fs } fails { clot.Fault } {
+    let common = clot.config.values(dirs, "")?
+    if id.is_empty() { say(job, .Sheet { id: "", own: [], common, parts: [], asks: [] }); return }
+    say(job, .Sheet { id: id.clone(), own: clot.config.values(dirs, id)?, common, parts: clot.store.all_parts(dirs, id)?, asks: clot.config.asks(dirs, id)? })
+}
+
+/// The lists after something was done. When they cannot be read, that is a failure of its own: what
+/// was done stays done.
+priv fn relist(dirs: clot.Dirs, job: clot.Job) needs { std.sys.Fs } {
+    lists(dirs, job) catch { clot.Fault { kind, detail } => say(job, .Failed { cmd: .Load, fault: clot.Fault { kind, detail } }) }
+}
+
+/// Sends the instances and groups. Both threads do, so the lock keeps an older list from
+/// arriving after a newer one.
+priv fn lists(dirs: clot.Dirs, job: clot.Job) needs { std.sys.Fs } fails { clot.Fault } {
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    say(job, .Instances(clot.store.instances(dirs)?))
+    say(job, .Groups(clot.library.groups(dirs)?))
+}
+
+/// An answer the window must get: waits for room, unlike progress.
+priv fn say(job: clot.Job, move e: clot.Event) {
+    let _ = job.out.send(move e)
+}
+
+/// Each lane is one thread, so the log and the Stop button answer during a download, and so does the list of versions.
+/// `Long` is the one job with the bar and its Cancel. `Look` asks the network for something small. `Pictures` loads icons and thumbnails, which nothing waits for.
+@derive(Copy, Eq)
+priv enum Lane { Quick, Long, Look, Pictures }
+
+priv fn lane(c: clot.Cmd) -> Lane {
+    match c {
+        .Play { .. } | .Copy { .. } | .Import { .. } => .Long
+        .Versions | .Loaders { .. } => .Look
+        .Load | .PickName(_) | .KeepNight(_) | .Create { .. } | .Stop(_) | .Tail { .. } | .Runs => .Quick
+        .Open(_) | .Change { .. } | .Trash(_) | .HideGroup { .. } | .RenameGroup { .. } | .Sharing | .Share { .. } | .Homes | .Shelf(_) => .Quick
+        .Do(what) => errand_lane(what)
+    }
+}
+
+priv fn drain(dirs: clot.Dirs, exe: str, cmds: std.sync.Channel<clot.Cmd>, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } {
+    let tidied = false
+    while true {
+        let cmd = cmds.recv() catch { std.sync.ChannelClosed => return }
+        let first = !tidied && cmd is .Load
+        let bad: Option<clot.Fault> = try { handle(dirs, exe, cmd, job)?; .None } catch { clot.Fault { kind, detail } => .Some(clot.Fault { kind, detail }) }
+        if bad is .Some(fault) { say(job, .Failed { cmd: move cmd, fault }) } else if first {
+            // Once for each window, when its first screen has all it shows.
+            tidied = true
+            clot.content.tidy(dirs, std.sys.Clock.wall())
+        }
+    }
+}
+
+/// Takes commands until the window closes `cmds`. Cancel stops only what runs with `job`, never with `look`.
+pub fn worker(dirs: clot.Dirs, exe: str, cmds: std.sync.Channel<clot.Cmd>, job: clot.Job, look: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } {
+    let slow = std.sync.Channel.new<clot.Cmd>(64)
+    let small = std.sync.Channel.new<clot.Cmd>(64)
+    let quick = std.sync.Channel.new<clot.Cmd>(1024)
+    let drawn = std.sync.Channel.new<clot.Cmd>(64)
+    scope {
+        let a = fork { drain(dirs, exe, slow, job) }
+        let b = fork { drain(dirs, exe, quick, job) }
+        let c = fork { drain(dirs, exe, small, look) }
+        let d = fork { drain(dirs, exe, drawn, look) }
+        while true {
+            let cmd = cmds.recv() catch { std.sync.ChannelClosed => break }
+            match lane(cmd) {
+                .Quick => { let _ = quick.send(move cmd) }
+                .Long => { let _ = slow.send(move cmd) }
+                .Look => { let _ = small.send(move cmd) }
+                .Pictures => { let _ = drawn.send(move cmd) }
+            }
+        }
+        std.sync.Channel.close(slow)
+        std.sync.Channel.close(quick)
+        std.sync.Channel.close(small)
+        std.sync.Channel.close(drawn)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+    }
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move quick)
+    std.sync.Channel.release(move small)
+    std.sync.Channel.release(move drawn)
+}

@@ -1,0 +1,659 @@
+namespace clot.content
+
+// The two entries are those of Prism's Packwiz_test.
+
+priv const MINING: str = """
+name = "Borderless Mining"
+filename = "borderless-mining-1.1.1+1.18.jar"
+side = "client"
+
+[download]
+url = "https://cdn.modrinth.com/data/kYq5qkSL/versions/1.1.1+1.18/borderless-mining-1.1.1+1.18.jar"
+hash-format = "sha512"
+hash = "c8fe6e15ddea32668822dddb26e1851e5f03834be4bcb2eff9c0da7fdc086a9b6cead78e31a44d3bc66335cba11144ee0337c6d5346f1ba63623064499b3188d"
+
+[update]
+[update.modrinth]
+mod-id = "kYq5qkSL"
+version = "ug2qKTPR"
+"""
+
+priv const CLIPBOARD: str = """
+name = "Screenshot to Clipboard (Fabric)"
+filename = "screenshot-to-clipboard-1.0.7-fabric.jar"
+side = "both"
+
+[download]
+url = "https://edge.forgecdn.net/files/3509/43/screenshot-to-clipboard-1.0.7-fabric.jar"
+hash-format = "murmur2"
+hash = "1781245820"
+
+[update]
+[update.curseforge]
+file-id = 3509043
+project-id = 327154
+"""
+
+priv fn lay(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } { clot.store.write(path, text)? }
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+/// `ok` or the kind of the fault.
+priv fn end_of(r: std.Result<(), clot.Fault>) -> str {
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => std.text.replace("${e.kind}", "FaultKind.", "")
+    }
+}
+
+/// Every file below `dir` with its bytes.
+priv fn tree(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    for e in std.sys.Fs.list(dir)? {
+        out.push("${e.name}\n")
+        match e.kind {
+            .Dir => out.push(tree("$dir/${e.name}")?)
+            .File => out.push(std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read("$dir/${e.name}")?)))
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The names in a directory, with what `addons` skips.
+priv fn in_dir(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.join(std.sys.Fs.list(dir)?.map(|e| e.name.clone()), " ") }
+
+priv fn at_home(t: std.r#test.TempDir) -> clot.Dirs { clot.Dirs { data: "${t.path()}/data", share: "" } }
+
+priv fn mods_of(dirs: clot.Dirs) -> str { "${dirs.data}/instances/i/minecraft/mods" }
+
+/// Keeps `text` as a fetched file and describes it.
+priv fn fetched(dirs: clot.Dirs, file: str, text: str) -> Note needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let sum = std.enc.hex_str(std.crypto.sha512(std.bytes.of_str(text)))
+    lay("${dirs.data}/${kept(sum)}", text)?
+    Note { kind: .Mod, file: file.clone(), name: "Old Mill", side: "both", url: "https://cdn.modrinth.com/$file", sha512: sum, size: text.len(), site: .Modrinth, project: "PPPP", version_id: "V-$text", number: "1+$text", channel: "beta", loaders: ["fabric", "quilt"], games: ["1.20", "1.20.1"] }
+}
+
+test "an entry of Modrinth and one of CurseForge are read as Prism reads them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        lay("$mods/.index/borderless-mining.pw.toml", MINING)?
+        lay("$mods/.index/screenshot-to-clipboard-fabric.pw.toml", CLIPBOARD)?
+        let got = notes(dirs, "i")?
+        assert got.len() == 2
+        assert got[0] == Note { kind: .Mod, file: "borderless-mining-1.1.1+1.18.jar", name: "Borderless Mining", side: "client", url: "https://cdn.modrinth.com/data/kYq5qkSL/versions/1.1.1+1.18/borderless-mining-1.1.1+1.18.jar", sha512: "c8fe6e15ddea32668822dddb26e1851e5f03834be4bcb2eff9c0da7fdc086a9b6cead78e31a44d3bc66335cba11144ee0337c6d5346f1ba63623064499b3188d", size: 0, site: .Modrinth, project: "kYq5qkSL", version_id: "ug2qKTPR", number: "", channel: "", loaders: [], games: [] }
+        assert got[1].name == "Screenshot to Clipboard (Fabric)"
+        assert got[1].site == .CurseForge && got[1].project == "327154" && got[1].version_id == "3509043"
+        assert got[1].side == "both" && got[1].sha512 == ""
+    }
+}
+
+test "every kind is listed, on or off, with or without an entry" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        assert end_of(try { let _ = addons(dirs, "i")? }) == "Missing"
+        let game = "${dirs.data}/instances/i/minecraft"
+        lay("$game/options.txt", "")?
+        assert addons(dirs, "i")?.is_empty()
+        lay("$game/mods/borderless-mining-1.1.1+1.18.jar.disabled", "12345")?
+        lay("$game/mods/.index/x.pw.toml", MINING)?
+        lay("$game/mods/plain.jar", "1")?
+        for skipped in ["mods/.hidden.jar", "mods/1.20/a.jar", "mods/a.jar.0123456789abcdef.tmp", "shaderpacks/a.zip.txt", "resourcepacks/.index/z.pw.toml"] { lay("$game/$skipped", "x")? }
+        lay("$game/resourcepacks/folder/pack.mcmeta", "{}")?
+        lay("$game/resourcepacks/folder.disabled/pack.mcmeta", "{}")?
+        lay("$game/resourcepacks/a.zip.disabled", "12")?
+        lay("$game/shaderpacks/s.zip", "123")?
+        std.sys.Fs.symlink("/nowhere/at/all", "$game/mods/zz.jar")?
+        save_own(dirs, "i", Own { name: "", version: "", project: "", version_id: "", files: [Placed { path: "resourcepacks/a.zip", sha512: "" }, Placed { path: "mods/plain.jar", sha512: "" }], known: [Known { project: "zz", material: "tech" }, Known { project: "kYq5qkSL", material: "speed" }] })?
+        let got = addons(dirs, "i")?
+        assert std.text.join(got.map(|a| "${a.file}:${a.on}:${a.size}:${a.pack}"), " ") == "borderless-mining-1.1.1+1.18.jar:false:5:false plain.jar:true:1:true zz.jar:true:0:false a.zip:false:2:true folder:true:0:false folder.disabled:true:0:false s.zip:true:3:false"
+        assert got[0].name == "Borderless Mining" && got[0].material == .Some(.Speed) && got[0].site == .Modrinth && got[0].version_id == "ug2qKTPR"
+        assert got[1].name == "plain.jar" && got[1].material == .None && got[1].site == .None
+        assert got[3].kind == .Resources && got[6].kind == .Shader
+        // A damaged file of Clot's own costs the marks, not the list.
+        lay("${dirs.data}/instances/i/clot-content.json", "{")?
+        assert addons(dirs, "i")?.len() == 7
+    }
+}
+
+test "a broken entry does not hide its jar or the other entries" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        lay("$mods/a.jar", "1")?
+        lay("$mods/.index/a.pw.toml", "filename = \"a.jar\"\nname = ")?
+        lay("$mods/.index/b.pw.toml", "filename = \"../b.jar\"\n")?
+        lay("$mods/.index/c.pw.toml", "filename = \"a.jar\"\n#${"x".repeat(70_000)}")?
+        lay("$mods/.index/d.pw.toml", "name = \"no file\"\n")?
+        lay("$mods/.index/e.pw.toml", "filename = 5\n")?
+        lay("$mods/.index/f.pw.toml", "filename = \"b.jar/\"\n")?
+        lay("$mods/.index/readme.txt", MINING)?
+        lay("$mods/.index/x.pw.toml", MINING)?
+        std.sys.Fs.make_dir_all("$mods/.index/dir.pw.toml")?
+        assert notes(dirs, "i")?.len() == 1
+        let got = addons(dirs, "i")?
+        assert got.len() == 1 && got[0].name == "a.jar"
+        // An entry with nothing but its name is still good for the name.
+        lay("$mods/.index/g.pw.toml", "filename = \"a.jar\"\nname = \"A\"\nupdate = 3\nx-prismlauncher-loaders = [1, \"fabric\"]\n")?
+        let named = addons(dirs, "i")?
+        assert named[0].name == "A" && named[0].site == .None
+        assert notes(dirs, "i")?[0].loaders == ["fabric"]
+    }
+}
+
+test "a new entry holds every field Prism writes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        let n = fetched(dirs, "mill-1.jar", "one")?
+        n.name = "Old \"Mill\"\n\u{1}[x] é"
+        n.sha512 = n.sha512.upper()
+        install(dirs, "i", n, "")?
+        assert text_of("$mods/mill-1.jar")? == "one"
+        let v = toml.parse_bytes_with(std.sys.Fs.read("$mods/.index/old-mill-x.pw.toml")?, .V1_0)?
+        assert v.get_str("name") == .Some(n.name.clone())
+        assert v.get_str("filename") == .Some("mill-1.jar")
+        assert v.get_str("side") == .Some("both")
+        assert v.get_array("x-prismlauncher-loaders").unwrap_or([]).len() == 2
+        assert v.get_array("x-prismlauncher-mc-versions").unwrap_or([]).len() == 2
+        assert v.get_str("x-prismlauncher-release-type") == .Some("Beta")
+        assert v.get_str("x-prismlauncher-version-number") == .Some("1+one")
+        assert v.get_array("x-prismlauncher-dependencies").is_some()
+        assert v.get_bool("x-prismlauncher-lock-update") == .Some(false)
+        let .Some(down) = v.get_table("download") else { assert false; return }
+        assert down.get_str("mode") == .Some("url") && down.get_str("url") == .Some(n.url.clone())
+        assert down.get_str("hash-format") == .Some("sha512") && down.get_str("hash") == .Some(n.sha512.lower())
+        n.sha512 = n.sha512.lower()
+        n.size = 0
+        assert notes(dirs, "i")? == [n.clone()]
+        // Another project of the same name gets an entry of its own.
+        let twin = fetched(dirs, "twin.jar", "twin")?
+        twin.name = n.name.clone()
+        twin.project = "QQQQ"
+        install(dirs, "i", twin, "")?
+        assert in_dir("$mods/.index")? == "old-mill-x-qqqq.pw.toml old-mill-x.pw.toml"
+    }
+}
+
+test "an update keeps what it does not own and leaves one file and one entry" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        lay("$mods/screenshot-to-clipboard-1.0.7-fabric.jar.disabled", "old")?
+        lay("$mods/.index/own-name.pw.toml", "# mine\nx-prismlauncher-lock-update = true\nx-prismlauncher-dependencies = [{ addonId = \"fabric\", type = \"REQUIRED\" }]\nodd = 1.50\n$CLIPBOARD")?
+        lay("$mods/.index/second.pw.toml", CLIPBOARD)?
+        let n = fetched(dirs, "clip-2.jar", "two")?
+        n.name = ""
+        n.side = ""
+        install(dirs, "i", n, "screenshot-to-clipboard-1.0.7-fabric.jar")?
+        // It was off and stays off.
+        assert in_dir(mods)? == ".index clip-2.jar.disabled"
+        assert in_dir("$mods/.index")? == "own-name.pw.toml"
+        let text = text_of("$mods/.index/own-name.pw.toml")?
+        for part in ["# mine\n", "x-prismlauncher-lock-update = true", "[{ addonId = \"fabric\", type = \"REQUIRED\" }]", "odd = 1.50", "side = \"both\"", "name = \"Screenshot to Clipboard (Fabric)\""] { assert text.contains(part) }
+        // Prism looks for this site first and would go on taking the file for the old one.
+        for part in ["murmur2", "curseforge", "file-id", "project-id"] { assert !text.contains(part) }
+        let got = notes(dirs, "i")?
+        assert got.len() == 1 && got[0].site == .Modrinth && got[0].version_id == "V-two" && got[0].file == "clip-2.jar"
+        // The same name again: replaced in place, still off.
+        install(dirs, "i", fetched(dirs, "clip-2.jar", "three")?, "clip-2.jar")?
+        assert in_dir(mods)? == ".index clip-2.jar.disabled"
+        assert text_of("$mods/clip-2.jar.disabled")? == "three"
+        assert notes(dirs, "i")?[0].version_id == "V-three"
+    }
+}
+
+test "an install stopped half way is finished by the same call" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        install(dirs, "i", fetched(dirs, "a-1.jar", "one")?, "")?
+        let entry = text_of("$mods/.index/old-mill.pw.toml")?
+        let n = fetched(dirs, "a-2.jar", "two")?
+        // Stopped after the new file: both are there.
+        lay("$mods/a-2.jar", "two")?
+        install(dirs, "i", n, "a-1.jar")?
+        assert in_dir(mods)? == ".index a-2.jar"
+        // Stopped before the entry: it still describes the old file.
+        lay("$mods/.index/old-mill.pw.toml", entry)?
+        install(dirs, "i", n, "a-1.jar")?
+        assert in_dir(mods)? == ".index a-2.jar" && in_dir("$mods/.index")? == "old-mill.pw.toml"
+        assert notes(dirs, "i")?[0].file == "a-2.jar"
+        // Without `replaces`, an entry whose file is gone is used again, one with a file is not.
+        std.sys.Fs.remove("$mods/a-2.jar")?
+        install(dirs, "i", fetched(dirs, "a-3.jar", "three")?, "")?
+        assert in_dir("$mods/.index")? == "old-mill.pw.toml"
+        install(dirs, "i", fetched(dirs, "a-4.jar", "four")?, "")?
+        assert notes(dirs, "i")?.len() == 2
+    }
+}
+
+test "a refused install changes nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        lay("$mods/mine.jar", "player's")?
+        lay("$mods/off.jar.disabled", "one")?
+        lay("$mods/old.jar", "old")?
+        lay("$mods/twice.jar", "1")?
+        lay("$mods/twice.jar.disabled", "2")?
+        lay("$mods/dir.jar/x", "")?
+        lay("$mods/.index/old.pw.toml", "filename = \"old.jar\"\nupdate = 3\n")?
+        let n = fetched(dirs, "new.jar", "one")?
+        let before = tree("${dirs.data}/instances")?
+        for (file, replaces, want) in [("mine.jar", "", "Refused"), ("mine.jar", "old.jar", "Refused"), ("off.jar", "old.jar", "Refused"), ("twice.jar", "", "Refused"), ("twice.jar", "twice.jar", "Refused"), ("new.jar", "twice.jar", "Refused"), ("new.jar", "dir.jar", "Refused"), ("new.jar", "gone.jar", "Missing"), ("new.jar", "old.jar", "BadData"), ("../x.jar", "", "Refused"), ("a/b.jar", "", "Refused"), (".index", "", "Refused"), ("", "", "Refused"), ("x.jar.disabled", "", "Refused"), ("new.jar", "../../x", "Refused"), ("new.jar", ".index", "Refused")] {
+            let m = n.clone()
+            m.file = file.clone()
+            let got = end_of(try install(dirs, "i", m, replaces))
+            if got != want { std.sys.Stdio.eprintln("$file over $replaces: $got, not $want") }
+            assert got == want
+        }
+        let m = n.clone()
+        m.site = .CurseForge
+        // Ids of CurseForge are numbers.
+        assert end_of(try install(dirs, "i", m, "")) == "BadData"
+        m = n.clone()
+        m.version_id = ""
+        assert end_of(try install(dirs, "i", m, "")) == "BadData"
+        m = n.clone()
+        m.sha512 = "../../x"
+        assert end_of(try install(dirs, "i", m, "")) == "BadData"
+        m = n.clone()
+        m.url = "u".repeat(70_000)
+        assert end_of(try install(dirs, "i", m, "")) == "Refused"
+        // Not fetched.
+        m = n.clone()
+        m.sha512 = "0".repeat(128)
+        assert end_of(try install(dirs, "i", m, "mine.jar")) == "BadData"
+        assert tree("${dirs.data}/instances")? == before
+        // Without a site there is no entry Prism could read, and that of the old file goes.
+        m = n.clone()
+        m.site = .None
+        install(dirs, "i", m, "old.jar")?
+        assert std.sys.Fs.exists("$mods/new.jar")? && !std.sys.Fs.exists("$mods/old.jar")?
+        assert std.sys.Fs.list("$mods/.index")?.is_empty()
+    }
+}
+
+test "nothing is changed through a link" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        let other = "${t.path()}/other"
+        lay("$other/a.jar", "1")?
+        lay("$other/idx/a.pw.toml", "filename = \"a.jar\"\n")?
+        lay("${t.path()}/new.jar", "n")?
+        std.sys.Fs.make_dir_all(std.path.parent(mods)?)?
+        let n = fetched(dirs, "b.jar", "b")?
+        let before = tree(other)?
+        std.sys.Fs.symlink(other, mods)?
+        for round in 0..2 {
+            // First `mods` is the link, then its `.index`.
+            if round == 1 {
+                std.sys.Fs.remove(mods)?
+                lay("$mods/a.jar", "1")?
+                std.sys.Fs.symlink("$other/idx", "$mods/.index")?
+            }
+            assert end_of(try install(dirs, "i", n, "")) == "Refused"
+            assert end_of(try switch_addon(dirs, "i", .Mod, "a.jar", false)) == "Refused"
+            assert end_of(try drop_into(dirs, "i", .Mod, "a.jar", "${t.path()}/can")) == "Refused"
+            assert end_of(try add_file(dirs, "i", .Mod, "${t.path()}/new.jar")) == "Refused"
+            assert addons(dirs, "i")?.len() == 1
+        }
+        assert tree(other)? == before
+    }
+}
+
+// ResourceFolderModel_test: enable and disable, and a folder that cannot be.
+test "an addon is turned off and on again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        lay("$mods/supercoolmod.jar", "x")?
+        lay("$mods/.index/s.pw.toml", "filename = \"supercoolmod.jar\"\nname = \"S\"\n")?
+        let before = tree(mods)?
+        switch_addon(dirs, "i", .Mod, "supercoolmod.jar", true)?
+        assert tree(mods)? == before
+        switch_addon(dirs, "i", .Mod, "supercoolmod.jar", false)?
+        let off = addons(dirs, "i")?
+        assert off.len() == 1 && !off[0].on && off[0].name == "S" && off[0].file == "supercoolmod.jar"
+        switch_addon(dirs, "i", .Mod, "supercoolmod.jar", true)?
+        assert tree(mods)? == before
+        lay("$mods/supercoolmod.jar.disabled", "y")?
+        for on in [true, false] { assert end_of(try switch_addon(dirs, "i", .Mod, "supercoolmod.jar", on)) == "Refused" }
+        assert text_of("$mods/supercoolmod.jar")? == "x" && text_of("$mods/supercoolmod.jar.disabled")? == "y"
+        lay("${dirs.data}/instances/i/minecraft/resourcepacks/pack/pack.mcmeta", "{}")?
+        assert end_of(try switch_addon(dirs, "i", .Resources, "pack", false)) == "Refused"
+        assert end_of(try switch_addon(dirs, "i", .Mod, "gone.jar", false)) == "Missing"
+        assert end_of(try switch_addon(dirs, "i", .Mod, "supercoolmod.jar.disabled", true)) == "Missing"
+        assert end_of(try switch_addon(dirs, "i", .Pack, "supercoolmod.jar", true)) == "Refused"
+        let lock = clot.library.hold(dirs, "i")?
+        defer std.sys.Fs.close_quiet(move lock)
+        assert end_of(try switch_addon(dirs, "i", .Mod, "supercoolmod.jar", true)) == "Busy"
+    }
+}
+
+// ResourceFolderModel_test: remove a file, then a folder.
+test "a dropped addon is in the trash and its entry is gone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        let can = "${t.path()}/can"
+        lay("${dirs.data}/instances/i/instance.cfg", "InstanceType=OneSix\nClotMods=tech\n")?
+        lay("$mods/a.jar", "on")?
+        lay("$mods/a.jar.disabled", "off")?
+        lay("$mods/b.jar", "b")?
+        lay("$mods/.index/a.pw.toml", "filename = \"a.jar\"\n")?
+        lay("$mods/.index/b.pw.toml", "filename = \"b.jar\"\n")?
+        lay("${dirs.data}/instances/i/minecraft/resourcepacks/pack/pack.mcmeta", "{}")?
+        drop_into(dirs, "i", .Mod, "a.jar", can)?
+        // Neither mod has a known material, so the one that was recorded goes.
+        assert !text_of("${dirs.data}/instances/i/instance.cfg")?.contains("tech")
+        assert in_dir(mods)? == ".index a.jar b.jar" && in_dir("$mods/.index")? == "a.pw.toml b.pw.toml"
+        drop_into(dirs, "i", .Mod, "a.jar", can)?
+        assert in_dir(mods)? == ".index b.jar" && in_dir("$mods/.index")? == "b.pw.toml"
+        assert text_of("$can/files/a.jar")? == "on" && text_of("$can/files/a.jar.disabled")? == "off"
+        assert end_of(try drop_into(dirs, "i", .Mod, "a.jar", can)) == "Missing"
+        // Stopped before the entry.
+        std.sys.Fs.remove("$mods/b.jar")?
+        drop_into(dirs, "i", .Mod, "b.jar", can)?
+        assert std.sys.Fs.list("$mods/.index")?.is_empty()
+        drop_into(dirs, "i", .Resources, "pack", can)?
+        assert std.sys.Fs.exists("$can/files/pack/pack.mcmeta")?
+        for bad in ["", "..", ".index", "../resourcepacks", "x/"] { assert end_of(try drop_into(dirs, "i", .Mod, bad, can)) == "Refused" }
+    }
+}
+
+test "a link to a folder is a folder that cannot be turned off, and only the link is dropped" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let packs = "${dirs.data}/instances/i/minecraft/resourcepacks"
+        let other = "${t.path()}/other"
+        lay("$other/pack.mcmeta", "{}")?
+        std.sys.Fs.make_dir_all(packs)?
+        std.sys.Fs.symlink(other, "$packs/pack")?
+        std.sys.Fs.symlink(other, "$packs/pack.disabled")?
+        let got = addons(dirs, "i")?
+        assert std.text.join(got.map(|a| "${a.file}:${a.on}:${a.size}"), " ") == "pack:true:0 pack.disabled:true:0"
+        let n = fetched(dirs, "new.zip", "new")?
+        n.kind = .Resources
+        for file in ["pack", "pack.disabled"] {
+            assert end_of(try switch_addon(dirs, "i", .Resources, file, false)) == "Refused"
+            assert end_of(try install(dirs, "i", n, file)) == "Refused"
+        }
+        assert in_dir(packs)? == "pack pack.disabled"
+        for file in ["pack.disabled", "pack"] { drop_into(dirs, "i", .Resources, file, "${t.path()}/can")? }
+        assert in_dir(packs)? == "" && in_dir(other)? == "pack.mcmeta"
+    }
+}
+
+test "a file of the player is copied, and nothing else is accepted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        let from = "${t.path()}/from"
+        lay("$from/a.jar", "mine")?
+        lay("$from/p.zip", "pack")?
+        lay("$from/dir.jar/x", "")?
+        std.sys.Fs.symlink("$from/a.jar", "$from/link.jar")?
+        // Left by an older file of this name.
+        lay("$mods/.index/a.pw.toml", "filename = \"a.jar\"\nname = \"Wrong\"\n")?
+        add_file(dirs, "i", .Mod, "$from/a.jar")?
+        add_file(dirs, "i", .Resources, "$from/p.zip")?
+        add_file(dirs, "i", .Shader, "$from/p.zip")?
+        assert std.text.join(addons(dirs, "i")?.map(|a| a.name.clone()), " ") == "a.jar p.zip p.zip"
+        assert std.sys.Fs.lstat("$mods/a.jar")?.nlink == 1 && text_of("$from/a.jar")? == "mine"
+        assert end_of(try add_file(dirs, "i", .Mod, "$from/a.jar")) == "Refused"
+        switch_addon(dirs, "i", .Mod, "a.jar", false)?
+        assert end_of(try add_file(dirs, "i", .Mod, "$from/a.jar")) == "Refused"
+        lay("$from/.b.jar", "")?
+        for bad in ["p.zip", "dir.jar", "link.jar", ".b.jar", ".."] { assert end_of(try add_file(dirs, "i", .Mod, "$from/$bad")) == "Refused" }
+        assert end_of(try add_file(dirs, "i", .Shader, "$from/a.jar")) == "Refused"
+        assert end_of(try add_file(dirs, "i", .Mod, "$from/none.jar")) == "Missing"
+        assert in_dir(mods)? == ".index a.jar.disabled"
+    }
+}
+
+test "an update leaves a file the player changed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        let home = "${dirs.data}/instances/i"
+        let two = fetched(dirs, "a-2.jar", "two")?
+        let same = two.clone()
+        same.file = "a-1.jar"
+        for ending in ["", ".disabled"] {
+            install(dirs, "i", fetched(dirs, "a-1.jar", "one")?, "")?
+            if !ending.is_empty() { switch_addon(dirs, "i", .Mod, "a-1.jar", false)? }
+            std.sys.Fs.remove("$mods/a-1.jar$ending")?
+            lay("$mods/a-1.jar$ending", "mine")?
+            let before = tree(home)?
+            for n in [two.clone(), same.clone()] {
+                let f = try { install(dirs, "i", n, "a-1.jar")?; no("") } catch { f => f }
+                assert f.kind == .Refused && f.detail.contains("a-1.jar")
+            }
+            assert tree(home)? == before
+            // The player may still turn it off and drop it.
+            switch_addon(dirs, "i", .Mod, "a-1.jar", !ending.is_empty())?
+            drop_into(dirs, "i", .Resources, "none.zip", "${t.path()}/can") catch { clot.Fault { kind, .. } => assert(kind == .Missing) }
+            std.sys.Fs.remove_tree(mods)?
+        }
+    }
+}
+
+/// How many renames and removals are left until Clot is as if killed.
+priv shareable service Budget {
+    fn set(n: u64)
+    fn spend(n: u64) -> bool
+}
+
+priv layer Steps: Budget {
+    let left: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    fn set(n: u64) { std.sync.Mutex.with(left, |mut l: u64| { l = n }) }
+    fn spend(n: u64) -> bool { std.sync.Mutex.with(left, |mut l: u64| -> bool { if l > 0 { l -= n; true } else { false } }) }
+}
+
+priv layer Cut: std.sys.Fs needs { std.sys.Fs, Budget } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if !Budget.spend(1) { fail std.sys.io(.Invalid, to) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if !path.ends_with(".tmp") && !Budget.spend(1) { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+test "an update stopped anywhere is found again, also when a newer version came" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, Steps } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        for (new, last) in [("a-2.jar", "a-3.jar"), ("a-1.jar", "a-1.jar"), ("a-2.jar", "a-2.jar")] {
+            // The entry, the file, the record of the pack, the old file, the entry again.
+            for steps in 0..if new == "a-1.jar" { 3u64 } else { 5 } {
+                for again in 0..6 {
+                    std.sys.Fs.remove_tree(mods)?
+                    install(dirs, "i", fetched(dirs, "a-1.jar", "one")?, "")?
+                    save_own(dirs, "i", Own { name: "P", version: "1", project: "p", version_id: "v", files: [Placed { path: "mods/a-1.jar", sha512: "x" }], known: [] })?
+                    let two = fetched(dirs, new, "two")?
+                    Budget.set(steps)
+                    provide { Cut } { assert end_of(try install(dirs, "i", two, "a-1.jar")) == "Disk" }
+                    let now = notes(dirs, "i")?
+                    // The old version is still what the index says, of a file that is there.
+                    assert now.len() == 1 && now[0].version_id == "V-one"
+                    assert addons(dirs, "i")?.any(|a| a.file == now[0].file && a.project == "PPPP")
+                    let (n, text) = if again == 0 { (two.clone(), "two") } else { (fetched(dirs, last, "three")?, "three") }
+                    if again > 1 {
+                        // Stopped twice.
+                        Budget.set(again - 1)
+                        let end = provide { Cut } { end_of(try install(dirs, "i", n, now[0].file)) }
+                        assert end == "Disk" || again > 3
+                        now = notes(dirs, "i")?
+                    }
+                    install(dirs, "i", n, now[0].file)?
+                    assert addons(dirs, "i")?.all(|a| a.pack)
+                    assert in_dir(mods)? == ".index ${n.file}" && text_of("$mods/${n.file}")? == text
+                    let entry = text_of("$mods/.index/old-mill.pw.toml")?
+                    assert entry.contains("V-$text") && !entry.contains("x-clot")
+                }
+            }
+        }
+    }
+}
+
+test "a mod of the pack stays one after an update by hand" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let one = fetched(dirs, "a-1.jar", "one")?
+        install(dirs, "i", one, "")?
+        save_own(dirs, "i", Own { name: "P", version: "1", project: "p", version_id: "v", files: [Placed { path: "mods/a-1.jar", sha512: one.sha512.clone() }], known: [] })?
+        install(dirs, "i", fetched(dirs, "a-2.jar", "two")?, "a-1.jar")?
+        assert addons(dirs, "i")?[0].pack
+        install(dirs, "i", fetched(dirs, "a-3.jar", "three")?, "a-2.jar")?
+        assert addons(dirs, "i")?[0].pack
+        // What the pack brought stays on record, or its next update would take the file for its own and replace it.
+        let kept_as = own(dirs, "i")?.files
+        assert kept_as.len() == 1 && kept_as[0].path == "mods/a-1.jar" && kept_as[0].sha512 == one.sha512
+        // Damaged, it stops the update before anything changes.
+        let home = "${dirs.data}/instances/i"
+        lay("$home/clot-content.json", "{")?
+        let four = fetched(dirs, "a-4.jar", "four")?
+        let before = tree(home)?
+        assert end_of(try install(dirs, "i", four, "a-3.jar")) == "BadData"
+        assert tree(home)? == before
+    }
+}
+
+test "a damaged file of Clot's own does not turn a finished drop into a failure" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let mods = mods_of(dirs)
+        lay("${dirs.data}/instances/i/instance.cfg", "InstanceType=OneSix\n")?
+        lay("${dirs.data}/instances/i/clot-content.json", "{")?
+        lay("$mods/a.jar", "on")?
+        drop_into(dirs, "i", .Mod, "a.jar", "${t.path()}/can")?
+        assert in_dir(mods)? == "" && text_of("${t.path()}/can/files/a.jar")? == "on"
+        // Nothing hides that the file is damaged.
+        assert text_of("${dirs.data}/instances/i/clot-content.json")? == "{"
+    }
+}
+
+test "a pack update that was cut off is finished before an addon changes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        lay("${mods_of(dirs)}/a.jar", "on")?
+        lay("${t.path()}/b.jar", "b")?
+        // One that cannot be followed shows that it is asked for.
+        lay("${dirs.data}/instances/i/.clot-pack/journal.json", "{")?
+        let before = tree("${dirs.data}/instances")?
+        assert end_of(try switch_addon(dirs, "i", .Mod, "a.jar", false)) == "BadData"
+        assert end_of(try drop_into(dirs, "i", .Mod, "a.jar", "${t.path()}/can")) == "BadData"
+        assert end_of(try add_file(dirs, "i", .Mod, "${t.path()}/b.jar")) == "BadData"
+        assert tree("${dirs.data}/instances")? == before
+    }
+}
+
+test "a shared file cannot be written in place, and everything else still works on it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let id = clot.store.create(dirs, "One", "1.20.1", .Forest, [])?.id
+        let mods = "${dirs.data}/instances/$id/minecraft/mods"
+        let n = fetched(dirs, "a-1.jar", "one")?
+        install(dirs, id, n, "")?
+        install(dirs, "i", n, "")?
+        let shared = "${dirs.data}/${kept(n.sha512)}"
+        assert std.sys.Fs.lstat(shared)?.nlink == 3
+        assert try { let fd = std.sys.Fs.open("$mods/a-1.jar", .WriteOnly)?; std.sys.Fs.close(move fd)?; false } catch { std.sys.IoError { .. } => true }
+        assert text_of(shared)? == "one"
+        lay("$mods/../options.txt", "fov:1")?
+        let job = clot.Job.new(4096)
+        defer clot.Job.close(move job)
+        let twin = "${dirs.data}/instances/${clot.library.copy(dirs, id, "Two", job)?}/minecraft"
+        // The copy is on its own and the player may edit it.
+        std.sys.write_text("$twin/mods/a-1.jar", "edited")?
+        let fd = std.sys.Fs.open("$twin/mods/a-1.jar", .WriteOnly)?
+        std.sys.Fs.close(move fd)?
+        assert text_of(shared)? == "one"
+        switch_addon(dirs, id, .Mod, "a-1.jar", false)?
+        install(dirs, id, fetched(dirs, "a-1.jar", "two")?, "a-1.jar")?
+        assert text_of("$mods/a-1.jar.disabled")? == "two" && text_of("${mods_of(dirs)}/a-1.jar")? == "one"
+        drop_into(dirs, id, .Mod, "a-1.jar", "${t.path()}/can")?
+        assert in_dir(mods)? == ".index"
+        std.sys.Fs.remove_tree("${dirs.data}/instances")?
+        tidy(dirs, std.time.Timestamp { ns: std.sys.Clock.wall().ns + 90_000_000_000_000 })
+        assert !std.sys.Fs.exists(shared)?
+    }
+}
+
+test "a batch reads the index once and gives what single calls give" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = at_home(t)
+        let files: Vec<(Note, str)> = []
+        for i in 0..4 {
+            let n = fetched(dirs, "m$i.jar", "m$i")?
+            // The same name, so each has to see the entry of the one before.
+            n.project = "P$i"
+            files.push((n, ""))
+        }
+        let newer = fetched(dirs, "m1-2.jar", "m1-2")?
+        newer.project = "P1"
+        files.push((newer, "m1.jar"))
+        for (n, instead) in files { install(dirs, "one", n, instead)? }
+        let ix = Index.new()
+        through(files) { n, instead => try install_in(mut ix, dirs, "i", n, instead) }?
+        assert tree("${dirs.data}/instances/i")? == tree("${dirs.data}/instances/one")?
+        std.sys.Fs.remove("${mods_of(dirs)}/m0.jar")?
+        for file in ["m0.jar", "m2.jar"] { forget_gone_in(mut ix, dirs, "i", .Mod, file)? }
+        assert std.text.join(notes(dirs, "i")?.map(|n| n.file.clone()), " ") == "m1-2.jar m2.jar m3.jar"
+        // An entry that came after the first look is not seen by the batch, but by a single call.
+        std.sys.Fs.rename("${mods_of(dirs)}/m3.jar", "${mods_of(dirs)}/m3.gone")?
+        lay("${mods_of(dirs)}/.index/late.pw.toml", "filename = \"m3.jar\"\n")?
+        forget_gone_in(mut ix, dirs, "i", .Mod, "m3.jar")?
+        assert std.sys.Fs.exists("${mods_of(dirs)}/.index/late.pw.toml")?
+        forget_gone(dirs, "i", .Mod, "m3.jar")?
+        assert !std.sys.Fs.exists("${mods_of(dirs)}/.index/late.pw.toml")?
+    }
+}
+
+/// As `clot.mrpack` calls it.
+priv fn through(files: Vec<(Note, str)>, put: (Note, str) -> Result<(), clot.Fault>) fails { clot.Fault } { for (n, instead) in files { put(n, instead)? } }

@@ -1,0 +1,84 @@
+namespace clot.worlds
+
+/// A pack is held in memory while its table of contents is read.
+// ponytail: whole archive in memory, read only the end of the file when packs above this matter.
+priv const PACK_MAX: u64 = 480u64 << 20
+
+priv const PACK_ENTRIES: u64 = 100_000
+
+/// Files and directories looked at in a dropped directory. The first level comes first.
+priv const DIR_ENTRIES: u64 = 10_000
+
+priv const META_MAX: u64 = 1u64 << 20
+
+/// Files that make an archive a mod. A mod may carry assets and data, so they count before both.
+priv const MOD_FILES: str = "META-INF/mods.toml META-INF/neoforge.mods.toml mcmod.info quilt.mod.json fabric.mod.json litemod.json META-INF/nil/mappings.json"
+
+/// What a dropped archive or directory is: a mod, a resource pack (texture packs included) or a
+/// shader pack. A data pack, a world, anything else and what cannot be read give nothing.
+/// The rules follow Prism Launcher (LocalResourceParse and its parsers, GPL-3.0-only), which takes
+/// a data pack for a resource pack; here `data` without `assets` tells them apart.
+pub fn pack_kind(path: str) -> Option<clot.Kind> needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(path)?.kind == .Dir { return of_dir(path) }
+        of_zip(clot.store.read(path, PACK_MAX)?)
+    } catch {
+        clot.Fault { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn of_zip(raw: [u8]) -> Option<clot.Kind> {
+    let opts = zip.Options { max_entries: PACK_ENTRIES, max_archive_bytes: PACK_MAX, max_entry_bytes: std.u64.MAX, max_inflated_bytes: std.u64.MAX, max_inflate_bytes: META_MAX }
+    let .Ok(a) = (try zip.Archive.from_bytes_with(raw, opts)) else { return .None }
+    let paths: Vec<str> = []
+    for e in a.entries() { paths.push(e.path.clone()) }
+    if MOD_FILES.split(" ").any(|m| a.find(m).is_some()) { return .Some(.Mod) }
+    // Shader loaders look one directory down in an archive, but not in a directory.
+    told(paths, (try zip.Archive.bytes(a, "pack.mcmeta", opts)).ok(), true)
+}
+
+/// Mods are never directories.
+priv fn of_dir(path: str) -> Option<clot.Kind> needs { std.sys.Fs } {
+    let paths: Vec<str> = [""]
+    let at = 0u64
+    // Three levels show `saves/World/level.dat`. Links are not followed.
+    while at < paths.len() && paths.len() < DIR_ENTRIES {
+        let here = paths[at].clone()
+        at += 1
+        if at > 1 && (!here.ends_with("/") || here.split("/").len() > 3) { continue }
+        for e in entries("$path/$here") catch { clot.Fault { .. } => [] } {
+            if paths.len() == DIR_ENTRIES { break }
+            paths.push("$here${e.name}${if e.kind == .Dir { "/" } else { "" }}")
+        }
+    }
+    told(paths, (try clot.store.read("$path/pack.mcmeta", META_MAX)).ok(), false)
+}
+
+priv fn told(paths: Vec<str>, meta: Option<Vec<u8>>, nested: bool) -> Option<clot.Kind> {
+    if meta is .Some(raw) {
+        if describes_pack(raw) {
+            return if paths.any(|p| p.starts_with("assets/")) || !paths.any(|p| p.starts_with("data/")) { .Some(.Resources) } else { .None }
+        }
+    }
+    // Before 1.6 a texture pack had only this.
+    if paths.contains("pack.txt") { return .Some(.Resources) }
+    if paths.any(|p| is_world(p.split("/"))) { return .None }
+    let shader = paths.any { p => {
+        let parts = p.lower().split("/")
+        parts.len() > 1 && (parts[0] == "shaders" || nested && parts.len() > 2 && parts[1] == "shaders")
+    } }
+    if shader { .Some(.Shader) } else { .None }
+}
+
+/// `level.dat`, `World/level.dat` or `saves/World/level.dat`.
+priv fn is_world(parts: Vec<str>) -> bool {
+    let n = parts.len()
+    parts[n - 1] == "level.dat" && (n < 3 || n == 3 && parts[0] == "saves")
+}
+
+/// Some packs start with a byte order mark or have text after the object, and the game loads them.
+priv fn describes_pack(raw: [u8]) -> bool {
+    let from = if raw.len() > 2 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { 3 } else { 0 }
+    try { std.json.Cursor.new(raw[from..raw.len()]).field("pack")?.kind()? == .Object } catch { std.json.Bad { .. } => false }
+}

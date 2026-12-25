@@ -1,0 +1,62 @@
+namespace clot.mrpack
+
+/// Where to get a file whose SHA-512 nobody says, and what to tell the player when it cannot be had.
+pub struct Loose { pub sum: clot.Sum, pub any: bool, pub by_hand: clot.Manual }
+
+/// Whether the player may still get the file by hand. Servers makers of packs chose die or change their files.
+priv fn skippable(f: clot.Fault, any: bool) -> bool {
+    match f.kind {
+        .Missing | .Refused => true
+        .Offline | .BadData => any
+        .Disk | .Busy | .Canceled | .NoJava => false
+    }
+}
+
+/// Whether the network itself is gone, not one server. Any answer of Mojang's says it is there.
+priv fn cut_off(job: clot.Job) -> bool needs { std.sys.Clock, http.Client } {
+    try { let _ = clot.net.bytes("https://resources.download.minecraft.net/", 1u64 << 20, job)?; false } catch { f => f.kind == .Offline || f.kind == .Canceled }
+}
+
+/// Downloads the first files, one for each of `list`, and learns their SHA-512, the name kept files go by. One the
+/// server does not hand out leaves `files`, and is told in `manual`. `short` is the stage, relative to `Dirs.data`.
+///
+/// The sum and the size come over HTTPS from the site, the file often from another server. Where the site has no sum,
+/// HTTPS is all there is.
+pub fn loose(dirs: clot.Dirs, short: str, mut files: Vec<Want>, list: Vec<Loose>, mut manual: Vec<clot.Manual>, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    let all: Vec<clot.Download> = []
+    for i in 0..list.len() { all.push(clot.Download { url: files[i].urls[0].clone(), path: "$short/loose/$i", sum: list[i].sum.clone(), size: files[i].size, any: list[i].any }) }
+    let gone = Vec.filled<bool>(all.len(), false)
+    clot.net.fetch(dirs, all, .Mods, job) catch {
+        first => {
+            if !list.any(|l| skippable(first, l.any)) { fail first }
+            // The failure does not say which file it was. Those already here cost no request.
+            let left = ALL_BYTES
+            for i in 0..all.len() {
+                left -= clot.net.fetch_upto(dirs, [all[i].clone()], left, .Mods, job) catch {
+                    f => {
+                        if !skippable(f, list[i].any) || (f.kind == .Offline && cut_off(job)) { fail f }
+                        gone[i] = true
+                        0
+                    }
+                }
+            }
+        }
+    }
+    let have: Vec<Want> = []
+    for i in 0..files.len() {
+        job.check()?
+        let w = files[i].clone()
+        if i < all.len() {
+            if gone[i] { manual.push(list[i].by_hand.clone()); continue }
+            let here = "${dirs.data}/${all[i].path}"
+            w.sha512 = sum_at(here) catch { e => fail clot.Fault { kind: .Disk, detail: "$here: ${e.kind}" } }
+            if w.sha512.is_empty() { fail clot.Fault { kind: .Disk, detail: here } }
+            let kept = "${dirs.data}/${clot.content.kept(w.sha512)}"
+            // One damaged on the disk would stay in the way of every install.
+            if !clot.store.matches(kept, .Sha512(w.sha512.clone()), 0) { std.sys.Fs.remove(kept) ?? () }
+            link(here, kept)?
+        }
+        have.push(w)
+    }
+    files = have
+}

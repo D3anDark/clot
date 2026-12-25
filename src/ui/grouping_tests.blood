@@ -1,0 +1,381 @@
+namespace clot.screens
+
+fn a_group(name: str, hidden: bool, ids: Vec<str>) -> clot.Group { clot.Group { name: name.clone(), hidden, ids: ids.clone() } }
+
+/// e, d, c, b, a from the top, with b and a in "Mods" and c in "Old".
+priv fn grouped(hidden: bool) -> State {
+    let s = loaded()
+    s.apply(.Instances([an_instance("a", "Alpha", 1), an_instance("b", "Beta", 2), an_instance("c", "Gamma", 3), an_instance("d", "Delta", 4), an_instance("e", "Epsilon", 5)]))
+    s.apply(.Groups([a_group("Mods", hidden, ["a", "b", "gone"]), a_group("Nobody", false, ["gone"]), a_group("Old", false, ["c"])]))
+    s.effects.clear()
+    s
+}
+
+/// The rows from the top in words.
+priv fn listed(s: State) -> str {
+    std.text.join([match r { .Head { at, count } => "[${s.groups[at].name} $count]", .One(i) => s.instances[i].id.clone() } for r in s.rows], " ")
+}
+
+/// The options of b are open.
+priv fn paged() -> State {
+    let s = grouped(false)
+    s.update(.Show("b"))
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Options))
+    s.apply(a_sheet_of("b", []))
+    s.effects.clear()
+    // The window gives the focus with the first drawing.
+    s.focus_due = false
+    s
+}
+
+priv fn typed(mut s: State, key: str, text: str) { s.update(.Group(.Type { key: key.clone(), text: text.clone() })) }
+
+priv fn draft(s: State, key: str) -> str {
+    if s.grouping.drafts.find_index(|d| d.key == key) is .Some(i) { "${s.grouping.drafts[i].text}|${s.grouping.drafts[i].why}" } else { "" }
+}
+
+/// Every row stands for something that exists, and so does the choice.
+priv fn sound(s: State) -> bool {
+    for r in s.rows { if r is .One(i) && i >= s.instances.len() { return false } }
+    s.selected.is_empty() || s.find(s.selected) is .Some(_)
+}
+
+test "without groups a row is an instance" {
+    let s = loaded()
+    s.apply(.Instances([an_instance("i$i", "n$i", 100 - i) for i in 0..20u64]))
+    for groups in [Vec.new<clot.Group>(), [a_group("", true, [])], [a_group("Nobody", false, ["gone"])]] {
+        s.apply(.Groups(groups.clone()))
+        assert s.rows.len() == 20
+        for i in 0..20u64 { assert s.rows[i] == .One(i) }
+    }
+    s.apply(.Instances([]))
+    assert s.rows.is_empty() && s.selected.is_empty() && s.shelves().len() == 2
+}
+
+test "groups come under their headers after the instances without one" {
+    let s = grouped(false)
+    assert listed(s) == "e d [Mods 2] b a [Old 1] c"
+    s.apply(.Groups([a_group("Mods", true, ["a", "b"]), a_group("Old", false, ["c"])]))
+    assert listed(s) == "e d [Mods 2] [Old 1] c"
+    // The rows follow the instances too.
+    s.apply(.Instances([an_instance("a", "Alpha", 9), an_instance("z", "Zeta", 0)]))
+    assert listed(s) == "z [Mods 1]" && s.selected.is_empty() && sound(s)
+}
+
+test "folding waits for the disk and leaves the choice alone" {
+    let s = grouped(false)
+    s.selected = "a"
+    s.update(.Group(.Fold("Mods")))
+    s.update(.Group(.Fold("Old")))
+    assert sent(mut s) == "fold:Mods:true" && s.pause_ms() == 100
+    assert s.selected == "a"
+    s.apply(.Groups([a_group("Mods", true, ["a", "b"]), a_group("Old", false, ["c"])]))
+    assert s.selected == "a" && listed(s) == "e d [Mods 2] [Old 1] c" && sound(s)
+    s.apply(.Groups([a_group("Mods", true, ["a", "b"]), a_group("Old", true, ["c"])]))
+    assert s.selected == "a" && listed(s) == "e d [Mods 2] [Old 1]" && sound(s)
+    s.update(.Group(.Fold("Old")))
+    assert sent(mut s) == "fold:Old:false"
+}
+
+test "a fold that fails or is not sent leaves the group as it was" {
+    let s = grouped(false)
+    let cmd = clot.Cmd.HideGroup { name: "Mods", hidden: true }
+    s.update(.Group(.Fold("Mods")))
+    s.apply(fault(cmd.clone(), .Disk))
+    assert s.trouble is .Some(_) && listed(s) == "e d [Mods 2] b a [Old 1] c"
+    s.effects.clear()
+    s.update(.Group(.Fold("Mods")))
+    s.unsent(cmd)
+    s.effects.clear()
+    s.update(.Group(.Fold("Mods")))
+    assert sent(mut s) == "fold:Mods:true"
+}
+
+test "the bar tells about a preparation unless its instance is in sight" {
+    let s = loaded()
+    s.apply(.Instances([an_instance("i$i", "n$i", 1000 - i) for i in 0..300u64]))
+    s.apply(.Groups([a_group("g$g", g % 3 == 0, ["i${g * 10 + i}" for i in 0..10u64]) for g in 1..30u64]))
+    assert s.rows.len() == 10 + 29 + 200 && sound(s)
+    s.update(.Play("i30"))
+    let _ = turn(mut s, 1)
+    assert s.task_h() == TASK_H
+    s.update(.Show("i30"))
+    assert s.task_h() == 0.0
+    s.update(.Go(.Home))
+    s.apply(fault(.Play { id: "i30", without: false, join: .Settings }, .Canceled))
+    s.update(.Play("i0"))
+    assert s.task_h() == 0.0
+    s.page = HERO_H
+    assert s.task_h() == TASK_H
+}
+
+test "an open instance stays open when its group folds" {
+    let s = paged()
+    s.apply(.Groups([a_group("Mods", true, ["a", "b"])]))
+    assert s.screen == .Instance && s.selected == "b"
+    assert s.log_rows() > 1
+    s.update(.Play("b"))
+    assert s.task_h() == 0.0
+    s.update(.Back)
+    assert s.screen == .Home && s.selected == "b" && sound(s)
+}
+
+test "a name is saved on Enter and on leaving, and a refused one stays with the reason" {
+    let s = paged()
+    typed(mut s, "name", "  Better ")
+    s.update(.Group(.Save("name")))
+    assert sent(mut s) == "rename:Better:b" && s.pause_ms() == 100
+    s.apply(.Failed { cmd: .Change { id: "b", change: .Rename("Better") }, fault: clot.Fault { kind: .Refused, detail: "why" } })
+    s.apply(a_sheet_of("b", []))
+    assert draft(s, "name") == "  Better |Not saved: why" && s.trouble is .None
+    // Leaving does not repeat a refused text, Enter does.
+    s.update(.Tab(.Log))
+    assert sent(mut s) == ""
+    s.update(.Tab(.Options))
+    s.update(.Group(.Save("name")))
+    assert sent(mut s) == "rename:Better:b"
+    s.apply(a_sheet_of("b", []))
+    assert draft(s, "name") == ""
+    // The same text, an empty one and a long one never leave.
+    typed(mut s, "name", "Beta")
+    assert draft(s, "name") == ""
+    typed(mut s, "name", " ")
+    s.update(.Group(.Save("name")))
+    assert sent(mut s) == "" && draft(s, "name") == " |Type a name first."
+    typed(mut s, "name", std.text.repeat("x", 65))
+    s.update(.Group(.Save("name")))
+    assert sent(mut s) == "" && draft(s, "name").contains("Too long")
+    // A broken disk is told in the strip too, and the text waits.
+    typed(mut s, "name", "Best")
+    s.update(.Group(.Save("name")))
+    s.apply(fault(.Change { id: "b", change: .Rename("Best") }, .Disk))
+    assert s.trouble is .Some(_) && draft(s, "name").starts_with("Best|Clot cannot")
+}
+
+test "a text goes to the instance it was typed for" {
+    let s = paged()
+    typed(mut s, "name", "Better")
+    s.update(.Show("e"))
+    assert sent(mut s) == "rename:Better:b open:e"
+}
+
+test "a full queue keeps the text to send again" {
+    let s = paged()
+    typed(mut s, "into", "New")
+    s.opt_blur()
+    assert sent(mut s) == "into:New:b"
+    s.unsent(.Change { id: "b", change: .Group("New") })
+    assert draft(s, "into") == "New|" && s.sheets_due == 0
+    s.opt_blur()
+    assert sent(mut s) == "into:New:b"
+}
+
+test "a group is chosen, made, left and renamed" {
+    let s = paged()
+    s.update(.Group(.Into("Mods")))
+    assert sent(mut s) == ""
+    s.update(.Group(.Into("Old")))
+    s.update(.Group(.Into("")))
+    assert sent(mut s) == "into:Old:b into::b"
+    s.apply(a_sheet_of("b", []))
+    s.apply(a_sheet_of("b", []))
+    typed(mut s, "group", "Magic")
+    s.opt_blur()
+    assert sent(mut s) == "group:Mods:Magic"
+    s.apply(.Failed { cmd: .RenameGroup { from: "Mods", to: "Magic" }, fault: clot.Fault { kind: .Refused, detail: "why" } })
+    assert draft(s, "group") == "Magic|Not saved: why"
+    s.update(.Group(.Save("group")))
+    s.apply(.Groups([a_group("Magic", false, ["a", "b"])]))
+    assert draft(s, "group") == "" && !s.group_waits()
+}
+
+test "no copy while an import runs, because one Cancel would stop both" {
+    let s = paged()
+    s.slow.push(.Import)
+    s.update(.Group(.Copy))
+    assert s.copy_problem("b") == .Some(.WaitImport) && s.copying() is .None
+}
+
+test "no import while a copy is made, and Cancel drops a copy that still waits" {
+    let s = paged()
+    s.update(.Group(.Copy))
+    s.bring.shelf = shelf_of(1)
+    s.bring.picked = [s.bring.shelf[0].id.clone()]
+    s.update(.Bring(.Send))
+    assert !s.importing()
+    s.update(.Cancel)
+    assert s.copying() is .None && s.task_h() == 0.0
+}
+
+test "a copy gets a free name, one at a time" {
+    let s = paged()
+    s.update(.Group(.Copy))
+    s.update(.Group(.Copy))
+    assert s.task_h() == TASK_H
+    assert turn(mut s, 1).contains("copy:b:Beta (copy)") && s.slow.len() == 1 && s.copying() == .Some("b")
+    s.update(.Group(.Copy))
+    assert !turn(mut s, 2).contains("copy")
+    // The player went away meanwhile and keeps what is open.
+    s.update(.Go(.Home))
+    s.update(.Show("e"))
+    let long = std.text.repeat("ż", 64)
+    s.apply(.Instances([an_instance("b", "Beta", 2), an_instance("c1", "Beta (copy)", 0), an_instance("e", long, 5)]))
+    s.apply(.Copied { from: "b", id: "c1" })
+    assert s.selected == "e" && s.copying() is .None && s.task_h() == 0.0 && s.grouping.copy == "c1"
+    s.update(.Show("b"))
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Options))
+    s.apply(a_sheet_of("b", []))
+    s.update(.Group(.Copy))
+    // The settings of "e" are still being read, and a copy waits for that.
+    assert !turn(mut s, 3).contains("copy")
+    s.apply(a_sheet_of("e", []))
+    assert turn(mut s, 4).contains("copy:b:Beta (copy 2)")
+    // Canceling is no trouble, and the next copy waits for the end of this one.
+    s.update(.Cancel)
+    assert sent(mut s) == "cancel"
+    s.apply(fault(.Copy { id: "b", name: "Beta (copy 2)" }, .Canceled))
+    assert s.trouble is .None && s.copying() is .None
+    s.update(.Show("e"))
+    s.apply(a_sheet_of("e", []))
+    s.update(.Group(.Copy))
+    assert turn(mut s, 4).contains("copy:e:${std.text.repeat("ż", 57)} (copy)")
+    s.apply(fault(.Copy { id: "e", name: "x" }, .Disk))
+    assert s.trouble is .Some(_) && s.copying() is .None && s.copy_problem("e") is .None
+}
+
+test "the trash asks first and only while nothing uses the instance" {
+    let s = paged()
+    s.update(.Group(.Trash))
+    s.update(.Group(.Ask))
+    assert s.grouping.sure == "b"
+    s.update(.Group(.Keep))
+    s.update(.Group(.Trash))
+    assert sent(mut s) == ""
+    // Going away takes the question back.
+    s.update(.Group(.Ask))
+    s.update(.Tab(.Log))
+    s.update(.Tab(.Options))
+    assert s.grouping.sure == ""
+    s.update(.Group(.Ask))
+    s.update(.Go(.Home))
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Options))
+    s.update(.Group(.Trash))
+    assert !sent(mut s).contains("trash")
+    // A game that started after the question.
+    s.update(.Group(.Ask))
+    s.apply(.Started(a_run("r", "b", .Running)))
+    s.update(.Group(.Trash))
+    s.update(.Group(.Copy))
+    assert sent(mut s) == "" && s.trash_problem("b") == .Some(.WaitGame) && s.want_slow.is_empty()
+    s.apply(.Runs([a_run("r", "b", .Exited { code: 0 })]))
+    s.update(.Play("b"))
+    s.update(.Group(.Trash))
+    assert !sent(mut s).contains("trash") && s.trash_problem("b") == .Some(.WaitPreparing) && s.copy_problem("b") == .Some(.WaitPreparing)
+}
+
+test "what went to the trash leaves nothing on the screen" {
+    for before in [false, true] {
+        let s = paged()
+        s.update(.Group(.Ask))
+        s.update(.Group(.Trash))
+        assert sent(mut s) == "trash:b" && s.trash_problem("b") == .Some(.Trashing) && s.pause_ms() == 100
+        // The list usually comes first.
+        if before { s.apply(.Instances([an_instance("a", "Alpha", 1), an_instance("c", "Gamma", 3)])) }
+        s.apply(.Trashed("b"))
+        assert s.screen == .Home && s.tab == .Log && s.find("b") is .None && s.log_of == "" && s.log.is_empty() && s.sheet_of == ""
+        assert s.selected.is_empty() && sound(s) && s.grouping.trashing == ""
+    }
+    // Another instance opened before the answer stays as it is.
+    let s = paged()
+    s.apply(.Instances([an_instance("a", "Alpha", 1), an_instance("c", "Gamma", 3)]))
+    s.update(.Show("a"))
+    s.update(.Go(.Instance))
+    s.apply(.Trashed("b"))
+    assert s.screen == .Instance && s.selected == "a" && s.log_of == "a"
+    // A failure frees the button.
+    let s = paged()
+    s.update(.Group(.Ask))
+    s.update(.Group(.Trash))
+    s.apply(fault(.Trash("b"), .Refused))
+    assert s.trouble is .Some(_) && s.trash_problem("b") is .None && s.screen == .Instance
+}
+
+test "the alarm button reads in both themes" {
+    for night in [true, false] {
+        let p = paint(night)
+        assert contrast(p.bg, p.alarm) >= 4.5
+    }
+}
+
+// Screens for the pictures in `render_tests`.
+
+const GROUP_SHOTS: [str; 13] = ["groups", "groupsfolded", "groupsnone", "groupslong", "groupopen", "grouphidden", "endtop", "endplain", "endask", "endrunning", "endcopying", "endcopied", "endbad"]
+
+/// Changes the used launcher of `render_tests` into one of the scenes above.
+fn group_scene(name: str, mut s: State) {
+    let long = "Bardzo długa nazwa grupy, której nie zmieści żaden nagłówek na świecie"
+    let folded = name == "groupsfolded" || name == "grouphidden"
+    s.apply(.Groups([a_group("Modpacks", folded || name == "groupsnone", ["b", "c"]), a_group(if name == "groupslong" || name == "endtop" { long } else { "Old worlds" }, name == "groupsnone", ["a"])]))
+    if name == "groupsnone" { s.apply(.Groups([a_group("Modpacks", true, ["b", "c"]), a_group("Old worlds", true, ["a", "d"])])) }
+    if name == "groupslong" {
+        s.apply(.Instances(lots()))
+        s.apply(.Groups([a_group(if i == 1 { long } else { "Group $i" }, i > 2, ["i${i * 2}", "i${i * 2 + 1}"]) for i in 1..5u64]))
+    }
+    if name.starts_with("groups") { return }
+    s.update(.Show("b"))
+    s.update(.Go(.Instance))
+    if name.starts_with("group") { return }
+    s.update(.Tab(.Options))
+    s.apply(a_sheet_of("b", []))
+    s.page = 100000.0
+    match name {
+        "endtop" => s.page = 1900.0
+        "endask" => s.update(.Group(.Ask))
+        "endrunning" => s.apply(.Started(a_run("r", "b", .Running)))
+        "endcopying" => s.update(.Group(.Copy))
+        "endcopied" => s.apply(.Copied { from: "b", id: "d" })
+        "endbad" => {
+            s.page = 1900.0
+            s.update(.Group(.Type { key: "name", text: "" }))
+            s.update(.Group(.Save("name")))
+            s.update(.Group(.Type { key: "into", text: "Fabric" }))
+        }
+        _ => assert name == "endplain"
+    }
+}
+
+test "a copy waits for the settings and the name just typed" {
+    let s = paged()
+    let _ = turn(mut s, 1)
+    s.update(.Opt(.Type { key: "MaxMemAlloc", text: "4096" }))
+    s.update(.Group(.Copy))
+    let out = turn(mut s, 2)
+    assert out.contains("set:MaxMemAlloc=4096:b") && !out.contains("copy:") && s.copying() == .Some("b")
+    s.apply(.Instances([an_instance("b", "Better", 2)]))
+    s.apply(a_sheet_of("b", []))
+    assert turn(mut s, 3).contains("copy:b:Better")
+}
+
+test "an instance on its way to the trash does not start" {
+    let s = paged()
+    s.update(.Group(.Ask))
+    s.update(.Group(.Trash))
+    s.update(.Play("b"))
+    let out = turn(mut s, 1)
+    assert out.contains("trash:b") && !out.contains("play:b")
+}
+
+test "the search finds the sections after the settings" {
+    let s = paged()
+    s.update(.Opt(.Search("tras")))
+    assert s.finds(.Trash) && !s.finds(.Name)
+    s.update(.Opt(.Search("")))
+    assert s.finds(.Trash) && s.finds(.Name)
+}
+
+test "a group named with spaces has something to read" {
+    assert group_label("  ") == "\"  \"" && group_label("Mods") == "Mods"
+}

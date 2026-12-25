@@ -1,0 +1,189 @@
+namespace clot.screens
+
+// Draws every state of the Mods tab.
+
+fn real_mods() -> Vec<clot.Addon> {
+    let rows: Vec<(str, str, str, u64, clot.Material, bool)> = [
+        ("sodium-fabric-0.8.2+mc26.4.jar", "Sodium", "0.8.2+mc26.4", 1489000, .Speed, true)
+        ("lithium-fabric-0.21.0.jar", "Lithium", "0.21.0", 812000, .Speed, true)
+        ("iris-fabric-1.10.1.jar", "Iris Shaders", "1.10.1", 2790000, .Interface, true)
+        ("create-fabric-6.0.8.jar", "Create", "6.0.8+build.1744", 18900000, .Tech, true)
+        ("fabric-api-0.140.0.jar", "Fabric API", "0.140.0+26.4", 2240000, .Library, true)
+        ("jei-26.4-fabric-27.1.0.jar", "Just Enough Items", "27.1.0.41", 1310000, .Interface, false)
+        ("jei-26.4-fabric-26.9.2.jar", "Just Enough Items", "26.9.2.12", 1290000, .Interface, false)
+        ("spectrum-1.9.4.jar", "Spectrum", "1.9.4", 31200000, .Magic, false)
+        ("terralith_26.4_v2.6.1.jar", "Terralith", "2.6.1", 3420000, .World, true)
+        ("optifabric-old.jar", "OptiFabric", "1.13.24", 98000, .Library, false)
+        ("a-very-long-file-name-of-a-mod-that-somebody-built-at-home-1.0.0-SNAPSHOT+local.2026-12-24.jar", "A Very Long Name Of A Mod That Somebody Built At Home For Friends", "1.0.0-SNAPSHOT+local.2026-12-24", 4000, .Library, false)
+        ("japanese.jar", "日本語のとても長い名前のモッド テスト用", "3", 12000, .World, false)
+    ]
+    let out: Vec<clot.Addon> = []
+    for (file, name, version, size, material, pack) in rows {
+        out.push(clot.Addon { kind: .Mod, file: file.clone(), on: name != "Terralith", name: name.clone(), version: version.clone(), size, site: if name == "OptiFabric" { .None } else { .Modrinth }, project: name.clone(), version_id: "v", material: if size < 100000 { .None } else { .Some(material) }, pack })
+    }
+    out.push(clot.Addon { kind: .Resources, file: "Faithful 32x.zip", on: true, name: "Faithful 32x", version: "", size: 11200000, site: .Modrinth, project: "F", version_id: "v", material: .None, pack: false })
+    out.push(clot.Addon { kind: .Shader, file: "ComplementaryReimagined_r5.6.zip", on: true, name: "Complementary Reimagined", version: "r5.6", size: 541000, site: .Modrinth, project: "C", version_id: "v", material: .None, pack: true })
+    out
+}
+
+fn real_troubles() -> Vec<clot.Trouble> {
+    [
+        .Duplicate { files: ["jei-26.4-fabric-26.9.2.jar", "jei-26.4-fabric-27.1.0.jar"] }
+        .WrongVersion { file: "optifabric-old.jar" }
+        .Missing { file: "spectrum-1.9.4.jar", needs: "revelationary", project: "" }
+        .Missing { file: "create-fabric-6.0.8.jar", needs: "Flywheel", project: "FW" }
+    ]
+}
+
+fn real_updates() -> Vec<clot.Update> {
+    [
+        clot.Update { kind: .Mod, file: "sodium-fabric-0.8.2+mc26.4.jar", from: "0.8.2+mc26.4", to: "0.8.4+mc26.4", version_id: "n", locked: false }
+        clot.Update { kind: .Mod, file: "spectrum-1.9.4.jar", from: "1.9.4", to: "1.9.6", version_id: "n", locked: false }
+        clot.Update { kind: .Mod, file: "create-fabric-6.0.8.jar", from: "6.0.8", to: "6.1.0", version_id: "n", locked: true }
+    ]
+}
+
+fn mods_scene(name: str, lang: clot.Lang) -> State {
+    let s = used(lang)
+    s.downloads = "/home/steve/Downloads"
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Mods))
+    s.tick(1, 1000000000)
+    let id = s.selected.clone()
+    if name == "loading" { return s }
+    if name == "failed" {
+        s.apply(fault(.Do(.Addons(id)), .Disk))
+        return s
+    }
+    let empty = name == "empty"
+    let pack: Option<clot.Pack> = if empty || name == "plain" { .None } else { .Some(clot.Pack { name: "Fabulously Optimized", version: "13.2.0", project: "PK", version_id: "p3" }) }
+    let list: Vec<clot.Addon> = if empty { [] } else if name == "plain" { [real_mods()[0].clone()] } else { real_mods() }
+    if name == "twins" {
+        list[1] = list[0].clone()
+        list[1].on = false
+    }
+    if name == "many" { for i in 0..488u64 { list.push(an_addon(.Mod, "mod-$i.jar", "Mod number $i")) } }
+    let hurt = name == "main" || name == "running" || name == "allhurt"
+    s.apply(.Did(.Addons { id: id.clone(), list, troubles: if hurt { real_troubles() } else { [] }, pack, unfinished: name == "unfinished" }))
+    if name == "checking" { return s }
+    s.apply(.Did(.Updates { id: id.clone(), list: if empty || name == "plain" { [] } else { real_updates() } }))
+    match name {
+        "allhurt" => s.update(.Mods(.AllHurt))
+        "open" => s.update(.Mods(.Open("a-sodium-fabric-0.8.2+mc26.4.jar")))
+        "openlong" => {
+            s.update(.Mods(.Filter("a")))
+            s.update(.Mods(.Open("a-create-fabric-6.0.8.jar")))
+        }
+        "twins" => s.update(.Mods(.Open("a-sodium-fabric-0.8.2+mc26.4.jar")))
+        "nothing" => s.update(.Mods(.Filter("zzz")))
+        "packs" => s.update(.Mods(.Kind(.Resources)))
+        "running" => s.apply(.Runs([a_run("r", id, .Running)]))
+        "busy" => s.update(.Mods(.UpdateAll))
+        "report" => {
+            let kept: Vec<str> = ["config/sodium-options.json", "config/iris.properties", "options.txt"]
+            s.apply(.Did(.PackUpdated { id: id.clone(), report: clot.PackReport { added: ["mods/moreculling.jar"], removed: ["mods/old.jar", "mods/older.jar"], kept, optional: ["mods/cape-provider.jar"] } }))
+        }
+        "stayed" => s.apply(.Did(.Updated { id, stayed: ["spectrum-1.9.4.jar stays: revelationary has no version for 26.4.1", "fabric-api-0.140.0.jar", "Create needs Flywheel, which is not on Modrinth"] }))
+        "versions" | "versionsfailed" | "versionswait" => {
+            s.update(.Mods(.Versions))
+            if name == "versionsfailed" { s.apply(fault(.Do(.Releases { site: .Modrinth, project: "PK", kind: .Pack, instance: "" }), .Offline)) }
+            if name == "versions" {
+                let all: Vec<clot.Release> = []
+                for i in 0..24u64 { all.push(clot.Release { id: "p$i", number: "13.${5 - i / 5}.${4 - i % 5}", channel: if i == 1 { "beta" } else { "release" }, released: "2026-1${i % 3}-0${1 + i % 9}T10:00:00Z", games: ["26.4.1"], loaders: ["fabric"] }) }
+                s.apply(.Did(.Releases { project: "PK", instance: "", list: all }))
+                s.mods.pack = .Some(clot.Pack { name: "Fabulously Optimized", version: "13.5.2", project: "PK", version_id: "p2" })
+            }
+        }
+        "save" | "saved" | "savedlist" => {
+            s.update(.Mods(.Saving))
+            let files: Vec<str> = []
+            for i in 0..40u64 { files.push("config/distant_horizons/cache-$i.bin") }
+            for f in ["config/iris.properties", "config/sodium-options.json", "mods/japanese.jar", "mods/jei-26.4-fabric-27.1.0.jar", "options.txt", "resourcepacks/Faithful 32x.zip"] { files.push(f.clone()) }
+            s.apply(.Did(.PackFiles { id: id.clone(), list: files }))
+            s.update(.Mods(.Leave(1)))
+            if name.starts_with("saved") { s.apply(.Did(.Saved { id, to: "/home/steve/Downloads/Survival.mrpack", notes: ["config/link.toml"] })) }
+            if name == "savedlist" { s.update(.Mods(.Back)) }
+        }
+        _ => {}
+    }
+    s
+}
+
+fn mods_shots(names: Vec<str>) -> bool needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("build/tmp")?
+    let ok = true
+    for n in names {
+        ok = shoot_state("mods-$n", mods_scene(n, .En), false, 960.0, 640.0, false) && ok
+        ok = shoot_state("mods-$n", mods_scene(n, .Pl), true, 1280.0, 800.0, false) && ok
+    }
+    ok
+}
+
+test "the mods list draws" {
+    provide { ui.WindowHost, std.sys.SystemFs } { assert mods_shots(["main", "allhurt", "open", "openlong", "many", "running"])? }
+}
+
+test "the mods list draws when there is little or nothing to show" {
+    provide { ui.WindowHost, std.sys.SystemFs } { assert mods_shots(["loading", "failed", "empty", "plain", "nothing", "packs", "checking", "twins"])? }
+}
+
+test "the notices and pages of the mods tab draw" {
+    provide { ui.WindowHost, std.sys.SystemFs } { assert mods_shots(["unfinished", "busy", "report", "stayed", "versions", "versionsfailed", "versionswait", "save", "saved", "savedlist"])? }
+}
+
+test "the mods tab draws wide" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        assert shoot_state("mods-main", mods_scene("main", .Pl), false, 1920.0, 1080.0, false)
+        for n in ["main", "plain", "unfinished", "save"] { assert shoot_state("mods-$n", mods_scene(n, .Pl), false, 960.0, 640.0, false) }
+        // Tall enough to show what the others hide below: the details, every trouble, long names.
+        let s = mods_scene("allhurt", .En)
+        s.update(.Mods(.Open("a-create-fabric-6.0.8.jar")))
+        assert shoot_state("mods-tall", s, false, 960.0, 1840.0, false)
+        let long = mods_scene("main", .Pl)
+        long.update(.Mods(.Filter("japanese")))
+        long.update(.Mods(.Open("a-japanese.jar")))
+        assert shoot_state("mods-tall-long", long, true, 960.0, 1100.0, false)
+        let one = mods_scene("save", .Pl)
+        one.update(.Mods(.Unfold("config")))
+        assert shoot_state("mods-tall-save", one, true, 960.0, 1000.0, false)
+    }
+}
+
+test "Tab reaches every control of the mods tab and keeps it in view" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        for name in ["unfinished", "stayed", "allhurt", "openlong", "versions", "saved"] {
+            let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+            defer r.close()
+            r.set_fonts(fonts("share/clot"))
+            r.set_quit_policy(.Explicit)
+            r.set_idle_wait_ms(0)
+            let s = mods_scene(name, .Pl)
+            s.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
+            for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+            let all = std.Set.new<u64>()
+            let been = std.Set.new<u64>()
+            for _i in 0..90u64 {
+                poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
+                let slot = r.take_slot(r.find_slot(ui.app.MAIN) ?? 0)
+                if move slot is .Some(lw) {
+                    let scene = lw.session.scene
+                    let d = scene.slab.v.decl
+                    let body = s.page_id().child("clip").child("all").child("body")
+                    if d.find(body) is .Some(n) {
+                        for i in n.to_u64() + 1..d.end[n.to_u64()].to_u64() { if stops(scene, d.id[i]) { let _ = all.insert(d.id[i].bits) } }
+                    }
+                    if place(scene, s.page_id(), scene.focused()) is .Some(g) && g.inside {
+                        let _ = been.insert(scene.focused().bits)
+                        assert g.by.abs() <= REVEAL
+                        // A nameless control is read as its bare role.
+                        assert scene.a11y.speak(scene.focused()).contains(", ")
+                    }
+                    r.restore_slot(r.find_slot(ui.app.MAIN) ?? 0, move lw)
+                }
+            }
+            assert all.len() > 3
+            for id in all.items_view() { assert been.contains(id) }
+        }
+    }
+}

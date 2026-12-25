@@ -1,0 +1,255 @@
+namespace clot.meta
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Component {
+    uid: str = ""
+    version: str = ""
+    @std.Json(rename: "type")
+    kind: str = ""
+    @std.Json(rename: "requires")
+    needed: Vec<Need> = []
+    conflicts: Vec<Need> = []
+    mc_version: str = ""
+    main_class: str = ""
+    minecraft_arguments: str = ""
+    @std.Json(rename: "+jvmArgs")
+    jvm_args: Vec<str> = []
+    @std.Json(rename: "+tweakers")
+    tweakers: Vec<str> = []
+    @std.Json(rename: "+traits")
+    traits: Vec<str> = []
+    compatible_java_majors: Vec<u64> = []
+    asset_index: Option<AssetIndex>
+    main_jar: Option<Library>
+    libraries: Vec<Library> = []
+    @std.Json(rename: "+libraries")
+    more_libraries: Vec<Library> = []
+    /// Files an installer inside the game looks for. They are not on the class path.
+    maven_files: Vec<Library> = []
+}
+
+@derive(std.Json)
+priv struct Need { uid: str, equals: str = "", suggests: str = "" }
+
+@derive(std.Json)
+priv struct AssetIndex { id: str, url: str, sha1: str, size: u64 }
+
+@derive(std.Json)
+priv struct Library {
+    name: str
+    downloads: Option<LibraryFiles>
+    rules: Vec<Rule> = []
+    natives: Option<std.Map<str, str>>
+    extract: Option<Extract>
+    /// The Maven server to ask when there are no `downloads`.
+    url: str = ""
+    @std.Json(rename: "MMC-hint")
+    hint: str = ""
+    @std.Json(rename: "MMC-absoluteUrl")
+    whole_url: str = ""
+    @std.Json(rename: "MMC-filename")
+    file: str = ""
+}
+
+@derive(std.Json)
+priv struct LibraryFiles { artifact: Option<Artifact>, classifiers: Option<std.Map<str, Artifact>> }
+
+@derive(std.Json)
+priv struct Artifact { url: str, sha1: str = "", size: u64 = 0 }
+
+@derive(std.Json)
+priv struct Extract { exclude: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct Rule { action: str, os: Option<RuleOs> }
+
+@derive(std.Json)
+priv struct RuleOs { name: str = "" }
+
+@derive(std.Json)
+priv struct AssetList {
+    objects: std.Map<str, Asset>
+    @std.Json(rename: "virtual")
+    by_name: bool = false
+    map_to_resources: bool = false
+}
+
+@derive(std.Json)
+priv struct Asset { hash: str, size: u64 }
+
+/// A jar chosen for this system. Two with one `key` are the same library.
+priv struct Jar { key: str, version: str, file: Item }
+
+/// Joins the components in the given order for Linux on x86-64: what the game needs comes before
+/// the game, as in Prism, whose class path has LWJGL first. The asset index is the first file.
+/// `id` is the instance, for jars it brought itself.
+priv fn merge(id: str, parts: Vec<Component>) -> Record fails { clot.Fault } {
+    let r = Record { key: "", version: "", kind: "", main_class: "", classpath: [], natives: [], jvm_args: [], game_args: [], asset_index: "", java_majors: [], traits: [], files: [] }
+    let jars: Vec<Jar> = []
+    let natives: Vec<Jar> = []
+    let extra: Vec<Item> = []
+    let tweakers: Vec<str> = []
+    let main_jar: Option<Jar> = Option.None
+    for p in parts {
+        if p.uid == GAME { r.kind = p.kind.clone(); r.version = p.version.clone() }
+        if !p.main_class.is_empty() { r.main_class = p.main_class.clone() }
+        if !p.minecraft_arguments.is_empty() {
+            r.game_args = []
+            for a in std.text.split(p.minecraft_arguments, " ") { if !a.is_empty() { r.game_args.push(a.clone()) } }
+        }
+        for a in p.jvm_args { r.jvm_args.push(a.clone()) }
+        for t in p.tweakers { tweakers.push(t.clone()) }
+        for t in p.traits { if !r.traits.contains(t) { r.traits.push(t.clone()) } }
+        for m in p.compatible_java_majors { if !r.java_majors.contains(m) { r.java_majors.push(m) } }
+        if p.asset_index is .Some(a) {
+            r.asset_index = a.id.clone()
+            r.files = [Item { url: a.url.clone(), path: "assets/indexes/${file_name(a.id)?}.json", sha1: a.sha1.clone(), size: a.size }]
+        }
+        if p.main_jar is .Some(l) { main_jar = Option.Some(jar(id, l, "")?) }
+        for l in p.maven_files { if allows(l.rules) { extra.push(jar(id, l, "")?.file.clone()) } }
+        let libraries = p.libraries.clone()
+        for l in p.more_libraries { libraries.push(l.clone()) }
+        for l in libraries {
+            if !allows(l.rules) { continue }
+            if l.natives is .Some(names) {
+                if names.get_cloned_str("linux") is .Some(name) { put(mut natives, native(id, l, std.text.replace(name, "$${arch}", "64"))?) }
+            } else {
+                put(mut jars, jar(id, l, "")?)
+            }
+        }
+    }
+    let .Some(own) = main_jar else { fail bad("${r.version} has no game jar") }
+    if r.main_class.is_empty() { fail odd("${r.version} has no main class") }
+    if r.files.is_empty() { fail bad("${r.version} has no asset index") }
+    for t in tweakers { r.game_args.push("--tweakClass"); r.game_args.push(t.clone()) }
+    jars.push(own)
+    for j in jars {
+        r.classpath.push(j.file.path.clone())
+        r.files.push(j.file.clone())
+    }
+    for j in natives {
+        r.natives.push(j.file.path.clone())
+        r.files.push(j.file.clone())
+    }
+    for f in extra { r.files.push(f.clone()) }
+    // A jar without an address is one of the instance.
+    r.files.retain(|f| !f.url.is_empty())
+    r
+}
+
+/// Without rules a library is for everyone. Otherwise the last rule that fits this system decides.
+priv fn allows(rules: Vec<Rule>) -> bool {
+    let ok = rules.is_empty()
+    for r in rules {
+        if r.os is .Some(os) { if os.name != "linux" { continue } }
+        ok = r.action == "allow"
+    }
+    ok
+}
+
+priv fn native(id: str, l: Library, classifier: str) -> Jar fails { clot.Fault } {
+    // The game start unpacks natives without META-INF/ and knows no other exception.
+    if l.extract is .Some(x) { if x.exclude != ["META-INF/"] { fail odd("${l.name} has its own unpacking rules") } }
+    jar(id, l, classifier)?
+}
+
+/// The place comes from the Maven name, `group:artifact:version[:classifier][@extension]`, because
+/// addresses of natives do not follow it.
+priv fn jar(id: str, l: Library, classifier: str) -> Jar fails { clot.Fault } {
+    let halves = l.name.split("@")
+    let bits = halves[0].split(":")
+    if bits.len() < 3 || bits.len() > 4 || halves.len() > 2 || bits.any(|b| b.is_empty()) { fail odd("library name ${l.name}") }
+    let kind = if halves.len() == 2 { halves[1].clone() } else { "jar" }
+    let tail = if !classifier.is_empty() { classifier.clone() } else if bits.len() == 4 { bits[3].clone() } else { "" }
+    let end = if tail.is_empty() { "" } else { "-$tail" }
+    let own = "${bits[1]}-${bits[2]}$end.$kind"
+    let path = clot.store.safe_path("${bits[0].replace(".", "/")}/${bits[1]}/${bits[2]}/$own")?
+    let j = Jar { key: "${bits[0]}:${bits[1]}:$tail:$kind", version: bits[2].clone(), file: Item { url: "", path: "libraries/$path", sha1: "", size: 0 } }
+    if l.hint == "local" {
+        j.file.path = clot.store.safe_path("instances/$id/libraries/${file_name(if l.file.is_empty() { own } else { l.file.clone() })?}")?
+        return j
+    }
+    if !l.hint.is_empty() && l.hint != "always-stale" { fail odd("${l.name} is of the kind ${l.hint}") }
+    let given: Option<Artifact> = match l.downloads {
+        .Some(d) => {
+            let a = if classifier.is_empty() { d.artifact.clone() } else if d.classifiers is .Some(all) { all.get_cloned_str(classifier) } else { Option.None }
+            if a is .None { fail bad("${l.name} has no ${if classifier.is_empty() { "download" } else { classifier }}") }
+            a
+        }
+        .None => Option.None
+    }
+    if given is .Some(a) {
+        if a.url.is_empty() { fail odd("${l.name} has no address") }
+        j.file.url = a.url.clone()
+        j.file.sha1 = a.sha1.clone()
+        j.file.size = a.size
+    } else if !l.whole_url.is_empty() {
+        j.file.url = l.whole_url.clone()
+    } else {
+        let base = if l.url.is_empty() { LIBRARIES } else { l.url.clone() }
+        j.file.url = "$base${if base.ends_with("/") { "" } else { "/" }}$path"
+    }
+    j
+}
+
+/// A higher version takes the place of a lower one.
+priv fn put(mut list: Vec<Jar>, move j: Jar) {
+    for i in 0..list.len() {
+        if list[i].key == j.key {
+            if newer(j.version, list[i].version) { list[i] = j }
+            return
+        }
+    }
+    list.push(j)
+}
+
+/// Compares numbers as numbers and the rest as text. `1.0` is above `1.0-rc1` and below `1.0.1`.
+priv fn newer(a: str, b: str) -> bool {
+    let x = sections(a)
+    let y = sections(b)
+    for i in 0..std.num.max<u64>(x.len(), y.len()) {
+        if i == x.len() { return early(y[i]) }
+        if i == y.len() { return !early(x[i]) }
+        if x[i] == y[i] { continue }
+        let m = std.text.parse_u64(x[i]) catch { std.Malformed { .. } | std.Overflow { .. } => return x[i] > y[i] }
+        let n = std.text.parse_u64(y[i]) catch { std.Malformed { .. } | std.Overflow { .. } => return x[i] > y[i] }
+        if m != n { return m > n }
+    }
+    false
+}
+
+priv fn early(section: str) -> bool { std.text.starts_with(section, "-") && section.len() > 1 }
+
+/// Runs of digits and runs of everything else.
+priv fn sections(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let digits = false
+    for c in v.chars() {
+        let d = c >= '0' && c <= '9'
+        if out.is_empty() || d != digits { out.push("") }
+        digits = d
+        let last = out.len() - 1
+        std.text.push_char(mut out[last], c)
+    }
+    out
+}
+
+/// The files an asset index asks for.
+priv fn objects(index: [u8], id: str) -> Vec<Item> fails { clot.Fault } {
+    let list = std.json.decode_bytes<AssetList>(index) catch { e => fail bad("asset index $id: ${e.format()}") }
+    // These want assets under their real names, which a game start cannot offer yet.
+    if list.by_name || list.map_to_resources { fail odd("asset index $id is of the legacy kind") }
+    let out: Vec<Item> = []
+    for a in list.objects.values_view() {
+        let hex = a.hash.len() == 40
+        for i in 0..a.hash.len() {
+            let b = a.hash.byte(i)
+            if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { hex = false }
+        }
+        if !hex { fail bad("asset index $id names ${a.hash}") }
+        let at = "${a.hash[0..2]}/${a.hash}"
+        out.push(Item { url: "$OBJECTS$at", path: "assets/objects/$at", sha1: a.hash.clone(), size: a.size })
+    }
+    out
+}

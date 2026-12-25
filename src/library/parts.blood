@@ -1,0 +1,224 @@
+namespace clot.library
+
+priv const LOADERS: [str; 4] = ["net.fabricmc.fabric-loader", "org.quiltmc.quilt-loader", "net.minecraftforge", "net.neoforged"]
+
+priv struct Pack {
+    path: str
+    top: Vec<Field>
+    parts: Vec<Vec<Field>>
+}
+
+/// Reads a `mmc-pack.json` whole.
+priv fn pack(path: str, edit: bool) -> Pack needs { std.sys.Fs } fails { clot.Fault } {
+    let raw = clot.store.read(path, clot.store.TEXT_MAX)?
+    let top = fields(json_of(raw, path, edit)?)
+    if !(field(top, "formatVersion").as_u64() is .Some(1)) { fail bad("$path has an unknown format") }
+    if !field(top, "components").is_array() { fail bad("$path has no components") }
+    let parts: Vec<Vec<Field>> = []
+    for v in items(field(top, "components")) {
+        if !v.is_object() { fail bad("$path has a component that is not an object") }
+        parts.push(fields(v))
+    }
+    Pack { path: path.clone(), top, parts }
+}
+
+priv fn save_pack(p: Pack) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let top = p.top.clone()
+    put(mut top, "components", list(p.parts.map(|part| object(part))))
+    save(p.path, object(top))?
+}
+
+/// The pack and the place of `uid` in it. The first of two components with one name counts.
+priv fn part_at(dirs: clot.Dirs, id: str, uid: str) -> (Pack, u64) needs { std.sys.Fs } fails { clot.Fault } {
+    if !plain(uid) { fail refused("component $uid") }
+    let p = pack("${home(dirs, id)?}/mmc-pack.json", true)?
+    let .Some(i) = p.parts.find_index(|part| text_of(part, "uid") == uid) else { fail missing("component $uid") }
+    (p, i)
+}
+
+/// The instance's own description of a component, which replaces the published one.
+priv fn patch_path(dirs: clot.Dirs, id: str, uid: str) -> str fails { clot.Fault } { "${home(dirs, id)?}/patches/$uid.json" }
+
+/// Prism can make an instance whose directories are links into another one. Nothing is written or
+/// removed through them.
+priv fn linked(path: str) -> bool needs { std.sys.Fs } fails { clot.Fault } {
+    there(path)? && (std.sys.Fs.lstat(path) catch { e => fail disk(e, path) }).kind == .Symlink
+}
+
+/// To be called before anything changes, when the instance's own description is to come or go.
+priv fn own_patches(dirs: clot.Dirs, id: str) needs { std.sys.Fs } fails { clot.Fault } {
+    let dir = "${home(dirs, id)?}/patches"
+    if linked(dir)? { fail refused("$dir is a link, and a change would reach the directory it leads to") }
+}
+
+/// The jars that only this description names. They go with their component, as in Prism.
+priv fn local_jars(patch: str) -> Vec<str> needs { std.sys.Fs } fails { clot.Fault } {
+    // A component with a damaged description can still be taken out.
+    let raw = clot.store.read(patch, clot.store.TEXT_MAX) catch { f => { if f.kind == .Disk { fail f }; return [] } }
+    let v = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<str> = []
+    let old = field(fields(v), "jarMods") is .Null
+    // The older form names local jars only.
+    for jar in items(field(fields(v), if old { "+jarMods" } else { "jarMods" })) {
+        let name = text_of(fields(jar), if old { "name" } else { "MMC-filename" })
+        if plain(name) && (old || text_of(fields(jar), "MMC-hint") == "local") { out.push(name) }
+    }
+    out
+}
+
+priv fn drop_file(path: str) needs { std.sys.Fs } fails { clot.Fault } {
+    std.sys.Fs.remove(path) catch { e => if e.kind != .NotFound && e.kind != .NotDir { fail disk(e, path) } }
+}
+
+priv fn version_text(raw: str) -> str fails { clot.Fault } {
+    let v = raw.trim()
+    if v.is_empty() || v.len() > ID_BYTES { fail refused("a component version has 1 to $ID_BYTES bytes") }
+    for c: u32 in v.chars() { if c < 0x20 || c == 0x7f { fail refused("a component version has no control characters") } }
+    v.clone()
+}
+
+/// Gives a component another version, dropping the instance's own description of it as Prism does.
+/// With another Minecraft version, the components that only came along with others go: the launcher
+/// brings back what the new one needs.
+pub fn set_version(dirs: clot.Dirs, id: str, uid: str, version: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let v = version_text(version)?
+    clot.mrpack.recover(dirs, id)?
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let (p, i) = part_at(dirs, id, uid)?
+    let patch = patch_path(dirs, id, uid)?
+    if there(patch)? { own_patches(dirs, id)? }
+    if text_of(p.parts[i], "version") != v {
+        revise(mut p.parts[i], v)
+        if uid == GAME {
+            let kept: Vec<Vec<Field>> = []
+            for part in p.parts {
+                let other = text_of(part, "uid")
+                if !flag(part, "dependencyOnly") || other == GAME || (plain(other) && there(patch_path(dirs, id, other)?)?) { kept.push(part.clone()) }
+            }
+            p.parts = kept
+        }
+        save_pack(p)?
+    }
+    drop_file(patch)?
+}
+
+/// Adds a component at the end.
+pub fn add_part(dirs: clot.Dirs, id: str, part: clot.Part) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    if !plain(part.uid) || part.uid.len() > ID_BYTES { fail refused("component ${part.uid}") }
+    clot.mrpack.recover(dirs, id)?
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let p = pack("${home(dirs, id)?}/mmc-pack.json", true)?
+    if p.parts.any(|x| text_of(x, "uid") == part.uid) { fail refused("the instance already has ${part.uid}") }
+    let patch = patch_path(dirs, id, part.uid)?
+    // It would silently replace the version asked for.
+    if there(patch)? { fail refused("$patch is left from an earlier component") }
+    let one: Vec<Field> = [Field { key: "uid", value: text(part.uid) }]
+    if part.patch.is_empty() || !part.version.is_empty() { one.push(Field { key: "version", value: text(version_text(part.version)?) }) }
+    if part.auto { one.push(Field { key: "dependencyOnly", value: .Bool { value: true } }) }
+    p.parts.push(one)
+    if !part.patch.is_empty() {
+        let v = std.json.Value.parse(part.patch) catch { std.json.Bad { .. } => fail bad("the description of ${part.uid} is not JSON") }
+        if !v.is_object() { fail bad("the description of ${part.uid} is not an object") }
+        own_patches(dirs, id)?
+        clot.store.write(patch, part.patch)?
+    }
+    errdefer { if !part.patch.is_empty() { drop_file(patch) ?? () } }
+    save_pack(p)?
+}
+
+/// Takes a component out, together with the instance's own description of it
+/// and the jars that names.
+pub fn drop_part(dirs: clot.Dirs, id: str, uid: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    clot.mrpack.recover(dirs, id)?
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let (p, i) = part_at(dirs, id, uid)?
+    if uid == GAME || flag(p.parts[i], "important") { fail refused("the instance needs $uid") }
+    let patch = patch_path(dirs, id, uid)?
+    if there(patch)? { own_patches(dirs, id)? }
+    let jars = local_jars(patch)?
+    let shelf = "${home(dirs, id)?}/jarmods"
+    if linked(shelf)? { jars = [] }
+    p.parts.retain(|part| text_of(part, "uid") != uid)
+    save_pack(p)?
+    drop_file(patch)?
+    for jar in jars { drop_file("$shelf/$jar")? }
+}
+
+/// Turns a component on or off. What the game or another component needs stays on.
+pub fn enable_part(dirs: clot.Dirs, id: str, uid: str, on: bool) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    clot.mrpack.recover(dirs, id)?
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let (p, i) = part_at(dirs, id, uid)?
+    if !on && (uid == GAME || flag(p.parts[i], "important") || flag(p.parts[i], "dependencyOnly")) { fail refused("the instance needs $uid") }
+    if flag(p.parts[i], "disabled") != on { return }
+    if on { drop_field(mut p.parts[i], "disabled") } else { put(mut p.parts[i], "disabled", .Bool { value: true }) }
+    save_pack(p)?
+}
+
+/// Gives the instance another game version, loader or both, in one write. The components that only
+/// came along with others go: the launcher brings back what the new ones need.
+pub fn rebase(dirs: clot.Dirs, id: str, version: str, loader: Option<clot.Loader>, loader_version: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    // An update of the pack that was cut off would set its own versions again later. It takes the same lock.
+    clot.mrpack.recover(dirs, id)?
+    let busy = hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move busy)
+    rebase_held(dirs, id, version, loader, loader_version)?
+}
+
+/// `rebase` for a caller that holds the instance.
+pub fn rebase_held(dirs: clot.Dirs, id: str, version: str, loader: Option<clot.Loader>, loader_version: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let game = version_text(version)?
+    let uid = if loader is .Some(l) { l.uid() } else { "" }
+    let wanted = if uid.is_empty() { "" } else { version_text(loader_version)? }
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let (p, _) = part_at(dirs, id, GAME)?
+    let kept: Vec<Vec<Field>> = []
+    let stale: Vec<str> = []
+    let found = false
+    for part in p.parts {
+        let name = text_of(part, "uid")
+        let patch = if plain(name) { patch_path(dirs, id, name)? } else { "" }
+        let own = !patch.is_empty() && there(patch)?
+        let one = part.clone()
+        if name == GAME || (name == uid && !found) {
+            if name == uid { found = true }
+            let v = if name == GAME { game } else { wanted }
+            if text_of(one, "version") != v {
+                revise(mut one, v)
+                if own { stale.push(patch) }
+            }
+            // A loader that came along with another component is now the player's own choice.
+            if name == uid {
+                drop_field(mut one, "dependencyOnly")
+                drop_field(mut one, "disabled")
+            }
+        } else if name == uid || LOADERS.any(|k| k == name) {
+            if own { stale.push(patch) }
+            continue
+        } else if flag(one, "dependencyOnly") && !own { continue }
+        kept.push(one)
+    }
+    if !uid.is_empty() && !found {
+        let patch = patch_path(dirs, id, uid)?
+        if there(patch)? { fail refused("$patch is left from an earlier component") }
+        kept.push([Field { key: "uid", value: text(uid) }, Field { key: "version", value: text(wanted) }])
+    }
+    if !stale.is_empty() { own_patches(dirs, id)? }
+    p.parts = kept
+    // First, because a run after a crash finds them stale only while the old version is still written.
+    for patch in stale { drop_file(patch)? }
+    save_pack(p)?
+}
+
+/// Gives a component another version and drops what described the old one. Prism reads that again.
+priv fn revise(mut part: Vec<Field>, v: str) {
+    put(mut part, "version", text(v))
+    put(mut part, "cachedVersion", text(v))
+    drop_field(mut part, "cachedRequires")
+    drop_field(mut part, "cachedConflicts")
+}

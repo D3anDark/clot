@@ -1,0 +1,171 @@
+namespace clot.jar
+
+// Version ranges of Fabric, Quilt and Maven. Whatever is not understood for certain is `.None`, so
+// that nobody is warned because of it.
+
+/// `rest` is what follows the numbers.
+priv struct Ver { nums: Vec<u64>, rest: str }
+
+priv fn ver(text: str) -> Option<Ver> {
+    let bytes: [u8] = text
+    let nums: Vec<u64> = []
+    let at = 0u64
+    loop {
+        let from = at
+        while at < bytes.len() && std.text.is_ascii_digit(bytes[at]) { at += 1 }
+        if from == at || nums.len() == 8 { return .None }
+        nums.push(std.text.parse_u64(text[from..at]) catch {
+            Malformed => return .None
+            std.Overflow { .. } => return .None
+        })
+        if at + 1 < bytes.len() && bytes[at] == '.' && std.text.is_ascii_digit(bytes[at + 1]) { at += 1 } else { break }
+    }
+    .Some(Ver { nums, rest: text[at..].clone() })
+}
+
+/// Only numbers and dots, as releases of the game are.
+pub fn plain_version(text: str) -> bool { ver(text) is .Some(v) && v.rest.is_empty() }
+
+priv fn num(v: Ver, i: u64) -> u64 { if i < v.nums.len() { v.nums[i] } else { 0 } }
+
+/// Below, at or above zero as `a` is older, the same or newer. A missing number counts as 0.
+priv fn order(a: Ver, b: Ver, semver: bool) -> Option<i64> {
+    for i in 0..8 {
+        if num(a, i) != num(b, i) { return .Some(if num(a, i) < num(b, i) { -1 } else { 1 }) }
+    }
+    if a.rest == b.rest { return .Some(0) }
+    // Fabric writes `1.21-` for everything from the first snapshot of 1.21 on. Two different
+    // qualifiers are left undecided, and so is every qualifier of Maven.
+    if !semver { return .None }
+    let x = rank(a.rest)
+    let y = rank(b.rest)
+    if x == y { .None } else { .Some(x - y) }
+}
+
+priv fn rank(rest: str) -> i64 {
+    if rest.is_empty() { 2 } else if rest == "-" { 0 } else { 1 }
+}
+
+/// A build number does not take part in comparisons.
+priv fn semantic(text: str) -> Option<Ver> {
+    let core = text.split("+")[0]
+    let .Some(v) = ver(core) else { return .None }
+    if v.rest.is_empty() || v.rest.starts_with("-") { .Some(v) } else { .None }
+}
+
+/// Whether `version` lies in `range`, written for `loader`.
+pub fn fits(range: str, version: str, loader: str) -> Option<bool> {
+    let text = range.trim()
+    // Real ranges are far shorter.
+    if text.len() > 1000 { return .None }
+    if text.is_empty() || text == "*" { return .Some(true) }
+    match loader {
+        "fabric" => any_of(text, version, false)
+        "quilt" => any_of(text, version, true)
+        "forge" | "neoforge" => maven(text, version)
+        _ => .None
+    }
+}
+
+priv fn any_of(text: str, version: str, quilt: bool) -> Option<bool> {
+    let .Some(v) = semantic(version) else { return .None }
+    let hit = false
+    for part in text.split("||") {
+        let all = true
+        for term in std.text.split_whitespace(part) {
+            let .Some(yes) = one(term, v, quilt) else { return .None }
+            all = all && yes
+        }
+        hit = hit || all
+    }
+    .Some(hit)
+}
+
+priv fn wild(part: str) -> bool { part == "x" || part == "X" || part == "*" }
+
+priv fn one(term: str, v: Ver, quilt: bool) -> Option<bool> {
+    let op = ""
+    for o in [">=", "<=", ">", "<", "=", "~", "^"] {
+        if term.starts_with(o) {
+            op = o.clone()
+            break
+        }
+    }
+    let text = term[op.len()..].clone()
+    if op.is_empty() && text == "*" { return .Some(true) }
+    let fixed = text.split(".")
+    let count = fixed.len()
+    while !fixed.is_empty() && wild(fixed[fixed.len() - 1]) { fixed = fixed.slice(0, fixed.len() - 1) }
+    if fixed.len() < count {
+        if !(op.is_empty() || op == "=") { return .None }
+        if fixed.is_empty() { return .Some(true) }
+        let .Some(want) = ver(std.text.join(fixed, ".")) else { return .None }
+        if !want.rest.is_empty() { return .None }
+        return .Some(same(v, want, want.nums.len()))
+    }
+    let .Some(want) = semantic(text) else { return .None }
+    let .Some(o) = order(v, want, true) else { return .None }
+    // A bare version means exactly that one to Fabric, and everything compatible to Quilt.
+    .Some(match op {
+        ">=" => o >= 0
+        "<=" => o <= 0
+        ">" => o > 0
+        "<" => o < 0
+        "~" => o >= 0 && same(v, want, 2)
+        "^" => o >= 0 && same(v, want, 1)
+        "=" => o == 0
+        _ => if quilt { o >= 0 && same(v, want, 1) } else { o == 0 }
+    })
+}
+
+priv fn same(a: Ver, b: Ver, count: u64) -> bool {
+    for i in 0..count {
+        if num(a, i) != num(b, i) { return false }
+    }
+    true
+}
+
+/// `[1.20,1.21)`, `(,1.0]`, `[1.0]` and several of them after commas. A bare version is only a
+/// recommendation in Maven, so everything fits it.
+priv fn maven(text: str, version: str) -> Option<bool> {
+    if !(text.starts_with("[") || text.starts_with("(")) { return if text.contains("[") || text.contains("(") { .None } else { .Some(true) } }
+    let .Some(v) = ver(version) else { return .None }
+    let hit = false
+    let left = text.clone()
+    while !left.is_empty() {
+        if !(left.starts_with("[") || left.starts_with("(")) { return .None }
+        let bytes: [u8] = left
+        let close = 1u64
+        while close < bytes.len() && bytes[close] != ']' && bytes[close] != ')' { close += 1 }
+        if close == bytes.len() { return .None }
+        let ends = left[1..close].clone().split(",")
+        let low = ends[0].trim()
+        let from = bytes[0] == '['
+        let to = bytes[close] == ']'
+        if ends.len() == 1 {
+            let .Some(o) = bound(v, low) else { return .None }
+            if !(from && to) { return .None }
+            hit = hit || o == 0
+        } else {
+            if ends.len() != 2 { return .None }
+            let high = ends[1].trim()
+            let above = if low.is_empty() { true } else {
+                let .Some(o) = bound(v, low) else { return .None }
+                o > 0 || (o == 0 && from)
+            }
+            let below = if high.is_empty() { true } else {
+                let .Some(o) = bound(v, high) else { return .None }
+                o < 0 || (o == 0 && to)
+            }
+            hit = hit || (above && below)
+        }
+        left = left[close + 1..].trim()
+        if left.starts_with(",") { left = left[1..].trim() }
+    }
+    .Some(hit)
+}
+
+priv fn bound(v: Ver, text: str) -> Option<i64> {
+    let .Some(b) = ver(text) else { return .None }
+    order(v, b, false)
+}

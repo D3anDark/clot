@@ -1,0 +1,700 @@
+namespace clot.modrinth
+
+priv fn sum(c: str) -> str { c.repeat(128) }
+
+/// One version as Modrinth writes it. The file is `<id>.jar`, its sum 128 times `c`.
+priv fn version(id: str, project: str, channel: str, day: str, loader: str, c: str, needs_: str) -> str {
+    let file = "{\"hashes\":{\"sha512\":\"${sum(c)}\"},\"url\":\"https://cdn.modrinth.com/data/$id.jar\",\"filename\":\"$id.jar\",\"primary\":true,\"size\":3}"
+    "{\"id\":\"$id\",\"project_id\":\"$project\",\"version_number\":\"n-$id\",\"version_type\":\"$channel\",\"date_published\":\"2026-01-${day}T00:00:00Z\",\"game_versions\":[\"1.21.1\"],\"loaders\":[\"$loader\"],\"files\":[$file],\"dependencies\":[$needs_]}"
+}
+
+priv fn need(kind: str, project: str, id: str) -> str {
+    let p = if project.is_empty() { "null" } else { "\"$project\"" }
+    let v = if id.is_empty() { "null" } else { "\"$id\"" }
+    "{\"dependency_type\":\"$kind\",\"project_id\":$p,\"version_id\":$v,\"file_name\":\"other.jar\"}"
+}
+
+priv fn about(id: str, kind: str) -> str { "{\"id\":\"$id\",\"slug\":\"slug-$id\",\"project_type\":\"$kind\",\"title\":\"T-$id\",\"categories\":[\"library\"],\"client_side\":\"required\",\"server_side\":\"unsupported\"}" }
+
+priv fn node(text: str) -> Option<Edition> { edition((std.json.Doc.parse(text) ?? std.json.Doc.new()).root()) }
+
+/// Answers `/projects` with all of these mods and each one's versions.
+priv fn serve(all: Vec<(str, str)>) needs { http.ClientStubCtrl } {
+    let list: Vec<str> = []
+    for (id, versions) in all {
+        list.push(about(id, "mod"))
+        http.ClientStubCtrl.on_get("/v2/project/$id/version", 200, "[$versions]")
+    }
+    http.ClientStubCtrl.on_get("/v2/projects", 200, "[${std.text.join(list, ",")}]")
+}
+
+priv fn has(project: str, id: str, c: str, on: bool) -> Have {
+    let note = clot.content.Note { kind: .Mod, file: "old-$project.jar", name: "T-$project", side: "both", url: "", sha512: sum(c), size: 3, site: .Modrinth, project: project.clone(), version_id: id.clone(), number: "", channel: "release", loaders: [], games: [] }
+    Have { note, on }
+}
+
+priv fn planned(dirs: clot.Dirs, loaders: Vec<str>, have: Vec<Have>, project: str, id: str, job: clot.Job) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } {
+    try {
+        let p = plan(dirs, Fit { game: "1.21.1", loaders: loaders.clone() }, have, project, id, job)?
+        let out: Vec<str> = []
+        for f in p.files { out.push(f.note.version_id.clone()) }
+        for s in p.skipped { out.push(s.clone()) }
+        std.text.join(out, " ")
+    } catch { f => "${f.detail}" }
+}
+
+test "the install link of the site is read as in Prism" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("modrinth://modpack/fabulously-optimized", .Some("fabulously-optimized")),
+        ("modrinth://modpack/fabulously-optimized/", .Some("fabulously-optimized")),
+        ("modrinth://MODPACK/fo", .Some("fo")),
+        ("https://modrinth.com/modpack/fabulously-optimized", .None),
+        ("modrinth://modpack/", .None),
+        ("modrinth://mod/sodium", .None),
+        ("modrinth://modpack/fabulously-optimized/version/latest", .None),
+        ("modrinth://modpack/a%2Fb", .None),
+        ("modrinth://modpack/..", .None),
+        ("modrinth://modpac\u{17c}", .None),
+        ("sodium", .None),
+    ]
+    for (text, want) in cases { assert (text.clone(), project_of(text)) == (text.clone(), want.clone()) }
+}
+
+test "the higher material wins whatever the order of categories" {
+    assert material_of(["utility", "library", "optimization"]) == .Some(.Library)
+    assert material_of(["cursed", "optimization"]) == .Some(.Speed)
+    assert material_of(["mobs", "storage", "magic"]) == .Some(.Magic)
+    assert material_of(["food", "game-mechanics"]) == .Some(.Tech)
+    assert material_of(["social", "worldgen"]) == .Some(.World)
+    assert material_of(["economy"]) == .Some(.Interface)
+    assert material_of(["fabric", "", "librar"]) == .None
+}
+
+test "questions to Modrinth" {
+    let q = clot.Query { kind: .Mod, text: " a&b ", instance: "i", from: 40 }
+    let quilt = Fit { game: "1.21.1", loaders: ["quilt", "fabric"] }
+    let url = search_url(q, .Some(quilt.clone()))?
+    assert url.starts_with("$API/search?limit=20&offset=40&query=a%26b&facets=")
+    let facets = ""
+    std.enc.push_percent_decode(mut facets, url[url.find("facets=")? + 7..])?
+    assert facets == "[[\"project_type:mod\"],[\"versions:1.21.1\"],[\"categories:quilt\",\"categories:fabric\"]]"
+    q.kind = .Shader
+    assert !search_url(q, .Some(quilt.clone()))?.contains("categories")
+    assert !search_url(q, .None)?.contains("versions")
+    q.kind = .Mod
+    assert (try { search_url(q, .Some(Fit { game: "1.21.1", loaders: [] }))? } catch { f => "${f.kind == .Refused}" }) == "true"
+    assert editions_url("sodium", "1.21.1", ["fabric"]) == "$API/project/sodium/version?include_changelog=false&game_versions=%5B%221.21.1%22%5D&loaders=%5B%22fabric%22%5D"
+    assert sums_body(["aa"], "", [], false) == "{\"hashes\":[\"aa\"],\"algorithm\":\"sha512\"}"
+    assert sums_body(["aa"], "1.21.1", ["quilt"], true) == "{\"hashes\":[\"aa\"],\"algorithm\":\"sha512\",\"game_versions\":[\"1.21.1\"],\"loaders\":[\"quilt\"],\"version_types\":[\"release\"]}"
+    assert batches(["c", "a", "b", "a"], 2) == [["a", "b"], ["c"]]
+}
+
+test "hostile versions and ids are left out" {
+    let good = version("v", "p", "release", "02", "fabric", "a", "")
+    assert node(good).is_some()
+    for name in ["../x.jar", "a/b.jar", "", ".hidden", "x.jar.disabled", "a\\nb.jar", "x".repeat(201)] { assert (name.clone(), node(good.replace("\"filename\":\"v.jar\"", "\"filename\":\"$name\"")).is_none()) == (name.clone(), true) }
+    assert node(good.replace(sum("a"), "aa")).is_none()
+    assert node(good.replace(sum("a"), sum("g"))).is_none()
+    assert node(good.replace("\"project_id\":\"p\"", "\"project_id\":null")).is_none()
+    assert node("{}").is_none()
+    assert node("[]").is_none()
+    let .Some(odd) = node(good.replace("\"release\"", "\"nightly\"")) else { fail bad("no version") }
+    assert odd.channel == "alpha"
+    for id in ["", ".", "..", "a/b", "a b", "a\\b", "x".repeat(65)] { assert (id.clone(), is_id(id)) == (id.clone(), false) }
+}
+
+test "what fits an instance" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let cases: Vec<(str, str, Vec<str>)> = [
+            ("1.21.1", "org.quiltmc.quilt-loader", ["quilt", "fabric"]),
+            ("1.20.1", "net.neoforged", ["neoforge", "forge"]),
+            ("1.21.1", "net.neoforged", ["neoforge"]),
+            ("1.21.1", "", []),
+        ]
+        for (game, uid, want) in cases {
+            let more: Vec<clot.Part> = if uid.is_empty() { [] } else { [clot.Part { uid: uid.clone(), version: "1.0" }] }
+            let i = clot.store.create(dirs, "t", game, .Forest, more)?
+            let f = fit_of(dirs, i.id)?
+            assert (f.game.clone(), f.loaders.clone()) == (game.clone(), want.clone())
+        }
+    }
+}
+
+test "answers are kept ten minutes and longer without a connection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let dir = "${dirs.data}/cache/modrinth"
+        http.ClientStubCtrl.on_get("/v2/secret-name", 200, "{\"n\":1}")
+        let first = ask(dirs, "$API/secret-name", "", job)?
+        assert ask(dirs, "$API/secret-name", "", job)? == first
+        assert http.ClientStubCtrl.request_count() == 1
+        let files = std.sys.Fs.list(dir)?
+        assert files.len() == 1 && files[0].name.len() == 64
+        std.sys.Clock.Test.advance(std.time.millis(600_001))
+        assert ask(dirs, "$API/secret-name", "", job)? == first
+        assert http.ClientStubCtrl.request_count() == 2
+        // Another body is another question.
+        assert ask(dirs, "$API/secret-name", "{}", job)? == first
+        assert http.ClientStubCtrl.request_count() == 3
+        // A damaged entry, and one from the future, are asked for again.
+        for bad_one in ["5\n{\"n\":", "no line", "99999999999999999\n{\"n\":2}"] {
+            for f in std.sys.Fs.list(dir)? { std.sys.write_text("$dir/${f.name}", bad_one)? }
+            let before = http.ClientStubCtrl.request_count()
+            assert ask(dirs, "$API/secret-name", "", job)? == first
+            assert http.ClientStubCtrl.request_count() == before + 1
+        }
+    }
+}
+
+test "a stale answer serves only a missing connection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let dir = "${dirs.data}/cache/modrinth"
+        std.sys.Clock.Test.advance(std.time.millis(3_600_000))
+        for name in ["off", "gone", "update"] {
+            clot.store.write("$dir/${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$API/$name\n")))}", "0\n{\"n\":1}")?
+        }
+        http.ClientStubCtrl.on_error(.Get, .Exact { path: "/v2/off" }, .Connect { detail: "" })
+        http.ClientStubCtrl.on_get("/v2/gone", 404, "")
+        http.ClientStubCtrl.on_error(.Get, .Exact { path: "/v2/update" }, .Connect { detail: "" })
+        assert (try { ask(dirs, "$API/update", "", job)?.is_empty() } catch { f => f.kind == .Offline })
+        assert ask(dirs, "$API/off", "", job)? == std.bytes.of_str("{\"n\":1}")
+        assert (try { ask(dirs, "$API/gone", "", job)?.is_empty() } catch { f => f.kind == .Missing })
+    }
+}
+
+test "the oldest answers go first" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for name in ["c", "a", "b"] {
+            std.sys.write_text("$dir/$name", "x".repeat(5000))?
+            // Longer than the steps in which the kernel dates files.
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        trim(dir, 24576)
+        assert std.sys.Fs.list(dir)?.len() == 3
+        trim(dir, 16384)
+        assert !std.sys.Fs.exists("$dir/c")? && std.sys.Fs.exists("$dir/a")? && std.sys.Fs.exists("$dir/b")?
+    }
+}
+
+test "search, versions and files from answers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        http.ClientStubCtrl.on_get("/v2/search", 200, "{\"hits\":[{\"project_id\":\"A\",\"slug\":\"a\",\"project_type\":\"mod\",\"title\":\"Aa\",\"author\":\"me\",\"description\":\"d\",\"icon_url\":\"https://evil.example/x.png\",\"downloads\":7,\"categories\":[\"magic\"]},{\"project_type\":\"plugin\",\"project_id\":\"B\"},5],\"total_hits\":31}")
+        let page = search(dirs, clot.Query { kind: .Mod, text: "a", instance: "", from: 0 }, job)?
+        assert page == Page { hits: [clot.Hit { project: "A", slug: "a", kind: .Mod, title: "Aa", author: "me", summary: "d", icon: "", downloads: 7, material: .Some(.Magic), page: "https://modrinth.com/project/A" }], total: 31 }
+        let v1 = version("v1", "P", "release", "01", "fabric", "a", "")
+        let v2 = version("v2", "P", "beta", "02", "forge", "b", "")
+        serve([("P", "$v1,$v2")])
+        let ids: Vec<str> = []
+        for r in releases(dirs, "P", .Mod, "", job)? { ids.push(r.id.clone()) }
+        assert ids == ["v2", "v1"]
+        http.ClientStubCtrl.on_get("/v2/version/v1", 200, v1)
+        let f = release_file(dirs, "v1", job)?
+        assert (f.note.file.clone(), f.note.name.clone(), f.note.side.clone(), f.material) == ("v1.jar", "T-P", "client", .Some(clot.Material.Library))
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{\"${sum("a")}\":$v1,\"${sum("c")}\":5}")
+        assert by_sha512(dirs, [sum("A"), sum("c")], job)? == [f]
+        assert (try { by_sha512(dirs, ["short"], job)?.is_empty() } catch { e => e.kind == .BadData })
+    }
+}
+
+test "requirements come first, once, and only the required ones" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let c1 = version("c1", "C", "release", "01", "fabric", "c", "")
+        let c2 = version("c2", "C", "release", "02", "fabric", "d", "")
+        let deps = std.text.join([need("required", "B", ""), need("required", "", "c1"), need("required", "", ""), need("optional", "X", ""), need("embedded", "Y", "")], ",")
+        serve([("A", version("a1", "A", "release", "01", "fabric", "a", deps)), ("B", version("b1", "B", "release", "01", "fabric", "b", need("required", "A", ""))), ("C", "$c1,$c2"), ("F", version("f1", "F", "release", "01", "forge", "f", "")), ("G", version("g1", "G", "release", "01", "fabric", "e", need("required", "F", "")))])
+        http.ClientStubCtrl.on_get("/v2/version/c1", 200, c1)
+        http.ClientStubCtrl.on_get("/v2/versions", 200, "[$c2,$c1]")
+        let on: Vec<str> = ["fabric"]
+        assert planned(dirs, on, [], "A", "", job) == "c1 b1 a1 T-A needs other.jar, which is not on Modrinth"
+        // What is there stays, on or off.
+        assert planned(dirs, on, [has("B", "b0", "1", false)], "A", "", job) == "c1 a1 T-A needs other.jar, which is not on Modrinth"
+        assert planned(dirs, on, [has("A", "a0", "1", true)], "slug-A", "", job) == ""
+        assert planned(dirs, on, [], "C", "", job) == "c2"
+        assert planned(dirs, on, [], "slug-C", "c1", job) == "c1"
+        assert planned(dirs, on, [], "B", "c1", job) == "n-c1 is not a version of T-B for 1.21.1 fabric"
+        assert planned(dirs, on, [], "G", "", job) == "T-G needs T-F, which has no version for 1.21.1 fabric"
+        assert planned(dirs, on, [], "nope", "", job) == "nope is not on Modrinth"
+    }
+}
+
+test "a chain of requirements ends" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let all: Vec<(str, str)> = []
+        for i in 0..23 { all.push(("P$i", version("v$i", "P$i", "release", "01", "fabric", "a", if i < 22 { need("required", "P${i + 1}", "") } else { "" }))) }
+        serve(all)
+        // 20 steps below the first one are allowed.
+        assert planned(dirs, ["fabric"], [], "P2", "", job).split(" ").len() == 21
+        assert planned(dirs, ["fabric"], [], "P1", "", job) == "requirements more than 20 deep"
+    }
+}
+
+test "projects that do not work together are refused" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let b = version("b1", "B", "release", "01", "fabric", "b", need("incompatible", "C", ""))
+        serve([("A", version("a1", "A", "release", "01", "fabric", "a", need("incompatible", "B", ""))), ("C", version("c1", "C", "release", "01", "fabric", "c", "")), ("D", version("d1", "D", "release", "01", "fabric", "d", need("incompatible", "", "b9")))])
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{\"${sum("b")}\":$b}")
+        let on: Vec<str> = ["fabric"]
+        assert planned(dirs, on, [has("B", "b1", "b", true)], "A", "", job) == "T-A does not work together with T-B"
+        assert planned(dirs, on, [has("B", "b1", "b", false)], "A", "", job) == "a1"
+        assert planned(dirs, on, [has("B", "b1", "b", true)], "C", "", job) == "T-B does not work together with T-C"
+        assert planned(dirs, on, [has("B", "b1", "b", true)], "D", "", job) == "d1"
+        assert planned(dirs, on, [has("B", "b9", "b", true)], "D", "", job) == "T-D does not work together with T-B"
+    }
+}
+
+test "Quilt takes its own libraries and Fabric's when there are none" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let deps = "${need("required", "P7dR8mSH", "")},${need("required", "Ha28R6CL", "")}"
+        serve([("A", version("a1", "A", "release", "01", "fabric", "a", deps)), ("P7dR8mSH", version("fapi", "P7dR8mSH", "release", "01", "fabric", "b", "")), ("qvIfYCYJ", version("qapi", "qvIfYCYJ", "release", "01", "quilt", "c", "")), ("Ha28R6CL", version("flk", "Ha28R6CL", "release", "01", "fabric", "d", "")), ("lwVhp9o5", "")])
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{}")
+        let quilt: Vec<str> = ["quilt", "fabric"]
+        assert planned(dirs, quilt, [], "A", "", job) == "flk qapi a1"
+        assert planned(dirs, ["fabric"], [], "A", "", job) == "flk fapi a1"
+        assert planned(dirs, quilt, [has("P7dR8mSH", "x", "1", true), has("lwVhp9o5", "y", "2", true)], "A", "", job) == "a1"
+        assert native("P7dR8mSH", Fit { game: "1.21.1", loaders: [] }) == "P7dR8mSH"
+    }
+}
+
+test "updates are newer, for this game, and no less stable" {
+    let old = version("old", "P", "release", "10", "fabric", "a", "")
+    let beta = version("old", "P", "beta", "10", "fabric", "a", "")
+    let cases: Vec<(str, str, str)> = [
+        (old.clone(), version("new", "P", "release", "11", "fabric", "b", ""), "new"),
+        (old.clone(), version("new", "P", "release", "09", "fabric", "b", ""), ""),
+        (old.clone(), version("new", "P", "beta", "11", "fabric", "b", ""), ""),
+        (beta.clone(), version("new", "P", "beta", "11", "fabric", "b", ""), "new"),
+        (beta.clone(), version("new", "P", "release", "11", "fabric", "b", ""), "new"),
+        (old.clone(), version("new", "P", "release", "11", "fabric", "b", "").replace("1.21.1", "1.21.4"), ""),
+        (old.clone(), version("new", "P", "release", "11", "forge", "b", ""), ""),
+        (old.clone(), version("new", "Q", "release", "11", "fabric", "b", ""), ""),
+        (old.clone(), old.clone(), ""),
+    ]
+    for (now, new, want) in cases {
+        provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+            let job = clot.Job.new(64)
+            defer clot.Job.close(move job)
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+            http.ClientStubCtrl.on_get("/v2/version_files", 200, "{\"${sum("a")}\":$now}")
+            http.ClientStubCtrl.on_get("/v2/version_files/update", 200, "{\"${sum("a")}\":$new}")
+            // Off, and on Quilt, where the first loader asked has nothing.
+            let got = newer(dirs, Fit { game: "1.21.1", loaders: ["quilt", "fabric"] }, [has("P", "old", "a", false)], job)?
+            let expected: Vec<clot.Update> = if want.is_empty() { [] } else { [clot.Update { kind: .Mod, file: "old-P.jar", from: "n-old", to: "n-new", version_id: "new" }] }
+            assert (new.clone(), got) == (new.clone(), expected)
+        }
+    }
+}
+
+test "an update is checked again before it is installed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let v = version("new", "P", "release", "11", "fabric", "b", "")
+        serve([("P", v.clone())])
+        http.ClientStubCtrl.on_get("/v2/versions", 200, "[$v,${version("other", "Q", "release", "11", "fabric", "b", "")}]")
+        let have: Vec<clot.content.Note> = [has("P", "old", "a", true).note]
+        let fit = Fit { game: "1.21.1", loaders: ["fabric"] }
+        let u = clot.Update { kind: .Mod, file: "old-P.jar", from: "", to: "", version_id: "new" }
+        let files = replacements(dirs, fit, have, [u.clone()], job)?
+        assert files.len() == 1 && files[0].0 == "old-P.jar" && main_file(files[0].1.edition).name == "new.jar"
+        // The same call after a break skips what is done.
+        assert replacements(dirs, fit, [has("P", "new", "b", true).note], [u.clone()], job)?.is_empty()
+        let wrong = clot.Update { kind: .Mod, file: "old-P.jar", from: "", to: "", version_id: "other" }
+        let absent = clot.Update { kind: .Mod, file: "mine.jar", from: "", to: "", version_id: "new" }
+        let refused_ones: Vec<Vec<clot.Update>> = [[u.clone(), u.clone()], [wrong], [absent]]
+        for what in refused_ones {
+            assert (try { replacements(dirs, fit, have, what, job)?.is_empty() } catch { f => f.kind == .Refused || f.kind == .Missing })
+        }
+    }
+}
+
+test "a taken file name is refused" {
+    let .Some(e) = node(version("v", "p", "release", "02", "fabric", "a", "")) else { fail bad("no version") }
+    let p = Project { id: "p", slug: "p", kind: .Mod, title: "P", author: "", summary: "", icon: "", side: "", downloads: 0, material: .None, picture: "" }
+    let f = found(e, main_file(e), p)
+    vacant([f.clone()], ["shader/v.jar", "mod/w.jar"])?
+    assert (try { vacant([f.clone()], ["mod/v.jar"])?; "" } catch { x => x.detail }) == "v.jar of P: the instance already has a file of this name"
+    assert (try { vacant([f.clone(), f.clone()], [])?; false } catch { x => x.kind == .Refused })
+}
+
+test "a file left by a broken installation is not in its own way" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let top = t.path().clone()
+        let p = Project { id: "p", slug: "p", kind: .Mod, title: "P", author: "", summary: "", icon: "", side: "", downloads: 0, material: .None, picture: "" }
+        let .Some(e) = node(version("v", "p", "release", "02", "fabric", "a", "")) else { fail bad("no version") }
+        let f = found(e, main_file(e), p)
+        f.note.sha512 = std.enc.hex_str(std.crypto.sha512(std.bytes.of_str("jar")))
+        std.sys.Fs.make_dir_all("$top/mods")?
+        std.sys.write_text("$top/mods/v.jar.disabled", "mine")?
+        assert foreign(top, [f.clone()], ["mod/v.jar", "mod/w.jar"])? == ["mod/v.jar", "mod/w.jar"]
+        std.sys.write_text("$top/mods/v.jar.disabled", "jar")?
+        assert foreign(top, [f.clone()], ["mod/v.jar", "mod/w.jar"])? == ["mod/w.jar"]
+    }
+}
+
+test "the materials in instance.cfg follow the mods and nothing else changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let i = clot.store.create(dirs, "t", "1.21.1", .Forest, [])?
+        let known: Vec<clot.content.Known> = [clot.content.Known { project: "A", material: "magic" }, clot.content.Known { project: "B", material: "tech" }]
+        let shader = has("A", "", "a", true).note
+        shader.kind = .Shader
+        let line = mods_line([has("B", "", "b", true).note, has("X", "", "c", true).note, has("A", "", "a", false).note, shader], known)?
+        assert line == "tech,magic"
+        let path = "${clot.store.home(dirs, i.id)?}/instance.cfg"
+        for (before, after) in [("[General]\r\nConfigVersion=1.3\nodd line\nClotMods=\nx=\"1, 2\"\n[UI]\nw=@ByteArray(a)", "[General]\r\nConfigVersion=1.3\nodd line\nClotMods=\"tech,magic\"\nx=\"1, 2\"\n[UI]\nw=@ByteArray(a)"), ("InstanceType=OneSix\n# note\nClotMods=\nname=a\n", "InstanceType=OneSix\n# note\nClotMods=\"tech,magic\"\nname=a\n")] {
+            std.sys.write_text(path, before)?
+            set_mods(dirs, i.id, line)?
+            assert std.sys.Fs.read_text(path)? == after
+        }
+        assert clot.store.instance(dirs, i.id)?.mods == [.Tech, .Magic]
+        // One entry for each project, the newest material.
+        let e = node(version("v", "A", "release", "02", "fabric", "a", ""))
+        let .Some(edition) = e else { fail bad("no version") }
+        let p = Project { id: "A", slug: "a", kind: .Mod, title: "A", author: "", summary: "", icon: "", side: "", downloads: 0, material: .Some(.World), picture: "" }
+        assert with_known(known, [found(edition, main_file(edition), p)]) == [clot.content.Known { project: "B", material: "tech" }, clot.content.Known { project: "A", material: "world" }]
+    }
+}
+
+/// The version with the sum and size of the bytes its download gives: `c` and a `1`.
+priv fn served(text: str, c: str) -> str { text.replace(sum(c), std.enc.hex_str(std.crypto.sha512(std.bytes.of_str("${c}1")))).replace("\"size\":3", "\"size\":2") }
+
+test "a mod is added with what it requires, through the real installer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "" }
+        let part = clot.Part { uid: clot.Loader.uid(.Fabric), version: "0.16.0", auto: false, on: true, patch: "" }
+        let id = clot.store.create(dirs, "a", "1.21.1", .Forest, [part])?.id
+        http.ClientStubCtrl.on_get("/data/a1.jar", 200, "a1")
+        http.ClientStubCtrl.on_get("/data/l1.jar", 200, "l1")
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{}")
+        serve([("A", served(version("a1", "A", "release", "01", "fabric", "a", need("required", "L", "")), "a")), ("L", served(version("l1", "L", "release", "01", "fabric", "l", ""), "l"))])
+        let added = add(dirs, id, "A", "", job)?
+        std.r#test.assert_msg(added.len() == 2 && added.contains("a1.jar") && added.contains("l1.jar"), "$added")
+        let got: Vec<str> = []
+        for n in clot.content.notes(dirs, id)? { got.push("${n.file} ${n.project} ${n.version_id}") }
+        got.sort()
+        assert got == ["a1.jar A a1", "l1.jar L l1"]
+        assert clot.store.instance(dirs, id)?.mods == [.Library, .Library]
+        clot.content.switch_addon(dirs, id, .Mod, "a1.jar", false)?
+        assert clot.store.instance(dirs, id)?.mods.len() == 2
+        assert clot.content.addons(dirs, id)?.len() == 2
+    }
+}
+
+test "one installation asks a bounded number of questions, each project once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let needs_: Vec<str> = []
+        let all: Vec<(str, str)> = []
+        // Each requires all the others, two hundred in all.
+        for i in 0..200 { needs_.push(need("required", "R$i", "")) }
+        let list = std.text.join(needs_, ",")
+        for i in 0..200 { all.push(("R$i", version("r$i", "R$i", "release", "01", "fabric", "a", list))) }
+        serve(all)
+        let said = planned(dirs, ["fabric"], [], "R0", "", job)
+        std.r#test.assert_msg(said.contains("questions"), said)
+        assert http.ClientStubCtrl.request_count() <= ASKS_MAX
+    }
+}
+
+test "projects that require each other are asked for once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let few: Vec<(str, str)> = []
+        for i in 0..3 { few.push(("S$i", version("s$i", "S$i", "release", "01", "fabric", "a", "${need("required", "S0", "")},${need("required", "S1", "")},${need("required", "S2", "")}"))) }
+        serve(few)
+        assert planned(dirs, ["fabric"], [], "S0", "", job).contains("s0")
+        // The versions of three projects and two questions about them.
+        assert http.ClientStubCtrl.request_count() == 5
+    }
+}
+
+test "more required projects than the limit are refused before they are asked for" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "/nowhere" }
+        let needs_: Vec<str> = []
+        for i in 0..250 { needs_.push(need("required", "R$i", "")) }
+        serve([("A", version("a1", "A", "release", "01", "fabric", "a", std.text.join(needs_, ",")))])
+        let said = planned(dirs, ["fabric"], [], "A", "", job)
+        std.r#test.assert_msg(said.contains("more than $PROJECTS_MAX projects"), said)
+        assert http.ClientStubCtrl.request_count() < 10
+    }
+}
+
+priv fn inside(dirs: clot.Dirs, id: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    let out: Vec<str> = []
+    for a in clot.content.addons(dirs, id)? { out.push(a.file.clone()) }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "an update brings what the new version requires, or changes nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "" }
+        let part = clot.Part { uid: clot.Loader.uid(.Fabric), version: "0.16.0", auto: false, on: true, patch: "" }
+        let id = clot.store.create(dirs, "a", "1.21.1", .Forest, [part])?.id
+        for f in ["a1", "a3", "l1", "x1"] { http.ClientStubCtrl.on_get("/data/$f.jar", 200, f) }
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{}")
+        let first = served(version("a1", "A", "release", "01", "fabric", "a", ""), "a")
+        let lib = ("L", served(version("l1", "L", "release", "01", "fabric", "l", ""), "l"))
+        let other = ("X", served(version("x1", "X", "release", "01", "fabric", "x", ""), "x"))
+        serve([("A", first), lib.clone(), other.clone()])
+        let _ = add(dirs, id, "A", "", job)?
+        let _ = add(dirs, id, "X", "", job)?
+        let u = clot.Update { kind: .Mod, file: "a1.jar", from: "", to: "", version_id: "a2" }
+        let bad_one = version("a2", "A", "release", "02", "fabric", "b", "${need("required", "L", "")},${need("incompatible", "X", "")}")
+        let good = version("a3", "A", "release", "02", "fabric", "b", need("required", "L", "")).replace(sum("b"), std.enc.hex_str(std.crypto.sha512(std.bytes.of_str("a3")))).replace("\"size\":3", "\"size\":2")
+        http.ClientStubCtrl.on_get("/v2/versions", 200, "[$bad_one,$good]")
+        let got: Option<clot.Fault> = try { let _ = update(dirs, id, [u.clone()], job)?; .None } catch { f => .Some(f) }
+        assert got is .Some(f) && f.kind == .Refused && f.detail.contains("T-A") && f.detail.contains("T-X")
+        assert inside(dirs, id)? == "a1.jar x1.jar"
+        let beside = update(dirs, id, [clot.Update { version_id: "a3", ..u }], job)?
+        std.r#test.assert_msg(beside == ["l1.jar"], "$beside")
+        assert inside(dirs, id)? == "a3.jar l1.jar x1.jar"
+        let ids: Vec<str> = []
+        for n in clot.content.notes(dirs, id)? { ids.push(n.version_id.clone()) }
+        ids.sort()
+        assert ids == ["a3", "l1", "x1"]
+    }
+}
+
+test "a file whose entry has another kind of sum gets its update, and a lock shows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "" }
+        let part = clot.Part { uid: clot.Loader.uid(.Fabric), version: "0.16.0", auto: false, on: true, patch: "" }
+        let id = clot.store.create(dirs, "a", "1.21.1", .Forest, [part])?.id
+        for f in ["a1", "a3", "l1", "x1"] { http.ClientStubCtrl.on_get("/data/$f.jar", 200, f) }
+        let old = std.enc.hex_str(std.crypto.sha512(std.bytes.of_str("a1")))
+        let root = clot.content.root(dirs, id)?
+        clot.store.write("$root/mods/a1.jar", "a1")?
+        clot.store.write("$root/mods/.index/a.pw.toml", "filename = \"a1.jar\"\nname = \"A\"\nside = \"both\"\nx-prismlauncher-lock-update = true\n[download]\nhash = \"00\"\nhash-format = \"sha1\"\nmode = \"url\"\nurl = \"https://cdn.modrinth.com/data/a1.jar\"\n[update.modrinth]\nmod-id = \"A\"\nversion = \"a1\"\n")?
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{\"$old\":${version("a1", "A", "release", "01", "fabric", "a", "")}}")
+        http.ClientStubCtrl.on_get("/v2/version_files/update", 200, "{\"$old\":${version("a2", "A", "release", "02", "fabric", "b", "")}}")
+        let all = updates(dirs, id, job)?
+        assert all.len() == 1 && all[0].version_id == "a2" && all[0].locked
+    }
+}
+
+test "a pack update that was cut off is settled before an addon changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "" }
+        let part = clot.Part { uid: clot.Loader.uid(.Fabric), version: "0.16.0", auto: false, on: true, patch: "" }
+        let id = clot.store.create(dirs, "a", "1.21.1", .Forest, [part])?.id
+        // One that cannot be read cannot be settled, so nothing may go past it.
+        clot.store.write("${clot.store.home(dirs, id)?}/.clot-pack/journal.json", "{")?
+        assert (try { let _ = add(dirs, id, "A", "", job)?; false } catch { f => f.kind != .Missing })
+        // An empty update does nothing else, so only the journal can stop it.
+        assert (try { let _ = update(dirs, id, [], job)?; false } catch { f => f.kind != .Missing })
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv fn at_dirs(t: str) -> clot.Dirs { clot.Dirs { data: t.clone(), share: "" } }
+
+priv fn upd_new(dirs: clot.Dirs) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { clot.Fault } {
+    clot.store.create(dirs, "a", "1.21.1", .Forest, [clot.Part { uid: clot.Loader.uid(.Fabric), version: "0.16.0", auto: false, on: true, patch: "" }])?.id
+}
+
+priv fn upd_v(id: str, project: str, day: str, deps: str) -> str {
+    version(id, project, "release", day, "fabric", "a", deps).replace(sum("a"), std.enc.hex_str(std.crypto.sha512(std.bytes.of_str(id)))).replace("\"size\":3", "\"size\":${id.len()}")
+}
+
+priv fn upd_up(file: str, v: str) -> clot.Update { clot.Update { kind: .Mod, file: file.clone(), from: "", to: "", version_id: v.clone() } }
+
+priv fn upd_try(dirs: clot.Dirs, id: str, what: Vec<clot.Update>, job: clot.Job) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } {
+    try { "ok ${std.text.join(update(dirs, id, what, job)?, ",")}" } catch { f => "refused ${f.detail}" }
+}
+
+priv fn upd_list(dirs: clot.Dirs, id: str) -> str needs { std.sys.Fs } { try { let l: Vec<str> = []; for a in clot.content.addons(dirs, id)? { l.push(a.file.clone()) }; l.sort(); std.text.join(l, " ") } catch { f => f.detail } }
+
+test "a library added by hand is not brought a second time" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = at_dirs(t.path())
+        let id = upd_new(dirs)?
+        for f in ["a1", "a2", "l1"] { http.ClientStubCtrl.on_get("/data/$f.jar", 200, f) }
+        let l_sum = std.enc.hex_str(std.crypto.sha512(std.bytes.of_str("l1")))
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{\"$l_sum\":${upd_v("l1", "L", "01", "")}}")
+        serve([("A", upd_v("a1", "A", "01", "")), ("L", upd_v("l1", "L", "01", ""))])
+        let _ = add(dirs, id, "A", "", job)?
+        std.sys.Fs.write("${clot.content.root(dirs, id)?}/mods/library-by-hand.jar", std.bytes.of_str("l1"))?
+        http.ClientStubCtrl.on_get("/v2/versions", 200, "[${upd_v("a2", "A", "02", need("required", "L", ""))}]")
+        http.ClientStubCtrl.on_get("/v2/version/a2", 200, upd_v("a2", "A", "02", need("required", "L", "")))
+        let r = upd_try(dirs, id, [upd_up("a1.jar", "a2")], job)
+        std.r#test.assert_msg(upd_list(dirs, id) == "a2.jar library-by-hand.jar", "$r | ${upd_list(dirs, id)}")
+    }
+}
+
+test "an update that cannot be had leaves the others alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = at_dirs(t.path())
+        let id = upd_new(dirs)?
+        for f in ["a1", "a2", "b1", "b2"] { http.ClientStubCtrl.on_get("/data/$f.jar", 200, f) }
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{}")
+        serve([("A", upd_v("a1", "A", "01", "")), ("B", upd_v("b1", "B", "01", "")), ("L", "")])
+        let _ = add(dirs, id, "A", "", job)?
+        let _ = add(dirs, id, "B", "", job)?
+        http.ClientStubCtrl.on_get("/v2/versions", 200, "[${upd_v("a2", "A", "02", need("required", "L", ""))},${upd_v("b2", "B", "02", "")}]")
+        http.ClientStubCtrl.on_get("/v2/version/a2", 200, upd_v("a2", "A", "02", need("required", "L", "")))
+        http.ClientStubCtrl.on_get("/v2/version/b2", 200, upd_v("b2", "B", "02", ""))
+        let r = upd_try(dirs, id, [upd_up("a1.jar", "a2"), upd_up("b1.jar", "b2")], job)
+        std.r#test.assert_msg(upd_list(dirs, id).contains("b2.jar"), "$r | ${upd_list(dirs, id)}")
+    }
+}
+
+test "a jar the player changed stays while the others are updated" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = at_dirs(t.path())
+        let id = upd_new(dirs)?
+        for f in ["a1", "a2", "b1", "b2", "c1", "c2"] { http.ClientStubCtrl.on_get("/data/$f.jar", 200, f) }
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{}")
+        serve([("A", upd_v("a1", "A", "01", "")), ("B", upd_v("b1", "B", "01", "")), ("C", upd_v("c1", "C", "01", ""))])
+        for p in ["A", "B", "C"] { let _ = add(dirs, id, p, "", job)? }
+        let mine = "${clot.content.root(dirs, id)?}/mods/b1.jar"
+        std.sys.Fs.remove(mine)?
+        std.sys.Fs.write(mine, std.bytes.of_str("my own"))?
+        http.ClientStubCtrl.on_get("/v2/versions", 200, "[${upd_v("a2", "A", "02", "")},${upd_v("b2", "B", "02", "")},${upd_v("c2", "C", "02", "")}]")
+        http.ClientStubCtrl.on_get("/v2/version/a2", 200, upd_v("a2", "A", "02", ""))
+        http.ClientStubCtrl.on_get("/v2/version/b2", 200, upd_v("b2", "B", "02", ""))
+        http.ClientStubCtrl.on_get("/v2/version/c2", 200, upd_v("c2", "C", "02", ""))
+        let r = upd_try(dirs, id, [upd_up("a1.jar", "a2"), upd_up("b1.jar", "b2"), upd_up("c1.jar", "c2")], job)
+        assert(std.sys.Fs.read_text(mine)? == "my own")
+        let l = upd_list(dirs, id)
+        std.r#test.assert_msg(l == "a1.jar b1.jar c1.jar" || l == "a2.jar b1.jar c2.jar", "$r | $l")
+    }
+}
+
+
+test "two files of one project each get their update" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = at_dirs(t.path())
+        let id = upd_new(dirs)?
+        for f in ["a1", "a2", "b1", "b2"] { http.ClientStubCtrl.on_get("/data/$f.jar", 200, f) }
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{}")
+        serve([("A", upd_v("a1", "A", "01", "")), ("B", upd_v("b1", "B", "01", ""))])
+        for p in ["A", "B"] { let _ = add(dirs, id, p, "", job)? }
+        // Two modules of one project, as on Modrinth where a version has several files.
+        let ix = "${clot.content.root(dirs, id)?}/mods/.index"
+        for e in std.sys.Fs.list(ix)? {
+            let text = std.sys.Fs.read_text("$ix/${e.name}")?
+            std.sys.write_text("$ix/${e.name}", text.replace("mod-id = \"B\"", "mod-id = \"A\"").replace("mod-id = 'B'", "mod-id = 'A'"))?
+        }
+        http.ClientStubCtrl.on_get("/v2/versions", 200, "[${upd_v("a2", "A", "02", "")},${upd_v("b2", "A", "02", "")}]")
+        http.ClientStubCtrl.on_get("/v2/version/a2", 200, upd_v("a2", "A", "02", ""))
+        http.ClientStubCtrl.on_get("/v2/version/b2", 200, upd_v("b2", "A", "02", ""))
+        let r = upd_try(dirs, id, [upd_up("a1.jar", "a2"), upd_up("b1.jar", "b2")], job)
+        std.r#test.assert_msg(upd_list(dirs, id) == "a2.jar b2.jar", "$r | ${upd_list(dirs, id)}")
+    }
+}
+
+
+test "a damaged list of the pack does not stop changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let dirs = at_dirs(t.path())
+        let id = upd_new(dirs)?
+        for f in ["a1", "a2", "b1"] { http.ClientStubCtrl.on_get("/data/$f.jar", 200, f) }
+        http.ClientStubCtrl.on_get("/v2/version_files", 200, "{}")
+        serve([("A", upd_v("a1", "A", "01", "")), ("B", upd_v("b1", "B", "01", ""))])
+        let _ = add(dirs, id, "A", "", job)?
+        http.ClientStubCtrl.on_get("/v2/versions", 200, "[${upd_v("a2", "A", "02", "")}]")
+        clot.store.write("${clot.store.home(dirs, id)?}/clot-content.json", "{")?
+        let one = try { "ok ${std.text.join(add(dirs, id, "B", "", job)?, ",")}" } catch { f => "add ${f.kind}" }
+        let two = upd_try(dirs, id, [upd_up("a1.jar", "a2")], job)
+        std.r#test.assert_msg(one.starts_with("ok") && two.starts_with("ok"), "$one | $two | ${upd_list(dirs, id)}")
+    }
+}

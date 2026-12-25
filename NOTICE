@@ -1,0 +1,23 @@
+Clot
+Licensed under the GNU General Public License, version 3 only. See LICENSE.
+
+NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
+
+Clot follows the file formats and behavior of other launchers and includes code from them:
+
+Prism Launcher, https://github.com/PrismLauncher/PrismLauncher
+  Copyright (C) 2022-2026 Prism Launcher Contributors. GPL-3.0-only.
+  java/ holds its NewLaunch wrapper.
+PolyMC, https://github.com/PolyMC/PolyMC
+  Copyright (C) 2021-2022 PolyMC Contributors. GPL-3.0-only.
+MultiMC, https://github.com/MultiMC/Launcher
+  Copyright 2013-2021 MultiMC Contributors. Apache-2.0.
+
+Bundled with it:
+
+Blood packages in pkg/, https://github.com/anomalyco/blood. MIT, see pkg/LICENSE.
+  Clot changed pkg/ui: a window frame drawn by the application on Wayland.
+wgpu-native, https://github.com/gfx-rs/wgpu-native. MIT or Apache-2.0.
+zlib 1.4, https://github.com/madler/zlib. Zlib license, (C) 1995-2026 Jean-loup Gailly and Mark Adler.
+Jersey 10, https://github.com/scfried/soft-type-jersey. OFL-1.1, see assets/fonts/Jersey10-OFL.txt.
+Onest, https://github.com/googlefonts/onest. OFL-1.1, see assets/fonts/Onest-OFL.txt.

@@ -1,0 +1,64 @@
+namespace clot.content
+
+/// Where a file from a site is kept once for all instances, relative to `Dirs.data`.
+pub fn kept(sha512: str) -> str { "files/${sha512[0..2]}/$sha512" }
+
+/// What to fetch so that `place` finds it. The sum comes from outside, and it becomes a path.
+pub fn wanted(url: str, sha512: str, size: u64) -> clot.Download fails { clot.Fault } {
+    let sum = sha512.lower()
+    if sum.len() != 128 || !std.enc.is_lower_hex(sum) { fail clot.Fault { kind: .BadData, detail: "checksum of $url" } }
+    clot.Download { url: url.clone(), path: kept(sum), sum: .Sha512(sum), size }
+}
+
+/// Puts a kept file at `target` as a hard link, or as a copy where links do not work. Only for jars and
+/// packs, which nobody edits in place. An existing target is replaced in one step. The shared bytes are read-only, so
+/// writing into one instance fails instead of changing all of them.
+pub fn place(dirs: clot.Dirs, sha512: str, target: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let from = "${dirs.data}/${kept(sha512)}"
+    // Before the check, so that `tidy` leaves it from here on. Where the mode cannot be set each instance gets a copy.
+    let sealed = try { renew(from, true)?; true } catch { std.sys.IoError { .. } => false }
+    // An instance shares the bytes, so something may have written into them since.
+    if !clot.store.matches(from, .Sha512(sha512.clone()), 0) {
+        std.sys.Fs.remove(from) ?? ()
+        fail clot.Fault { kind: .BadData, detail: "kept file $sha512" }
+    }
+    let salt = std.sys.Random.bytes(8) catch { _ => fail clot.Fault { kind: .Disk, detail: target.clone() } }
+    let temp = "$target.${std.enc.hex_str(salt)}.tmp"
+    errdefer { std.sys.Fs.remove(temp) ?? () }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? ".")?
+        let linked = sealed && (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(temp))).is_ok()
+        if !linked { let _ = std.sys.Fs.copy_file_with(from, temp, std.sys.CopyOptions { mode: .Default })? }
+        std.sys.Fs.rename(temp, target)?
+        // Renaming one link over another of the same file does nothing and leaves both.
+        std.sys.Fs.remove(temp) ?? ()
+    } catch { e => fail clot.Fault { kind: .Disk, detail: "$target: ${e.kind}" } }
+}
+
+/// Makes a kept file count as young again for `tidy`, by setting its mode. `seal` makes it read-only as well.
+pub fn renew(path: str, seal: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, if seal { 0o444 } else { (std.sys.Fs.stat_fd(fd)?.mode & 0o777).to_u32() })?
+}
+
+/// Removes kept files no instance uses, and what a killed copy or pack installation left in `instances`. Whatever
+/// changed less than a day before `now` may still be in use. What cannot be removed stays for the next time.
+///
+/// Costs a look at each kept file and at each such directory.
+pub fn tidy(dirs: clot.Dirs, now: std.time.Timestamp) needs { std.sys.Fs } {
+    let day_ago = now.ns - 86_400_000_000_000
+    for d in std.sys.Fs.list("${dirs.data}/files") ?? [] {
+        for f in std.sys.Fs.list("${dirs.data}/files/${d.name}") ?? [] {
+            let path = "${dirs.data}/files/${d.name}/${f.name}"
+            let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+            if st.nlink == 1 && st.changed.ns < day_ago { std.sys.Fs.remove(path) ?? () }
+        }
+    }
+    for d in std.sys.Fs.list("${dirs.data}/instances") ?? [] {
+        if d.name.len() != 22 || !d.name.starts_with(".clot-") || !std.enc.is_lower_hex(d.name[6..22]) { continue }
+        let path = "${dirs.data}/instances/${d.name}"
+        let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if st.kind == .Dir && st.changed.ns < day_ago { std.sys.Fs.remove_tree(path) ?? () }
+    }
+}

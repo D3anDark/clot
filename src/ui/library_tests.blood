@@ -1,0 +1,92 @@
+namespace clot.screens
+
+priv fn many(n: u64) -> State {
+    let s = loaded()
+    s.apply(.Instances([an_instance("i$i", "n$i", 1000 - i) for i in 0..n]))
+    s
+}
+
+/// Every instance has one card, the lines lie one under another, and one tile adds an instance.
+priv fn whole(s: State) -> bool {
+    let y: f32 = 0.0
+    let seen: Vec<u64> = []
+    let adds: u64 = 0
+    let columns = card_columns(s.library_w())
+    for l in s.shelves() {
+        if l.y != y || l.h <= 0.0 { return false }
+        y += l.h
+        match l.kind {
+            .Cards { list, add } => {
+                if list.len() + (if add { 1 } else { 0 }) > columns || (list.is_empty() && !add) { return false }
+                for i in list { seen.push(i) }
+                if add { adds += 1 }
+            }
+            .Hero(_) | .Title | .Head { .. } => {}
+        }
+    }
+    let rows: Vec<u64> = [i for r in s.rows if r is .One(i)]
+    adds == 1 && seen == rows
+}
+
+test "the library shows every instance once and one tile to add, in any number and width" {
+    for n in [1u64, 2, 3, 4, 6, 7, 300] {
+        for w in [960.0f32, 1200.0, 1900.0] {
+            let s = many(n)
+            s.update(.Window(ui.WindowInfo { w, h: 700.0, scale: 1.0, focused: true }))
+            assert whole(s)
+            s.apply(.Groups([a_group("g$g", g % 2 == 0, ["i${g * 5 + i}" for i in 0..5u64]) for g in 0..20u64]))
+            assert whole(s)
+        }
+    }
+}
+
+test "cards share the width and never get narrower than their least" {
+    assert card_columns(100.0) == 1 && card_columns(CARD_LEAST * 3.0 + CARD_GAP * 2.0) == 3
+    for w in [300.0f32, 720.0, 960.0, 1500.0] {
+        let n = card_columns(w).to_f32()
+        assert card_w(w) >= CARD_LEAST && std.num.max(n * card_w(w) + (n - 1.0) * CARD_GAP - w, w - n * card_w(w) - (n - 1.0) * CARD_GAP) < 0.01
+    }
+}
+
+test "the instance played last is on the large picture, also from a folded group" {
+    let s = loaded()
+    assert s.hero() == .Some(0)
+    s.apply(.Groups([a_group("Mods", true, ["b"])]))
+    assert s.hero() == .Some(0) && s.shelves()[0].kind is .Hero(0)
+    s.apply(.Instances([]))
+    assert s.hero() is .None
+}
+
+test "covers are asked for in sight only, and an unsent question goes again" {
+    let s = many(300)
+    let (list, _) = s.library_pictures()
+    assert list.contains(.Cover("i0")) && !list.contains(.Cover("i299")) && list.len() < 30
+    s.page_end = 99999.0
+    s.update(.Wheel(99999.0))
+    s.page = s.shelves()[s.shelves().len() - 1].y - 300.0
+    let (low, _) = s.library_pictures()
+    assert low.contains(.Cover("i299")) && low.len() < 30
+    s.page = 0.0
+    s.effects.clear()
+    s.tick(1, 1)
+    let asked = s.icons.len()
+    assert asked > 0 && s.icons.all(|i| i.state == .Asked)
+    let sent: Vec<clot.Cmd> = [c.clone() for e in s.effects if e is .Send(c) && c is .Do(.Pictures { .. })]
+    assert !sent.is_empty()
+    for c in sent { s.unsent(c) }
+    assert s.icons.is_empty()
+    s.tick(2, 1)
+    assert s.icons.len() == asked
+}
+
+test "the wheel stays within the page and chooses nothing" {
+    let s = many(20)
+    let was = s.selected.clone()
+    s.page_end = 500.0
+    s.update(.Wheel(70.0))
+    assert s.page == 70.0
+    s.update(.Wheel(99999.0))
+    assert s.page == 500.0
+    s.update(.Wheel(-99999.0))
+    assert s.page == 0.0 && s.selected == was && s.screen == .Home
+}

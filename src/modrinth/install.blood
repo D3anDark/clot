@@ -1,0 +1,398 @@
+namespace clot.modrinth
+
+/// How deep requirements are followed, as in Prism, and how many projects one installation may bring.
+priv const DEPTH: u64 = 20
+priv const PROJECTS_MAX: u64 = 200
+/// How many questions one installation may ask Modrinth, answers from the cache included.
+priv const ASKS_MAX: u64 = 200
+
+/// Projects that exist once for Fabric and once for Quilt: the APIs and the Kotlin libraries. (Fabric, Quilt)
+priv const TWINS: [(str, str); 2] = [("P7dR8mSH", "qvIfYCYJ"), ("Ha28R6CL", "lwVhp9o5")]
+
+/// An addon from Modrinth the instance already has.
+priv struct Have { note: clot.content.Note, on: bool }
+
+/// `files` are all addons, `<kind>/<file>`. `notes` has also the entries whose file is gone.
+priv struct There { have: Vec<Have>, notes: Vec<clot.content.Note>, files: Vec<str> }
+
+/// What an installation brings, requirements before what requires them, and what it cannot.
+priv struct Plan { files: Vec<Found>, skipped: Vec<str> }
+
+/// `root` is the version whose installation led to this one.
+priv struct Pick { project: Project, edition: Edition, root: str }
+
+/// `spare` is the project to take when `project` has nothing that fits. `by` requires it, best in the version `pinned`.
+priv struct Want { project: str, pinned: Option<Edition>, spare: str, by: str, root: str }
+
+priv fn installed(dirs: clot.Dirs, id: str) -> There needs { std.sys.Fs } fails { clot.Fault } {
+    let notes = clot.content.notes(dirs, id)?.filter(|n| n.site == .Modrinth)
+    let out = There { have: [], notes: notes.clone(), files: [] }
+    for a in clot.content.addons(dirs, id)? {
+        out.files.push("${kind_name(a.kind)}/${a.file}")
+        for n in notes { if n.kind == a.kind && n.file == a.file { out.have.push(Have { note: n.clone(), on: a.on }) } }
+    }
+    out
+}
+
+/// `there` with the mods that have no entry but that Modrinth knows, so nothing brings them a second time.
+priv fn with_strangers(dirs: clot.Dirs, id: str, move there: There, job: clot.Job) -> Vec<Have> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let out = there.have.clone()
+    let top = clot.content.root(dirs, id)?
+    let found: Vec<(clot.Addon, str)> = []
+    let sums: Vec<str> = []
+    for a in clot.content.addons(dirs, id)? {
+        if a.kind != .Mod || out.any(|h| h.note.kind == a.kind && h.note.file == a.file) { continue }
+        job.check()?
+        let path = "$top/mods/${a.file}${if a.on { "" } else { ".disabled" }}"
+        // One that cannot be read stays unknown, like one Modrinth does not have.
+        let sum = clot.mrpack.sum_at(path) ?? ""
+        if sum.is_empty() { continue }
+        sums.push(sum.clone())
+        found.push((a.clone(), sum))
+    }
+    if sums.is_empty() { return out }
+    for (sum, e) in by_sums(dirs, sums, "", [], false, job)? {
+        for (a, s) in found {
+            if s != sum { continue }
+            let note = clot.content.Note { kind: .Mod, file: a.file.clone(), name: a.name.clone(), side: "", url: "", sha512: sum.clone(), size: 0, site: .Modrinth, project: e.project.clone(), version_id: e.id.clone(), number: e.number.clone(), channel: e.channel.clone(), loaders: [], games: [] }
+            out.push(Have { note, on: a.on })
+        }
+    }
+    out
+}
+
+/// The same thing for the other of the two loaders, or "".
+priv fn twin(id: str) -> str {
+    for (fabric, quilt) in TWINS {
+        if id == fabric { return quilt.clone() }
+        if id == quilt { return fabric.clone() }
+    }
+    ""
+}
+
+/// The one of the twins that belongs on this loader.
+priv fn native(id: str, fit: Fit) -> str {
+    if fit.loaders.is_empty() { return id.clone() }
+    for (fabric, quilt) in TWINS {
+        if id == fabric && fit.loaders[0] == "quilt" { return quilt.clone() }
+        if id == quilt && fit.loaders[0] == "fabric" { return fabric.clone() }
+    }
+    id.clone()
+}
+
+/// Takes `n` questions off what one installation may still ask.
+priv fn spend(mut left: u64, n: u64) fails { clot.Fault } {
+    if n > left {
+        left = 0
+        fail refused("more than $ASKS_MAX questions to Modrinth for one installation")
+    }
+    left -= n
+}
+
+priv fn plan(dirs: clot.Dirs, fit: Fit, have: Vec<Have>, project: str, version_id: str, job: clot.Job) -> Plan needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let left = ASKS_MAX
+    let id = checked(project)?
+    let pinned: Option<Edition> = if version_id.is_empty() { .None } else {
+        spend(mut left, 1)?
+        .Some(edition_by(dirs, version_id, job)?)
+    }
+    let at = ""
+    resolve(dirs, fit, have, [], [Want { project: id, pinned, spare: "", by: "", root: "" }], mut left, mut at, job)?
+}
+
+/// The chosen `seeds` and what `first` names, with everything both require. When it fails, `at` is the root of what
+/// could not be had, or "" when that is not the reason.
+priv fn resolve(dirs: clot.Dirs, fit: Fit, have: Vec<Have>, seeds: Vec<Pick>, first: Vec<Want>, mut left: u64, mut at: str, job: clot.Job) -> Plan needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let picks = seeds.clone()
+    let skipped: Vec<str> = []
+    let todo = first.clone()
+    // Every project is looked up once, whoever requires it.
+    let seen: Vec<str> = []
+    for w in first { seen.push(w.project.clone()) }
+    let depth = 0u64
+    let done = 0u64
+    loop {
+        at = ""
+        if depth > DEPTH && !todo.is_empty() { fail refused("requirements more than $DEPTH deep") }
+        let ids: Vec<str> = []
+        for w in todo {
+            ids.push(w.project.clone())
+            if !w.spare.is_empty() { ids.push(w.spare.clone()) }
+        }
+        spend(mut left, batches(ids, IDS).len())?
+        let about = projects(dirs, ids, job)?
+        for w in todo {
+            job.check()?
+            at = w.root.clone()
+            // Another requirement of this level may have brought its twin.
+            if settled(w.project, have, picks) { continue }
+            if choose(dirs, fit, have, about, w, mut left, job)? is .Some(pick) { picks.push(pick) }
+        }
+        if done == picks.len() { break }
+        todo = required(dirs, fit, have, picks, done, mut seen, mut skipped, mut left, mut at, job)?
+        done = picks.len()
+        depth += 1
+    }
+    clash(dirs, picks, have, mut left, mut at, job)?
+    // Reversed: when an installation breaks off, what is missing still has something above it that the next one adds.
+    let files: Vec<Found> = []
+    for i in 0..picks.len() {
+        let p = picks[picks.len() - 1 - i]
+        files.push(found(p.edition, main_file(p.edition), p.project))
+    }
+    Plan { files, skipped }
+}
+
+/// What the picks from `from` on require and nobody has or was asked for yet.
+priv fn required(dirs: clot.Dirs, fit: Fit, have: Vec<Have>, picks: Vec<Pick>, from: u64, mut seen: Vec<str>, mut skipped: Vec<str>, mut left: u64, mut at: str, job: clot.Job) -> Vec<Want> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    at = ""
+    let versions: Vec<str> = []
+    for p in picks[from..] { for n in p.edition.needs { if n.kind == "required" && !n.version.is_empty() && (n.project.is_empty() || !settled(n.project, have, picks)) { versions.push(n.version.clone()) } } }
+    spend(mut left, batches(versions, IDS).len())?
+    let known: std.SecureMap<str, Edition> = std.SecureMap.new<str, Edition>() catch { e => fail clot.Fault { kind: .Disk, detail: "no random numbers: ${e.kind}" } }
+    for e in editions_by(dirs, versions, job)? { known.insert(e.id.clone(), e.clone()) }
+    let out: Vec<Want> = []
+    for p in picks[from..] {
+        job.check()?
+        at = p.root.clone()
+        let by = p.project.title
+        for n in p.edition.needs {
+            if n.kind != "required" { continue }
+            if n.project.is_empty() && n.version.is_empty() {
+                skipped.push("$by needs ${if n.file.is_empty() { "a file" } else { n.file }}, which is not on Modrinth")
+                continue
+            }
+            let pinned = known.get_cloned_str(n.version)
+            let id = n.project.clone()
+            if id.is_empty() {
+                let .Some(e) = pinned else { fail clot.Fault { kind: .Missing, detail: "$by needs version ${n.version}, which is not on Modrinth" } }
+                id = e.project.clone()
+            }
+            let own = native(id, fit)
+            if settled(own, have, picks) || seen.contains(own) { continue }
+            if seen.len() == PROJECTS_MAX { fail refused("more than $PROJECTS_MAX projects required") }
+            seen.push(own.clone())
+            out.push(if own == id { Want { project: id, pinned, spare: "", by: by.clone(), root: p.root.clone() } } else { Want { project: own, pinned: .None, spare: id, by: by.clone(), root: p.root.clone() } })
+        }
+    }
+    out
+}
+
+priv fn settled(id: str, have: Vec<Have>, picks: Vec<Pick>) -> bool {
+    let other = twin(id)
+    have.any(|h| h.note.project == id || h.note.project == other) || picks.any(|p| p.project.id == id || p.project.id == other)
+}
+
+/// The version to install for a requirement. Nothing when the project is already there under its real id.
+priv fn choose(dirs: clot.Dirs, fit: Fit, have: Vec<Have>, about: Vec<Project>, w: Want, mut left: u64, job: clot.Job) -> Option<Pick> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let from = if w.by.is_empty() { "" } else { "${w.by} needs " }
+    let title = w.project.clone()
+    let shown = false
+    for id in [w.project.clone(), w.spare.clone()] {
+        let .Some(p) = one(about, id) else { continue }
+        if p.kind == .Pack { fail refused("$from${p.title} is a modpack, not a file of an instance") }
+        if settled(p.id, have, []) { return .None }
+        if !shown { title = p.title.clone() }
+        shown = true
+        let loaders = loaders_for(fit, p.kind)?
+        if id == w.project && w.pinned is .Some(e) {
+            if e.project == p.id && fits(e, fit.game, loaders) { return .Some(Pick { project: p, edition: e.clone(), root: w.root.clone() }) }
+            if w.by.is_empty() { fail refused("${e.number} is not a version of ${p.title} for ${fit.game} ${std.text.join(loaders, "/")}") }
+        }
+        spend(mut left, 1)?
+        let all = editions(dirs, p.id, fit.game, loaders, job)?
+        if !all.is_empty() { return .Some(Pick { project: p, edition: all[0].clone(), root: w.root.clone() }) }
+    }
+    let which = if from.is_empty() { "" } else { ", which" }
+    fail clot.Fault { kind: .Missing, detail: "$from$title$which ${if shown { "has no version for ${fit.game} ${std.text.join(fit.loaders, "/")}" } else { "is not on Modrinth" }}" }
+}
+
+/// Fails when a new project and any other one that will run beside it do not work together. Either may say so.
+priv fn clash(dirs: clot.Dirs, picks: Vec<Pick>, have: Vec<Have>, mut left: u64, mut at: str, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    if picks.is_empty() { return }
+    let on = have.filter(|h| h.on)
+    for a in picks {
+        at = a.root.clone()
+        for b in picks { if a.project.id != b.project.id && against(a.edition, b.project.id, b.edition.id) { fail apart(a.project.title, b.project.title) } }
+        for h in on { if against(a.edition, h.note.project, h.note.version_id) { fail apart(a.project.title, h.note.name) } }
+    }
+    at = ""
+    let sums: Vec<str> = []
+    for h in on { if sum_of(h).len() > 0 { sums.push(sum_of(h)) } }
+    spend(mut left, batches(sums, SUMS).len())?
+    for (sum, e) in by_sums(dirs, sums, "", [], false, job)? {
+        for b in picks {
+            if !against(e, b.project.id, b.edition.id) { continue }
+            at = b.root.clone()
+            for h in on { if sum_of(h) == sum { fail apart(h.note.name, b.project.title) } }
+        }
+    }
+}
+
+/// With the sum of the file itself where the index has none that Modrinth knows, as in Prism. Reads each such file in
+/// full, so only for what asks Modrinth.
+priv fn summed(dirs: clot.Dirs, id: str, move there: There, job: clot.Job) -> There needs { std.sys.Fs } fails { clot.Fault } {
+    let top = clot.content.root(dirs, id)?
+    for i in 0..there.have.len() {
+        let h = there.have[i].clone()
+        if !sum_of(h).is_empty() { continue }
+        job.check()?
+        let path = "$top/${clot.content.folder(h.note.kind)?}/${h.note.file}${if h.on { "" } else { ".disabled" }}"
+        there.have[i].note.sha512 = clot.mrpack.sum_at(path) catch { e => fail clot.Fault { kind: .Disk, detail: "$path: ${e.kind}" } }
+    }
+    there
+}
+
+/// The checksum in the index, or "" where it has none that Modrinth knows.
+priv fn sum_of(h: Have) -> str {
+    let sum = h.note.sha512.lower()
+    if sum.len() == 128 && std.enc.is_lower_hex(sum) { sum } else { "" }
+}
+
+priv fn apart(a: str, b: str) -> clot.Fault { refused("$a does not work together with $b") }
+
+/// Whether `e` names this project, or this version of it, as incompatible.
+priv fn against(e: Edition, project: str, version: str) -> bool {
+    for n in e.needs {
+        if n.kind != "incompatible" || (n.project.is_empty() && n.version.is_empty()) { continue }
+        if (n.project.is_empty() || n.project == project) && (n.version.is_empty() || n.version == version) { return true }
+    }
+    false
+}
+
+/// Refuses names that are taken, by another new file or by one of the player.
+pub fn vacant(files: Vec<Found>, taken: Vec<str>) fails { clot.Fault } {
+    let used = taken.clone()
+    for f in files {
+        let name = "${kind_name(f.note.kind)}/${f.note.file}"
+        if used.contains(name) { fail refused("${f.note.file} of ${f.note.name}: the instance already has a file of this name") }
+        used.push(name)
+    }
+}
+
+/// `taken` without the names under which exactly these files lie already. An installation that broke off before
+/// writing the index entry leaves such a file.
+pub fn foreign(top: str, files: Vec<Found>, taken: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { clot.Fault } {
+    let out = taken.clone()
+    for f in files {
+        let name = "${kind_name(f.note.kind)}/${f.note.file}"
+        if !out.contains(name) { continue }
+        let path = "$top/${clot.content.folder(f.note.kind)?}/${f.note.file}"
+        for p in [path.clone(), "$path.disabled"] {
+            if clot.store.matches(p, .Sha512(f.note.sha512.clone()), 0) { out = out.filter(|o| o != name) }
+        }
+    }
+    out
+}
+
+/// Asks loader by loader, the instance's own first, as Prism does. An answer that is no update leaves the addon to
+/// the next loader.
+priv fn newer(dirs: clot.Dirs, fit: Fit, have: Vec<Have>, job: clot.Job) -> Vec<clot.Update> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let sums: Vec<str> = []
+    for h in have { if sum_of(h).len() > 0 { sums.push(sum_of(h)) } }
+    let now = by_sums(dirs, sums, "", [], false, job)?
+    let out: Vec<clot.Update> = []
+    let done: Vec<str> = []
+    for loader in ["", "quilt", "fabric", "neoforge", "forge"] {
+        if !loader.is_empty() && !fit.loaders.contains(loader) { continue }
+        for stable in [true, false] {
+            let group: Vec<(Have, Edition)> = []
+            let asked: Vec<str> = []
+            for h in have {
+                let sum = sum_of(h)
+                if (h.note.kind == .Mod) == loader.is_empty() || done.contains("${kind_name(h.note.kind)}/${h.note.file}") { continue }
+                for (s, e) in now {
+                    if s != sum || (e.channel == "release") != stable { continue }
+                    group.push((h.clone(), e.clone()))
+                    asked.push(sum.clone())
+                    break
+                }
+            }
+            let loaders: Vec<str> = if loader.is_empty() { [] } else { [loader.clone()] }
+            let answers = by_sums(dirs, asked, fit.game, loaders, stable, job)?
+            for (h, e) in group {
+                for (s, new) in answers {
+                    if s != sum_of(h) || new.project != e.project || !fits(new, fit.game, loaders) { continue }
+                    if new.id == e.id { done.push("${kind_name(h.note.kind)}/${h.note.file}"); break }
+                    if new.at <= e.at || (stable && new.channel != "release") { continue }
+                    done.push("${kind_name(h.note.kind)}/${h.note.file}")
+                    out.push(clot.Update { kind: h.note.kind, file: h.note.file.clone(), from: e.number.clone(), to: new.number.clone(), version_id: new.id.clone(), locked: h.note.locked })
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The version of each update, with the name it replaces. One that is already done is left out.
+priv fn replacements(dirs: clot.Dirs, fit: Fit, notes: Vec<clot.content.Note>, what: Vec<clot.Update>, job: clot.Job) -> Vec<(str, Pick)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let out: Vec<(str, Pick)> = []
+    let ids: Vec<str> = []
+    for n in notes { if what.any(|u| u.kind == n.kind && u.file == n.file) { ids.push(n.project.clone()) } }
+    let about = projects(dirs, ids, job)?
+    let versions: Vec<str> = []
+    for u in what { versions.push(u.version_id.clone()) }
+    let known = editions_by(dirs, versions, job)?
+    for i in 0..what.len() {
+        let u = what[i]
+        for j in 0..i { if what[j].kind == u.kind && what[j].file == u.file { fail refused("two updates of ${u.file}") } }
+        if notes.any(|n| n.kind == u.kind && n.version_id == u.version_id) { continue }
+        let old: Option<clot.content.Note> = .None
+        for n in notes { if n.kind == u.kind && n.file == u.file { old = .Some(n.clone()) } }
+        let .Some(n) = old else { fail clot.Fault { kind: .Missing, detail: "${u.file} is not from Modrinth" } }
+        let .Some(p) = one(about, n.project) else { fail clot.Fault { kind: .Missing, detail: "${n.name} is not on Modrinth" } }
+        let .Some(k) = known.find_index(|e| e.id == u.version_id) else { fail clot.Fault { kind: .Missing, detail: "version ${u.version_id} on Modrinth" } }
+        let e = known[k].clone()
+        // The kind says which directory the file goes to, and it was chosen when the addon came.
+        if e.project != p.id || p.kind != u.kind || !fits(e, fit.game, loaders_for(fit, u.kind)?) { fail refused("${e.number} is not a version of ${n.name} for this instance") }
+        out.push((u.file.clone(), Pick { project: p, root: e.id.clone(), edition: e }))
+    }
+    out
+}
+
+/// Downloads everything, then changes the instance. `instead` names the addon each file replaces, or "". Each file
+/// is whole or absent when this breaks off, and the same call again does the rest.
+pub fn bring(dirs: clot.Dirs, id: str, files: Vec<Found>, instead: Vec<str>, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    let items: Vec<clot.Download> = []
+    for f in files { items.push(clot.content.wanted(f.note.url, f.note.sha512, f.note.size)?) }
+    clot.net.fetch(dirs, items, .Mods, job)?
+    job.check()?
+    // Before the files: an entry too many is harmless, a missing one would leave a mod without its material.
+    let own = clot.content.own(dirs, id)?
+    let known = with_known(own.known, files)
+    if known != own.known {
+        own.known = known.clone()
+        clot.content.save_own(dirs, id, own)?
+    }
+    // Only now: it remembers the list of the pack, saved just above.
+    let ix = clot.content.Index.new()
+    for i in 0..files.len() { clot.content.install_in(mut ix, dirs, id, files[i].note, instead[i])? }
+    recount(dirs, id)?
+}
+
+/// Sets `ClotMods` from the mods that are in the instance now, after anything that added or removed one.
+pub fn recount(dirs: clot.Dirs, id: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let notes: Vec<clot.content.Note> = []
+    for h in installed(dirs, id)?.have { notes.push(h.note.clone()) }
+    set_mods(dirs, id, mods_line(notes, clot.content.own(dirs, id)?.known)?)?
+}
+
+priv fn with_known(known: Vec<clot.content.Known>, files: Vec<Found>) -> Vec<clot.content.Known> {
+    let out = known.clone()
+    for f in files {
+        let .Some(m) = f.material else { continue }
+        out = out.filter(|k| k.project != f.note.project)
+        out.push(clot.content.Known { project: f.note.project.clone(), material: material_name(m) })
+    }
+    out
+}
+
+/// The value of `ClotMods`: the material of every mod that has one.
+priv fn mods_line(notes: Vec<clot.content.Note>, known: Vec<clot.content.Known>) -> str needs { std.sys.Random } fails { clot.Fault } {
+    clot.mrpack.materials(notes.filter { n => n.kind == .Mod }.map(|n| n.project.clone()), known)?
+}
+
+priv fn set_mods(dirs: clot.Dirs, id: str, mods: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    clot.mrpack.put_lines(dirs, id, [clot.mrpack.Line { key: "ClotMods", value: mods.clone() }])?
+}

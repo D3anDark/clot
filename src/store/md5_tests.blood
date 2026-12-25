@@ -1,0 +1,19 @@
+namespace clot.store
+
+test "md5 in pieces gives what the whole gives" {
+    let all: Vec<u8> = []
+    for i in 0..300u64 { all.push((i * 7 % 251).to_u8()) }
+    for size in [0u64, 1, 55, 56, 63, 64, 65, 119, 128, 300] {
+        for step in [1u64, 13, 64, 100, 300] {
+            let m = Md5.new()
+            let at: u64 = 0
+            while at < size {
+                let to = std.num.min<u64>(at + step, size)
+                m.update(all[at..to])
+                at = to
+            }
+            assert m.finish() == std.enc.hex_str(std.crypto.md5(all[0..size]))
+        }
+    }
+    assert Md5.new().finish() == "d41d8cd98f00b204e9800998ecf8427e"
+}

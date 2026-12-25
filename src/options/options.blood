@@ -1,0 +1,337 @@
+namespace clot.options
+
+/// More would not be an options.txt.
+priv const FILE_MAX: u64 = 1048576
+priv const STATE_MAX: u64 = 4194304
+/// Shared lines one file or the profile can have. The game has about 150, a big pack adds hundreds.
+priv const LINES_MAX: u64 = 4096
+priv const KEY_MAX: u64 = 200
+priv const LOCK_TRIES: u64 = 100
+
+/// `shared/profile.json`: the player's choices and the shared values in one file, so that both change
+/// at once.
+@derive(std.Json)
+priv struct Profile {
+    on: bool
+    topics: Vec<str>
+    apart: Vec<str>
+    /// When each topic was last turned on.
+    marks: Map<str, u64>
+    /// By the newest name of the key.
+    values: Map<str, str>
+    /// When a game last changed the value, in milliseconds. None for what came with the topic.
+    times: Map<str, u64>
+}
+
+/// What the shared lines of one instance meant when Clot last looked. Only what differs from it was
+/// changed by the player.
+@derive(std.Json)
+priv struct Baseline {
+    /// Of the instance's directory. Another instance can get the id of a deleted one.
+    inode: u64
+    /// The profile's marks at that time. A topic turned off and on again has another one.
+    marks: Map<str, u64>
+    /// The file's data version.
+    version: u64
+    /// By the key in the file. An update that renames a key makes it new, not changed. What had no
+    /// meaning stands as it was in the file, after a `?` that no meaning starts with.
+    values: Map<str, str>
+}
+
+/// A line of options.txt that is shared.
+priv struct Line {
+    /// The data version of the file.
+    version: u64
+    row: Row
+    /// What it means, "" for nothing Clot can read. Such a line is never written, nor shared.
+    value: str
+    raw: str
+    from: u64
+    to: u64
+}
+
+/// What the player shares. Off until turned on, then all but performance.
+pub fn sharing(dirs: clot.Dirs) -> clot.Sharing needs { std.sys.Fs } fails { clot.Fault } {
+    let p = profile(dirs)?
+    clot.Sharing { on: p.on, topics: [t for t in topics() if p.topics.contains("$t")], apart: p.apart.clone() }
+}
+
+/// Saves what the player shares. Topics that are new take their values from the instance `source`, or
+/// keep those of the profile when it is "".
+pub fn share(dirs: clot.Dirs, s: clot.Sharing, source: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { clot.Fault } {
+    if !source.is_empty() { let _ = clot.store.instance(dirs, source)? }
+    let held = lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let p = profile(dirs)?
+    let fresh = [t for t in topics() if s.on && s.topics.contains(t) && !(p.on && p.topics.contains("$t"))]
+    for t in fresh { p.marks.insert("$t", std.num.max(millis(std.sys.Clock.wall()), (p.marks.get_cloned("$t") ?? 0) + 1)) }
+    if !source.is_empty() && !fresh.is_empty() {
+        for line in lines_of(book(), options(options_path(dirs, source)?)?, fresh)? { keep(mut p, line, 0) }
+    }
+    // An instance that comes back takes the profile's values. What it did meanwhile is its own.
+    for id in p.apart { if !s.apart.contains(id) { forget(dirs, id)? } }
+    p.on = s.on
+    p.topics = ["$t" for t in topics() if s.topics.contains(t)]
+    p.apart = s.apart.clone()
+    save(profile_path(dirs), std.json.encode(p))?
+}
+
+/// Just before the game starts: takes what the player changed since the last time, as after a crash,
+/// then writes the shared values into options.txt. `jar` is the client's.
+pub fn before(dirs: clot.Dirs, id: str, jar: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { clot.Fault } {
+    let _ = clot.store.instance(dirs, id)?
+    if !shares(profile(dirs)?, id) { return }
+    let held = lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let p = profile(dirs)?
+    if !shares(p, id) { return }
+    let path = options_path(dirs, id)?
+    let book = book()
+    let saved = saved_at(path)?
+    let old = options(path) catch { e => if e.kind == .Missing { return first(dirs, id, path, jar, book, p)? } else { fail e } }
+    let lines = lines_of(book, old, active(p))?
+    // Only a file saved after the profile's value has the newer one.
+    if take(mut p, lines, baseline(dirs, id)?, saved, false) { save(profile_path(dirs), std.json.encode(p))? }
+    let new = merged(book, old, lines, p)
+    if new != old {
+        let backup = "$path.clot-backup"
+        let kept = std.sys.Fs.exists(backup) catch { e => fail fault(.Disk, "$backup: ${e.kind}") }
+        if !kept { clot.store.write(backup, old)? }
+        // A stop between the two writes must not make Clot's own values look like the player's.
+        forget(dirs, id)?
+        clot.store.write(path, new)?
+    }
+    remember(dirs, id, lines_of(book, new, active(p))?, p)?
+}
+
+/// Just after the game ended, also after a crash: what the player changed goes to the profile. The last
+/// game closed wins.
+pub fn after(dirs: clot.Dirs, id: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { clot.Fault } {
+    let _ = clot.store.instance(dirs, id)?
+    if !shares(profile(dirs)?, id) { return }
+    let held = lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let p = profile(dirs)?
+    if !shares(p, id) { return }
+    let raw = options(options_path(dirs, id)?) catch { e => if e.kind == .Missing { return } else { fail e } }
+    let lines = lines_of(book(), raw, active(p))?
+    if take(mut p, lines, baseline(dirs, id)?, millis(std.sys.Clock.wall()), true) { save(profile_path(dirs), std.json.encode(p))? }
+    remember(dirs, id, lines, p)?
+}
+
+/// An instance the game never ran in. It gets a file with the shared values alone, and the game adds
+/// the rest. Without a known version it stays without one until the game made its own.
+priv fn first(dirs: clot.Dirs, id: str, path: str, jar: str, book: Book, p: Profile) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    forget(dirs, id)?
+    if p.values.is_empty() { return }
+    let .Some((version, release)) = version_of(jar) else { return }
+    let topics = active(p)
+    let text = "version:$version\n"
+    for row in book.rows {
+        if row.since > release || (row.until != 0 && row.until < release) || !topics.contains(row.topic) { continue }
+        // Some versions want quotes around words. The game's own file will tell.
+        if row.form is .Words(_) { continue }
+        let .Some(value) = p.values.get_cloned(row.id) else { continue }
+        if written(book, row.form, value, "", version) is .Some(raw) { text.push("${row.key}:$raw\n") }
+    }
+    if text == "version:$version\n" { return }
+    clot.store.write(path, text)?
+    remember(dirs, id, lines_of(book, text, topics)?, p)?
+}
+
+/// The data version and the release in the client's jar. Older than 1.14, snapshots and jars that
+/// cannot be read have none.
+/// ponytail: holds the whole jar in memory, about 40 MB for a moment and only for a new instance.
+priv fn version_of(jar: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    // The first four limits judge every entry of the jar. Only the last one bounds what is unpacked here.
+    let opts = zip.Options { max_entries: 100000, max_archive_bytes: 268435456, max_entry_bytes: 268435456, max_inflated_bytes: 4294967296, max_inflate_bytes: 65536 }
+    let .Ok(raw) = (try clot.store.read(jar, 268435456)) else { return .None }
+    let .Ok(zipped) = (try zip.Archive.from_bytes_with(raw, opts)) else { return .None }
+    let .Ok(json) = (try zip.Archive.bytes(zipped, "version.json", opts)) else { return .None }
+    let .Ok(doc) = (try std.json.Doc.parse_bytes(json)) else { return .None }
+    let .Some(version) = doc.root().get("world_version") else { return .None }
+    let .Some(name) = doc.root().get("name") else { return .None }
+    let .Some(number) = version.as_u64() else { return .None }
+    let .Some(text) = name.as_str() else { return .None }
+    let .Some(release) = release_of(text) else { return .None }
+    .Some((number, release))
+}
+
+/// `1.20.1` as the catalogue writes it: 1020001.
+priv fn release_of(name: str) -> Option<u64> {
+    let parts = name.split(".")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let out: u64 = 0
+    for i in 0..3 {
+        let n = if i < parts.len() { parts[i].parse_u64() ?? 1000 } else { 0 }
+        if n > 999 { return .None }
+        out = out * 1000 + n
+    }
+    .Some(out)
+}
+
+/// The shared lines of a file whose topics are in `wanted`. Where a key stands twice the game takes the
+/// last one, and so does this.
+priv fn lines_of(book: Book, data: [u8], wanted: Vec<clot.Topic>) -> Vec<Line> needs { std.sys.Random } fails { clot.Fault } {
+    let spans: std.SecureMap<str, (u64, u64)> = std.SecureMap.new() catch { e => fail fault(.Disk, "no random numbers: ${e.kind}") }
+    let from: u64 = 0
+    let version: u64 = 0
+    while from < data.len() {
+        let end = std.bytes.find_byte(data, from, data.len(), '\n')
+        let to = if end > from && data[end - 1] == '\r' { end - 1 } else { end }
+        let colon = std.bytes.find_byte(data, from, to, ':')
+        if colon < to && colon - from <= KEY_MAX && to - colon <= KEY_MAX {
+            let key = std.text.from_utf8_slice(data[from..colon]) ?? ""
+            if key == "version" { version = (std.text.from_utf8_slice(data[colon + 1..to]) ?? "").parse_u64() ?? 0 }
+            if spans.len() < LINES_MAX || spans.contains(key) { spans.insert(key, (colon + 1, to)) }
+        }
+        from = end + 1
+    }
+    let out: Vec<Line> = []
+    spans.for_each { key, span =>
+        let raw = std.text.from_utf8_slice(data[span.0..span.1]) ?? ""
+        let rows = rows_of(book, key)
+        if !rows.is_empty() && wanted.contains(rows[0].topic) {
+            let found = look_up(book, key, raw, version) ?? (rows[0].clone(), "")
+            out.push(Line { version: version, row: found.0.clone(), value: found.1.clone(), raw: raw.clone(), from: span.0, to: span.1 })
+        }
+    }
+    out
+}
+
+/// The file with the profile's values in it. Every byte outside the values that differ stays.
+/// ponytail: a key the file lacks is not added. The game adds it on its first start, and the profile's
+/// value follows on the second.
+priv fn merged(book: Book, data: [u8], lines: Vec<Line>, p: Profile) -> Vec<u8> {
+    let edits: Vec<(u64, u64, str)> = []
+    for line in lines {
+        let .Some(value) = p.values.get_cloned(line.row.id) else { continue }
+        if line.value.is_empty() || same(line.value, value) { continue }
+        // 1.8.0 reads `fast` as off, and no file from before 1.9 tells its version.
+        if line.row.key == "renderClouds" && line.version == 0 && value == "fast" { continue }
+        if written(book, line.row.form, value, line.raw, line.version) is .Some(raw) { edits.push((line.from, line.to, raw)) }
+    }
+    edits.sort_by { a, b => a.0.cmp(b.0) }
+    let out = std.bytes.Bytes.with_capacity(data.len() + 64)
+    let at: u64 = 0
+    for e in edits {
+        out.push_bytes(data[at..e.0])
+        out.push_str(e.2)
+        at = e.1
+    }
+    out.push_bytes(data[at..data.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Moves what differs from the baseline into the profile, and says whether anything did. Without
+/// `always` a value the profile got at `when` or later stays: another game was closed after this one.
+/// ponytail: the file has one time for all its keys, so an old change in it counts as new as the last.
+priv fn take(mut p: Profile, lines: Vec<Line>, base: Option<Baseline>, when: u64, always: bool) -> bool {
+    let .Some(old) = base else { return false }
+    let any = false
+    for line in lines {
+        // An older game cannot read what a newer one wrote, and starts over with its defaults.
+        if line.value.is_empty() || line.version < old.version { continue }
+        let topic = "${line.row.topic}"
+        if old.marks.get_cloned(topic) != p.marks.get_cloned(topic) { continue }
+        let .Some(was) = old.values.get_view(line.row.key) else { continue }
+        if same(was, line.value) || was == "?${line.raw}" { continue }
+        // A newer game rewrites old values by itself, and what this one meant is not known.
+        if was.starts_with("?") && line.version != old.version { continue }
+        if !always && (p.times.get_cloned(line.row.id) ?? 0) >= when { continue }
+        keep(mut p, line, when)
+        any = true
+    }
+    any
+}
+
+priv fn keep(mut p: Profile, line: Line, when: u64) {
+    if line.value.is_empty() || (p.values.len() >= LINES_MAX && !p.values.contains(line.row.id)) { return }
+    p.values.insert(line.row.id.clone(), line.value.clone())
+    p.times.insert(line.row.id.clone(), when)
+}
+
+priv fn millis(t: std.time.Timestamp) -> u64 { std.num.max(t.ns, 0).to_u64() / 1000000 }
+
+/// When the file was last written, 0 for none.
+priv fn saved_at(path: str) -> u64 needs { std.sys.Fs } fails { clot.Fault } {
+    let s = std.sys.Fs.stat(path) catch { e => if e.kind == .NotFound { return 0 } else { fail fault(.Disk, "$path: ${e.kind}") } }
+    millis(s.modified)
+}
+
+priv fn active(p: Profile) -> Vec<clot.Topic> { [t for t in topics() if p.topics.contains("$t")] }
+
+priv fn shares(p: Profile, id: str) -> bool { p.on && !p.apart.contains(id) }
+
+priv fn options_path(dirs: clot.Dirs, id: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    let home = "${dirs.data}/instances/$id"
+    let hidden = try { std.sys.Fs.exists("$home/.minecraft")? && !std.sys.Fs.exists("$home/minecraft")? } catch { e => fail fault(.Disk, "$home: ${e.kind}") }
+    "$home/${if hidden { ".minecraft" } else { "minecraft" }}/options.txt"
+}
+
+/// Refuses a link: writing would put a file in its place.
+priv fn options(path: str) -> Vec<u8> needs { std.sys.Fs } fails { clot.Fault } {
+    if (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind == .Symlink { fail fault(.Refused, "$path is a link") }
+    clot.store.read(path, FILE_MAX)?
+}
+
+priv fn profile_path(dirs: clot.Dirs) -> str { "${dirs.data}/shared/profile.json" }
+
+priv fn baseline_path(dirs: clot.Dirs, id: str) -> str { "${dirs.data}/shared/${std.enc.hex_str(std.crypto.sha256(id))}.json" }
+
+priv fn profile(dirs: clot.Dirs) -> Profile needs { std.sys.Fs } fails { clot.Fault } {
+    let path = profile_path(dirs)
+    let raw = clot.store.read(path, STATE_MAX) catch { e => if e.kind != .Missing { fail e } else {
+        return Profile { on: false, topics: ["$t" for t in topics() if t != .Performance], apart: [], marks: Map.new(), values: Map.new(), times: Map.new() }
+    } }
+    std.json.decode_bytes<Profile>(raw) catch { _ => fail fault(.BadData, "$path is damaged") }
+}
+
+/// Nothing for an instance never seen, and also for a damaged file: then nothing gets imported.
+priv fn baseline(dirs: clot.Dirs, id: str) -> Option<Baseline> needs { std.sys.Fs } fails { clot.Fault } {
+    let raw = clot.store.read(baseline_path(dirs, id), STATE_MAX) catch { e => if e.kind == .Disk { fail e } else { return .None } }
+    let .Ok(old) = (try std.json.decode_bytes<Baseline>(raw)) else { return .None }
+    if old.inode == inode(dirs, id)? { .Some(old) } else { .None }
+}
+
+priv fn remember(dirs: clot.Dirs, id: str, lines: Vec<Line>, p: Profile) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let base = Baseline { inode: inode(dirs, id)?, marks: p.marks.clone(), version: if lines.is_empty() { 0 } else { lines[0].version }, values: Map.new() }
+    for line in lines { base.values.insert(line.row.key.clone(), if line.value.is_empty() { "?${line.raw}" } else { line.value.clone() }) }
+    save(baseline_path(dirs, id), std.json.encode(base))?
+}
+
+priv fn forget(dirs: clot.Dirs, id: str) needs { std.sys.Fs } fails { clot.Fault } {
+    let path = baseline_path(dirs, id)
+    std.sys.Fs.remove(path) catch { e => if e.kind != .NotFound { fail fault(.Disk, "$path: ${e.kind}") } }
+}
+
+priv fn inode(dirs: clot.Dirs, id: str) -> u64 needs { std.sys.Fs } fails { clot.Fault } {
+    let home = "${dirs.data}/instances/$id"
+    let s = std.sys.Fs.stat(home) catch { e => fail fault(.Disk, "$home: ${e.kind}") }
+    s.inode
+}
+
+/// Nothing larger than what can be read again.
+priv fn save(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    if text.len() > STATE_MAX { fail fault(.Refused, "$path would grow over $STATE_MAX bytes") }
+    clot.store.write(path, text)?
+}
+
+/// One at a time touches the shared state. Holding it takes milliseconds, so five seconds are plenty.
+priv fn lock(dirs: clot.Dirs) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { clot.Fault } {
+    let path = "${dirs.data}/shared/lock"
+    let fd = try {
+        std.sys.Fs.make_dir_all("${dirs.data}/shared")?
+        std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    } catch { e => fail fault(.Disk, "$path: ${e.kind}") }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    for _ in 0..LOCK_TRIES {
+        try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; return fd } catch {
+            e => if e.kind != .WouldBlock { fail fault(.Disk, "$path: ${e.kind}") }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail fault(.Busy, "shared game options")
+}
+
+priv fn fault(kind: clot.FaultKind, detail: str) -> clot.Fault { clot.Fault { kind: kind, detail: detail.clone() } }

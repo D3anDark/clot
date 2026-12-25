@@ -1,0 +1,207 @@
+namespace clot.modrinth
+
+priv const PAGE: u64 = 20
+
+/// A file on Modrinth, ready for `wanted` and `install`.
+@derive(Eq, Show)
+pub struct Found { pub note: clot.content.Note, pub material: Option<clot.Material> }
+
+/// One page of results.
+@derive(Eq, Show)
+pub struct Page { pub hits: Vec<clot.Hit>, pub total: u64 }
+
+pub fn search(dirs: clot.Dirs, q: clot.Query, job: clot.Job) -> Page needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    if q.text.len() > 256 { fail refused("a search has at most 256 bytes") }
+    let page = Page { hits: [], total: 0 }
+    if project_of(q.text) is .Some(slug) {
+        for p in projects(dirs, [slug], job)? { if p.kind == q.kind && q.from == 0 { page.hits.push(hit(p)) } }
+        page.total = page.hits.len()
+        return page
+    }
+    let fit: Option<Fit> = if q.instance.is_empty() { .None } else { .Some(fit_of(dirs, q.instance)?) }
+    let raw = ask(dirs, search_url(q, fit)?, "", job)?
+    let doc = std.json.Doc.parse_bytes(raw) catch { e => fail bad(e.format()) }
+    page.total = count(doc.root(), "total_hits")
+    if doc.root().get("hits") is .Some(list) {
+        let it = list.elems()
+        while page.hits.len() < PAGE && it.next(list) is .Some(x) { if project(x) is .Some(p) { page.hits.push(hit(p)) } }
+    }
+    page
+}
+
+priv fn search_url(q: clot.Query, fit: Option<Fit>) -> str fails { clot.Fault } {
+    let facets: Vec<Vec<str>> = [["project_type:${kind_name(q.kind)}"]]
+    if fit is .Some(f) {
+        facets.push(["versions:${f.game}"])
+        let any: Vec<str> = []
+        for l in loaders_for(f, q.kind)? { any.push("categories:$l") }
+        if !any.is_empty() { facets.push(any) }
+    }
+    "$API/search?limit=$PAGE&offset=${q.from}&query=${escaped(q.text.trim())}&facets=${escaped(std.json.encode(facets))}"
+}
+
+priv fn hit(p: Project) -> clot.Hit {
+    clot.Hit { project: p.id.clone(), slug: p.slug.clone(), kind: p.kind, title: p.title.clone(), author: p.author.clone(), summary: p.summary.clone(), icon: p.icon.clone(), downloads: p.downloads, material: p.material, picture: p.picture.clone(), page: "https://modrinth.com/project/${escaped(p.id)}" }
+}
+
+/// The slug in `modrinth://modpack/<slug>`, the address behind the install button of the site.
+pub fn project_of(text: str) -> Option<str> {
+    let link = text.trim()
+    let start = "modrinth://modpack/"
+    let head = std.num.min<u64>(start.len(), link.len())
+    if !link.is_char_boundary(head) || link[0..head].lower() != start { return .None }
+    let raw = link[head..link.len()].clone()
+    let end = raw.len()
+    for i in 0..raw.len() { if end == raw.len() && (raw.byte(i) == '?' || raw.byte(i) == '#') { end = i } }
+    raw = raw[0..end].clone()
+    if raw.ends_with("/") { raw = raw[0..raw.len() - 1].clone() }
+    let slug = ""
+    std.enc.push_percent_decode(mut slug, raw) catch { std.Malformed { .. } => return .None }
+    try { .Some(checked(slug.trim())?) } catch { clot.Fault { .. } => .None }
+}
+
+/// The versions of a project, newest first. With an instance only those that fit it.
+pub fn releases(dirs: clot.Dirs, project: str, kind: clot.Kind, instance: str, job: clot.Job) -> Vec<clot.Release> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let all = if instance.is_empty() { editions(dirs, project, "", [], job)? } else {
+        let fit = fit_of(dirs, instance)?
+        editions(dirs, project, fit.game, loaders_for(fit, kind)?, job)?
+    }
+    let out: Vec<clot.Release> = []
+    for e in all { out.push(clot.Release { id: e.id.clone(), number: e.number.clone(), channel: e.channel.clone(), released: e.released.clone(), games: e.games.clone(), loaders: e.loaders.clone() }) }
+    out
+}
+
+/// The primary file of one version, whatever its kind.
+pub fn release_file(dirs: clot.Dirs, version_id: str, job: clot.Job) -> Found needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let e = edition_by(dirs, version_id, job)?
+    let .Some(p) = one(projects(dirs, [e.project.clone()], job)?, e.project) else { fail clot.Fault { kind: .Missing, detail: "project ${e.project} on Modrinth" } }
+    found(e, main_file(e), p)
+}
+
+/// The files Modrinth knows among these sums, in any order. Unknown ones are left out.
+pub fn by_sha512(dirs: clot.Dirs, sums: Vec<str>, job: clot.Job) -> Vec<Found> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let wanted: Vec<str> = []
+    for s in sums {
+        let sum = s.lower()
+        if sum.len() != 128 || !std.enc.is_lower_hex(sum) { fail bad("not a SHA-512 sum") }
+        wanted.push(sum)
+    }
+    let known = by_sums(dirs, wanted, "", [], false, job)?
+    let ids: Vec<str> = []
+    // An id Clot would not ask for must not hide the other files.
+    for (_, e) in known { if is_id(e.project) { ids.push(e.project.clone()) } }
+    let about = projects(dirs, ids, job)?
+    let out: Vec<Found> = []
+    for (sum, e) in known {
+        let .Some(p) = one(about, e.project) else { continue }
+        for f in e.files { if f.sha512 == sum { out.push(found(e, f, p)); break } }
+    }
+    out
+}
+
+priv fn is_id(id: str) -> bool { try { !checked(id)?.is_empty() } catch { clot.Fault { .. } => false } }
+
+/// Installs a project with everything it requires, or nothing at all, and says which files came. A sentence
+/// follows for each requirement that only its author knows where to find. An empty `version_id` takes the newest
+/// that fits. Holds the instance.
+pub fn add(dirs: clot.Dirs, id: str, project: str, version_id: str, job: clot.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    clot.mrpack.recover(dirs, id)?
+    let lock = clot.library.hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    clot.content.mend(dirs, id)?
+    let there = summed(dirs, id, installed(dirs, id)?, job)?
+    let p = plan(dirs, fit_of(dirs, id)?, with_strangers(dirs, id, there.clone(), job)?, project, version_id, job)?
+    vacant(p.files, foreign(clot.content.root(dirs, id)?, p.files, there.files)?)?
+    let out: Vec<str> = []
+    let instead: Vec<str> = []
+    for f in p.files {
+        out.push(f.note.file.clone())
+        instead.push("")
+    }
+    bring(dirs, id, p.files, instead, job)?
+    for s in p.skipped { out.push(s.clone()) }
+    out
+}
+
+/// Newer versions of what the instance has.
+pub fn updates(dirs: clot.Dirs, id: str, job: clot.Job) -> Vec<clot.Update> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    newer(dirs, fit_of(dirs, id)?, summed(dirs, id, installed(dirs, id)?, job)?.have, job)?
+}
+
+/// Installs the given updates, locked or not, with everything the new versions require. Says which files came beside
+/// them, which ones stay as they are because their update cannot be had, and like `add` what only its author knows
+/// where to find. Fails when none can be had. All is downloaded before the first file changes. Holds the instance.
+pub fn update(dirs: clot.Dirs, id: str, what: Vec<clot.Update>, job: clot.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    clot.mrpack.recover(dirs, id)?
+    let lock = clot.library.hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    clot.content.mend(dirs, id)?
+    let there = summed(dirs, id, installed(dirs, id)?, job)?
+    let fit = fit_of(dirs, id)?
+    let left = ASKS_MAX
+    // For the projects and for the versions.
+    spend(mut left, (what.len() + IDS - 1) / IDS * 2)?
+    let swaps = replacements(dirs, fit, there.notes, what, job)?
+    let all = with_strangers(dirs, id, there.clone(), job)?
+    let out: Vec<str> = []
+    let first: Option<clot.Fault> = .None
+    let ix = clot.content.Index.new()
+    let taken: Vec<str> = []
+    for (file, p) in swaps.clone() {
+        let why = if taken.contains(p.edition.id) { "another file already becomes ${p.edition.number} of ${p.project.title}" } else {
+            try { clot.content.ours(mut ix, dirs, id, p.project.kind, file)?; "" } catch { f => { if f.kind != .Refused { fail f }; f.detail.clone() } }
+        }
+        if why.is_empty() { taken.push(p.edition.id.clone()); continue }
+        if first is .None { first = .Some(refused(why)) }
+        out.push("$file stays: $why")
+        swaps = swaps.filter(|s| s.0 != file || s.1.project.kind != p.project.kind)
+    }
+    let stay: Vec<str> = []
+    let off: Vec<Found> = []
+    let plan = Plan { files: [], skipped: [] }
+    // One update that cannot be had must not stop the others. Each round leaves one out, so there is an end.
+    loop {
+        if swaps.is_empty() && first is .Some(f) { fail f.clone() }
+        let have = all.clone()
+        stay = there.files.clone()
+        off = []
+        let seeds: Vec<Pick> = []
+        for (file, p) in swaps {
+            let old = "${kind_name(p.project.kind)}/$file"
+            stay = stay.filter(|x| x != old)
+            // What is off requires nothing and disturbs nobody.
+            if have.any(|h| !h.on && h.note.kind == p.project.kind && h.note.file == file) { off.push(found(p.edition, main_file(p.edition), p.project)); continue }
+            have = have.filter(|h| h.note.kind != p.project.kind || h.note.file != file)
+            seeds.push(p.clone())
+        }
+        let at = ""
+        match try resolve(dirs, fit, have, seeds, [], mut left, mut at, job) {
+            .Ok(p) => { plan = p; break }
+            .Err(f) => {
+                if at.is_empty() || left == 0 || (f.kind != .Missing && f.kind != .Refused) { fail f }
+                for (file, p) in swaps { if p.edition.id == at { out.push("$file stays: ${f.detail}") } }
+                if first is .None { first = .Some(f.clone()) }
+                swaps = swaps.filter(|s| s.1.edition.id != at)
+            }
+        }
+    }
+    let files = plan.files.clone()
+    for f in off { files.push(f.clone()) }
+    let others = foreign(clot.content.root(dirs, id)?, files, stay)?
+    vacant(files, others)?
+    let instead: Vec<str> = []
+    for f in files {
+        let .Some(i) = swaps.find_index(|s| s.1.edition.id == f.note.version_id) else {
+            instead.push("")
+            out.push(f.note.file.clone())
+            continue
+        }
+        // Without the old file only one that broke off after removing it may go on.
+        let kind = kind_name(f.note.kind)
+        if !there.files.contains("$kind/${swaps[i].0}") && !there.files.contains("$kind/${f.note.file}") { fail clot.Fault { kind: .Missing, detail: swaps[i].0.clone() } }
+        instead.push(swaps[i].0.clone())
+    }
+    bring(dirs, id, files, instead, job)?
+    for s in plan.skipped { out.push(s.clone()) }
+    out
+}

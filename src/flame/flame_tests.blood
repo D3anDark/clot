@@ -1,0 +1,218 @@
+namespace clot.flame
+
+priv const GOOD_KEY: str = "$$2a$$10$$SESAME"
+
+priv fn js(s: str) -> str { s.replace("'", "\"") }
+
+priv fn manifest(files: str) -> str {
+    js("{'minecraft':{'version':'1.20.1.','modLoaders':[{'id':'forge-1','primary':false},{'id':'neoforge-1.20.1-47.1.5','primary':true}]},'manifestType':'minecraftModpack','manifestVersion':1,'name':'Mill','version':'2.0','author':'x','files':[$files],'overrides':'overrides'}")
+}
+
+priv fn zip_at(path: str, index: str, inner: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let a = zip.Archive.new()
+    a.put("manifest.json", std.bytes.of_str(index), .Deflated)?
+    for (at, body) in inner { a.put(at, std.bytes.of_str(body), .Deflated)? }
+    std.sys.Fs.write(path, a.to_bytes())?
+}
+
+/// A file as the API describes it. The address of number 7 ends in `/7/<name>`.
+priv fn item(id: u64, project: u64, name: str, body: str, url: str) -> str {
+    js("{'id':$id,'gameId':432,'modId':$project,'isAvailable':true,'displayName':'x','fileName':'$name','releaseType':1,'hashes':[{'value':'${std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(body)))}','algo':1},{'value':'${std.enc.hex_str(std.crypto.md5(std.bytes.of_str(body)))}','algo':2}],'fileLength':${body.len()},'downloadUrl':$url}")
+}
+
+priv fn at_edge(id: u64, name: str) -> str { "'https://edge.forgecdn.net/files/1/$id/$name'" }
+
+priv fn project(id: u64, class: u64, slug: str) -> str { js("{'id':$id,'gameId':432,'name':'x','slug':'$slug','links':{'websiteUrl':'https://www.curseforge.com/minecraft/x/$slug'},'classId':$class}") }
+
+priv fn site(files: Vec<str>, mods: Vec<str>) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on_post("/v1/mods/files", 200, "{\"data\":[${std.text.join(files, ",")}]}")
+    http.ClientStubCtrl.on_post("/v1/mods", 200, "{\"data\":[${std.text.join(mods, ",")}]}")
+}
+
+priv fn why(r: Result<Installed, clot.Fault>) -> str {
+    match r {
+        .Ok(x) => "installed ${x.id}"
+        .Err(f) => "${f.kind} ${f.detail}"
+    }
+}
+
+/// What lies in `instances`, also a stage that was left.
+priv fn made(dirs: clot.Dirs) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list("${dirs.data}/instances") ?? []).len() }
+
+test "a pack of CurseForge becomes an instance and the rest a list" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.Posted } {
+        let t = std.r#test.TempDir.with_prefix("clot-flame")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let file = "${t.path()}/a.zip"
+        let list: Vec<str> = []
+        for n in 1..=9 { list.push("{'projectID':${n + 100},'fileID':$n${if n == 2 { ",'required':false" } else { ",'required':true" }}}") }
+        list.push(list[0].clone())
+        zip_at(file, manifest(std.text.join(list, ",")), [("overrides/config/a.txt", "one"), ("overrides/mods/own.jar", "J1"), ("modlist.html", "x")])?
+        site([
+            item(1, 101, "a [1] #x.jar", "A1", at_edge(1, "a [1] #x.jar")), item(2, 102, "b.jar", "B1", at_edge(2, "b.jar")), item(3, 103, "c.zip", "C1", at_edge(3, "c.zip")),
+            item(4, 104, "blocked.jar", "D1", "null"), item(5, 105, "world.zip", "E1", at_edge(5, "world.zip")), item(6, 999, "f.jar", "F1", at_edge(6, "f.jar")),
+            item(8, 108, "md5.jar", "H1", at_edge(8, "md5.jar")).replace("\"algo\":1", "\"algo\":3"), item(9, 109, "i.jar", "I1", "'https://example.com/i.jar'"),
+        ], [project(101, 6, "a"), project(102, 6, "b"), project(103, 12, "c"), project(104, 6, "d"), project(105, 17, "e"), project(108, 6, "h"), project(109, 6, "i").replace("https://www.curseforge.com", "https://evil.example")])
+        http.ClientStubCtrl.on_get("/files/1/1/a%20%5B1%5D%20%23x.jar", 200, "A1")
+        http.ClientStubCtrl.on_get("/files/1/2/b.jar", 200, "B1")
+        http.ClientStubCtrl.on_get("/files/1/3/c.zip", 200, "C1")
+
+        let got = install_zip(dirs, file, "", " $GOOD_KEY\n", job)?
+        let top = clot.content.root(dirs, got.id)?
+        for (path, body) in [("mods/a [1] #x.jar", "A1"), ("mods/b.jar.disabled", "B1"), ("resourcepacks/c.zip", "C1"), ("mods/own.jar", "J1"), ("config/a.txt", "one")] {
+            std.r#test.assert_msg((std.sys.Fs.read_text("$top/$path") ?? "none") == body, path)
+        }
+        assert std.sys.Fs.list("$top/mods")?.filter(|e| e.name != ".index").len() == 3
+        // Kept once for all instances.
+        assert std.sys.Fs.stat("$top/mods/a [1] #x.jar")?.nlink == 2
+        let own = clot.content.own(dirs, got.id)?
+        assert own.name == "Mill" && own.files.len() == 5
+        let parts = clot.store.parts(dirs, got.id)?.map(|c| "${c.uid} ${c.version}")
+        assert parts.contains("net.neoforged 47.1.5") && parts.contains("net.minecraft 1.20.1")
+        let cfg = std.sys.Fs.read_text("${clot.store.home(dirs, got.id)?}/instance.cfg")?
+        assert cfg.contains("ManagedPackType=\"flame\"") && cfg.contains("ManagedPackVersionName=\"2.0\"")
+        assert clot.mrpack.pack_of(dirs, got.id)? is .Some(p) && p.name == "Mill" && p.project.is_empty()
+        assert made(dirs) == 1
+
+        let rows = got.manual.map(|m| "${m.name} ${m.folder} ${m.sha1.len()} ${m.page}")
+        let want: Vec<str> = [
+            "blocked.jar mods 40 https://www.curseforge.com/minecraft/x/d/download/4"
+            "world.zip saves 40 https://www.curseforge.com/minecraft/x/e/download/5"
+            "file 6 of project 106 mods 0 https://www.curseforge.com/projects/106"
+            "file 7 of project 107 mods 0 https://www.curseforge.com/projects/107"
+            "md5.jar mods 0 https://www.curseforge.com/minecraft/x/h/download/8"
+            "i.jar mods 40 https://www.curseforge.com/projects/109"
+        ]
+        assert rows == want
+        // Only the API saw the key.
+        for r in http.ClientStubCtrl.requests() { assert (r.headers.get("x-api-key") ?? "") == (if r.url.starts_with("https://api.curseforge.com/v1/mods") { GOOD_KEY } else { "" }) }
+        assert http.ClientStubCtrl.request_count() == 5
+    }
+}
+
+test "a pack that cannot be right makes no instance" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.Posted } {
+        let t = std.r#test.TempDir.with_prefix("clot-flame")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let file = "${t.path()}/a.zip"
+        let one = manifest("{'projectID':101,'fileID':1}")
+        let two = manifest("{'projectID':101,'fileID':1},{'projectID':102,'fileID':2}")
+        // The key comes first, before the file is even looked at.
+        for (key, start) in [("", "FaultKind.Refused CurseForge needs a key"), (" \n", "FaultKind.Refused CurseForge needs a key"), ("a\nb: c", "FaultKind.Refused this is not"), ("a b", "FaultKind.Refused this is not")] {
+            let said = why(try install_zip(dirs, file, "", key, job))
+            std.r#test.assert_msg(said.starts_with(start), said)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let good = item(1, 101, "a.jar", "A1", at_edge(1, "a.jar"))
+        let cases: Vec<(str, str, str, str)> = [
+            (one.clone(), item(1, 101, "../a.jar", "A1", at_edge(1, "a.jar")), "", "unsafe name")
+            (one.clone(), item(1, 101, "..", "A1", "null"), "", "unsafe path")
+            (one.clone(), good.replace("\"fileLength\":2", "\"fileLength\":9000000000"), "", "larger than")
+            (one.replace("\"overrides\":\"overrides\"", "\"overrides\":\"../x\""), good.clone(), "", "unsafe path")
+            (one.replace("\"overrides\":\"overrides\"", "\"overrides\":\"/etc\""), good.clone(), "", "unsafe path")
+            (one.clone(), good.clone(), "overrides/instance.cfg", "may not bring")
+            (one.clone(), good.clone(), "overrides/mods/A.jar", "two files for one name")
+            (two.clone(), "$good,${item(2, 102, "A.jar", "B1", at_edge(2, "A.jar"))}", "", "two files for one name")
+            (one.replace("neoforge-1.20.1-47.1.5", "rift-1"), good.clone(), "", "does not know")
+            (one.replace("neoforge-1.20.1-47.1.5", "forge-recommended"), good.clone(), "", "no exact version")
+            (one.replace("\"manifestVersion\":1", "\"manifestVersion\":2"), good.clone(), "", "unknown format")
+            // The server sends other bytes than the API promised.
+            (one.clone(), good.replace("\"value\":\"", "\"value\":\"0").replace("0${std.enc.hex_str(std.crypto.sha1(std.bytes.of_str("A1")))}", "0123456789012345678901234567890123456789"), "", "wrong checksum")
+            (one.clone(), good.replace("\"fileLength\":2", "\"fileLength\":3"), "", "wrong size")
+        ]
+        for (index, files, beside, want) in cases {
+            zip_at(file, index, if beside.is_empty() { [] } else { [(beside.clone(), "x")] })?
+            site([files.clone()], [project(101, 6, "a"), project(102, 6, "b")])
+            http.ClientStubCtrl.on_get("/files/1/1/a.jar", 200, "A1")
+            let said = why(try install_zip(dirs, file, "", GOOD_KEY, job))
+            std.r#test.assert_msg(said.contains(want) && !said.contains("SESAME") && made(dirs) == 0, "$want: $said")
+        }
+
+        zip_at(file, one, [])?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/mods/files", 403, "")
+        let said = why(try install_zip(dirs, file, "", GOOD_KEY, job))
+        std.r#test.assert_msg(said.contains("does not accept the key") && !said.contains("SESAME"), said)
+        job.cancel.store(true, .Release)
+        assert why(try install_zip(dirs, file, "", GOOD_KEY, job)).contains("Canceled") && made(dirs) == 0
+    }
+}
+
+test "a long pack is asked about in batches" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.Posted } {
+        let t = std.r#test.TempDir.with_prefix("clot-flame")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let file = "${t.path()}/a.zip"
+        let list: Vec<str> = []
+        for n in 1..=120 { list.push("{'projectID':7,'fileID':$n}") }
+        zip_at(file, manifest(std.text.join(list, ",")), [])?
+        site([], [])
+        let got = install_zip(clot.Dirs { data: "${t.path()}/data", share: "" }, file, "Mine", GOOD_KEY, job)?
+        assert got.manual.len() == 120
+        let sizes = http.ClientStubCtrl.requests().map(|r| match r.body {
+            .Text(s) => s.split(",").len()
+            _ => 0u64
+        })
+        assert sizes == [50, 50, 20, 1]
+    }
+}
+
+test "a loader is read as the site writes it" {
+    for (id, want) in [("fabric-0.15.0", "Fabric 0.15.0"), ("quilt-0.20.0-beta.1", "Quilt 0.20.0-beta.1"), ("neoforge-1.20.1-47.1.5", "NeoForge 47.1.5"), ("neoforge-21.1.90", "NeoForge 21.1.90"), ("forge-47.2.0", "Forge 47.2.0")] {
+        let (loader, version) = loader_of(id, "1.20.1")?
+        std.r#test.assert_msg("$loader $version".ends_with(want), "$loader $version")
+    }
+    assert address("https://edge.forgecdn.net/files/1/2/a b+[1]#é.jar") == "https://edge.forgecdn.net/files/1/2/a%20b+%5B1%5D%23%C3%A9.jar"
+    for (raw, want) in [("100% a", "100%25%20a"), ("a%20b", "a%20b"), ("a%2", "a%252"), ("%aé", "%25a%C3%A9")] {
+        std.r#test.assert_msg(address("https://edge.forgecdn.net/$raw") == "https://edge.forgecdn.net/$want", raw)
+    }
+    assert address("https://edge.forgecdn.net.evil.example/a.jar").is_empty() && address("http://edge.forgecdn.net/a.jar").is_empty()
+}
+
+test "a file the server does not hand out is left to the player" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.Posted } {
+        let t = std.r#test.TempDir.with_prefix("clot-flame")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let file = "${t.path()}/a.zip"
+        let list: Vec<str> = []
+        for n in 1..=5 { list.push("{'projectID':101,'fileID':$n}") }
+        zip_at(file, manifest(std.text.join(list, ",")), [("overrides/config/a.txt", "one")])?
+        let long = "x".repeat(5000)
+        site([
+            item(1, 101, "gone.jar", "A1", at_edge(1, "gone.jar")), item(2, 101, "b.jar", "B1", at_edge(2, "b.jar")), item(3, 101, "no.jar", "C1", at_edge(3, "no.jar")),
+            item(4, 101, "twin.jar", "B1", at_edge(4, "twin.jar")), item(5, 101, "$long.jar", "E1", at_edge(5, "e.jar")),
+        ], [project(101, 6, "a")])
+        http.ClientStubCtrl.on_get("/files/1/1/gone.jar", 404, "")
+        http.ClientStubCtrl.on_get("/files/1/2/b.jar", 200, "B1")
+        http.ClientStubCtrl.on_get("/files/1/3/no.jar", 403, "")
+        http.ClientStubCtrl.on_get("/files/1/4/twin.jar", 200, "B1")
+        let got = install_zip(dirs, file, "", GOOD_KEY, job)?
+        assert got.manual.map(|m| "${m.name} ${m.sha1.len()}") == ["file 5 of project 101 0", "gone.jar 40", "no.jar 40"]
+        let top = clot.content.root(dirs, got.id)?
+        assert std.sys.Fs.read_text("$top/mods/b.jar")? == "B1" && std.sys.Fs.read_text("$top/mods/twin.jar")? == "B1" && std.sys.Fs.read_text("$top/config/a.txt")? == "one"
+        assert !std.sys.Fs.exists("$top/mods/gone.jar")? && !std.sys.Fs.exists("$top/mods/no.jar")?
+        assert clot.content.own(dirs, got.id)?.files.len() == 3 && made(dirs) == 1
+
+        // A server that fails for now is no reason to make half a pack.
+        site([item(1, 101, "gone.jar", "A1", at_edge(1, "gone.jar")), item(3, 101, "no.jar", "C1", at_edge(3, "no.jar"))], [project(101, 6, "a")])
+        http.ClientStubCtrl.on_get("/files/1/1/gone.jar", 404, "")
+        http.ClientStubCtrl.on_get("/files/1/3/no.jar", 500, "")
+        let other = clot.Dirs { data: "${t.path()}/other", share: "" }
+        let said = why(try install_zip(other, file, "", GOOD_KEY, job))
+        std.r#test.assert_msg(said.starts_with("FaultKind.Offline") && made(other) == 0, said)
+    }
+}

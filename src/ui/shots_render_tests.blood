@@ -1,0 +1,233 @@
+namespace clot.screens
+
+/// A drawn landscape in place of a screenshot: sky over hills.
+fn a_view(i: u64, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let hill = h / 2 + (x * (i % 3 + 1) / 8) % (h / 4 + 1)
+            let c: (u64, u64, u64) = if y < hill { (90 + y * 100 / h, 130 + y * 90 / h, 200) } else { (60 + i * 23 % 90, 120 - y * 60 / h, 60) }
+            out.push(c.0.to_u8())
+            out.push(c.1.to_u8())
+            out.push(c.2.to_u8())
+            out.push(255)
+        }
+    }
+    out
+}
+
+/// Fills the pictures that show in a window of this size, as the worker would.
+priv fn hang(mut s: State) {
+    let (list, points) = s.shots_pictures()
+    let edge = s.icon_edge(points)
+    for i in 0..list.len() {
+        let shape: (u64, u64) = match i { 2 => (110, 256), 4 => (256, 100), _ => (256, 144) }
+        let w = shape.0 * edge / 256
+        let h = shape.1 * edge / 256
+        s.icons.push(Icon { of: list[i].clone(), edge, state: .Received, seen_ms: 0, w, h, px: a_view(i, w, h) })
+    }
+}
+
+priv fn shots_scene(name: str, lang: clot.Lang, w: f32, h: f32, sharp: bool) -> State {
+    let s = used(lang)
+    s.update(.Window(ui.WindowInfo { w, h, scale: if sharp { 2.0 } else { 1.0 }, focused: true }))
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Shots))
+    let id = s.selected.clone()
+    if name == "shotsbad" {
+        s.apply(.Failed { cmd: .Do(.Shots(id)), fault: clot.Fault { kind: .Disk, detail: "/home/player/.local/share/clot/instances/survival/minecraft/screenshots: PermissionDenied" } })
+        return s
+    }
+    if name == "shotswait" { return s }
+    let count: u64 = match name { "shotsnone" => 0, "shotsone" => 1, "shotsthousands" => 2000, _ => 214 }
+    let list = [clot.Shot { file: "2026-12-${28 - i % 28}_18.0${i % 10}.22.png", taken_ms: 1000000000 - i * 450000, size: 1530000 + i * 71234 } for i in 0..count]
+    // Names are unique on a disk.
+    for i in 0..count { if i >= 28 { list[i].file = "2026-11-02_18.04.22_$i.png" } }
+    if count > 6 {
+        list[1].file = "建築の記録 とても長い名前のスクリーンショット 最終版 完成.png"
+        list[3].file = "a-very-long-name-that-somebody-gave-to-this-screenshot-of-the-castle-by-the-sea.png"
+        list[5].taken_ms = 0
+    }
+    s.apply(.Did(.Shots { id: id.clone(), list }))
+    match name {
+        "shotsscrolled" => s.page = 1234.0
+        "shotslarge" | "shotslow" => s.update(.Shots(.Open(s.shots.list[0].file.clone())))
+        "shotslong" | "shotslost" => s.update(.Shots(.Open(s.shots.list[3].file.clone())))
+        "shotscjk" => s.update(.Shots(.Open(s.shots.list[1].file.clone())))
+        "shotslast" => s.update(.Shots(.Open(s.shots.list[213].file.clone())))
+        _ => {}
+    }
+    if name == "shotspending" { return s }
+    hang(mut s)
+    if name == "shotsthousands" || name == "shotslost" { s.icons[0].state = .Failed }
+    if name == "shotslong" {
+        s.shots.calm = 0
+        s.update(.Shots(.Drop))
+    }
+    if name == "shotscjk" {
+        s.icons[0].w = s.icons[0].h * 3 / 7
+        s.icons[0].px = a_view(1, s.icons[0].w, s.icons[0].h)
+    }
+    if name == "shotslast" { s.apply(fault(.Do(.OpenShot { id: "a", file: "" }), .Refused)) }
+    if name == "shotslow" {
+        s.ask(.Add { id: id.clone(), site: .Modrinth, project: "p", version_id: "v" })
+        s.tick(1, 1000000)
+        s.apply(.Failed { cmd: .Do(.OpenShot { id, file: "" }), fault: clot.Fault { kind: .Disk, detail: std.text.join(["a long word or two" for _i in 0..40u64], " ") } })
+    }
+    s
+}
+
+test "the screenshots draw in every state" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in ["shotswait", "shotsnone", "shotsbad", "shotsone", "shotsmany", "shotsscrolled", "shotsthousands", "shotspending"] {
+            assert shoot_state(name, shots_scene(name, .En, 960.0, 640.0, false), false, 960.0, 640.0, false)
+            assert shoot_state(name, shots_scene(name, .Pl, 1280.0, 800.0, false), true, 1280.0, 800.0, false)
+        }
+        assert shoot_state("shotsmany", shots_scene("shotsmany", .Pl, 1920.0, 1080.0, false), false, 1920.0, 1080.0, false)
+        assert shoot_state("shotsmany", shots_scene("shotsmany", .En, 960.0, 640.0, true), true, 960.0, 640.0, true)
+    }
+}
+
+test "a large screenshot draws in every state" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in ["shotslarge", "shotslong", "shotslost", "shotscjk", "shotslast", "shotslow"] {
+            assert shoot_state(name, shots_scene(name, .En, 960.0, 640.0, false), false, 960.0, 640.0, false)
+            assert shoot_state(name, shots_scene(name, .Pl, 1280.0, 800.0, false), true, 1280.0, 800.0, false)
+        }
+        // The largest picture there is: 2048 pixels wide.
+        assert shoot_state("shotslarge", shots_scene("shotslarge", .Pl, 1920.0, 1080.0, true), true, 1920.0, 1080.0, true)
+    }
+}
+
+/// How many pictures the last frame drew, and whether each one that shows is among them.
+priv fn tiles_drawn(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State) -> (u64, bool) needs { ui.WindowHost } {
+    let g = s.shots_grid()
+    let body = s.page_id().child("clip").child("all").child("body")
+    let show = s.shots_pictures().0
+    let count: u64 = 0
+    let whole = !show.is_empty()
+    let slot = r.take_slot(r.find_slot(ui.app.MAIN) ?? 0)
+    if move slot is .Some(lw) {
+        for i in 0..s.shots.list.len() {
+            let x = s.shots.list[i]
+            if lw.session.scene.rect_of(body.child("r${i / g.cols}").child("s-${x.file}")) is .Some(_) { count += 1 } else if show.contains(s.shot(x.file)) { whole = false }
+        }
+        r.restore_slot(r.find_slot(ui.app.MAIN) ?? 0, move lw)
+    }
+    (count, whole)
+}
+
+test "a page of 2000 pictures draws a bounded number of them wherever it is scrolled" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = shots_scene("shotsthousands", .En, 960.0, 640.0, false)
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        // The window of the runner is 700 points high: 4 pictures in a row, 4 rows and 6 more on either side.
+        for page in [0.0f32, 1234.0, 50000.0, 1000000.0] {
+            s.page = page
+            r.invalidate(ui.app.MAIN)
+            for _i in 0..2u64 { poke(mut r, mut s, 0, 0, 0) }
+            let (count, whole) = tiles_drawn(mut r, s)
+            assert whole && count >= 6 && count <= 64
+        }
+        // The page ends with the oldest one.
+        assert s.shots_pictures().0.contains(s.shot(s.shots.list[1999].file))
+    }
+}
+
+test "the screenshots work from the keyboard" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = shots_scene("shotsmany", .En, 960.0, 640.0, false)
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        s.effects.clear()
+        let name = s.shots.list[4].file.clone()
+        let grid = s.page_id().child("clip").child("all").child("body")
+        tab_to(mut r, mut s, grid.child("r1").child("s-$name"))
+        poke(mut r, mut s, 0, 0, 0)
+        // Whole.
+        let (view, tile) = (rect_in(mut r, s.page_id()), rect_in(mut r, grid.child("r1").child("s-$name")))
+        assert tile.y >= view.y && tile.y + tile.h <= view.y + view.h
+        let _ = r.with_window(ui.app.MAIN) { mut w => assert w.screenshot("build/tmp/shotsmany-focus.png") }
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        let page = s.page_id()
+        assert s.shots.open == name && s.focus == page.child("top").child("all")
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_RIGHT, 0)
+        assert s.shots.at == 5
+        for _i in 0..3u64 { poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_LEFT, 0) }
+        assert s.shots.at == 2
+        // At the first one its button is off, and the focus goes to the other.
+        tab_to(mut r, mut s, page.child("top").child("newer"))
+        for _i in 0..2u64 { poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0) }
+        poke(mut r, mut s, 0, 0, 0)
+        assert s.shots.at == 0 && s.focus == page.child("top").child("older")
+        s.effects.clear()
+        let file = s.shots.list[0].file.clone()
+        let id = s.shots.of.clone()
+        s.shots.calm = 0
+        for step in [("open", "Errand.OpenShot { id: $id, file: $file }"), ("folder", "Errand.OpenShot { id: $id, file:  }"), ("trash", "Errand.DropShot { id: $id, file: $file }")] {
+            tab_to(mut r, mut s, page.child("under").child("side").child(step.0))
+            poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+            assert sent(mut s) == step.1
+            s.shots.calm = 0
+        }
+        poke(mut r, mut s, 0, 0, 0)
+        let _ = r.with_window(ui.app.MAIN) { mut w => assert w.screenshot("build/tmp/shotslarge-focus.png") }
+        // The next one takes the place, and the button keeps the focus for more.
+        s.apply(.Did(.Shots { id, list: [x.clone() for x in s.shots.list.slice(1, 214)] }))
+        poke(mut r, mut s, 0, 0, 0)
+        assert s.shots.open == s.shots.list[0].file && s.focus == page.child("under").child("side").child("trash")
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE, 0)
+        assert !s.shot_open() && s.screen == .Instance && s.focus == grid.child("r0").child("s-${s.shots.list[0].file}")
+    }
+}
+
+/// Where a control lies. It must be on the screen.
+fn rect_in(mut r: ui.app.Runner<ui.app.Main, Msg>, id: ui.Id) -> ui.Rect needs { ui.WindowHost } {
+    let at: Option<ui.Rect> = .None
+    let slot = r.take_slot(r.find_slot(ui.app.MAIN) ?? 0)
+    if move slot is .Some(lw) {
+        at = lw.session.scene.rect_of(id)
+        r.restore_slot(r.find_slot(ui.app.MAIN) ?? 0, move lw)
+    }
+    assert at is .Some(_)
+    at ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+fn click_on(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, id: ui.Id) needs { ui.WindowHost } {
+    let b = rect_in(mut r, id)
+    click(mut r, mut s, (b.x + b.w / 2.0).to_i32(), (b.y + b.h / 2.0).to_i32())
+}
+
+test "the arrows turn the pictures after a click too" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = shots_scene("shotsmany", .En, 960.0, 640.0, false)
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        let page = s.page_id()
+        click_on(mut r, mut s, page.child("clip").child("all").child("body").child("r0").child("s-${s.shots.list[1].file}"))
+        assert s.shots.at == 1 && s.shot_open()
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_RIGHT, 0)
+        assert s.shots.at == 2
+        click_on(mut r, mut s, page.child("top").child("older"))
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_LEFT, 0)
+        assert s.shots.at == 2
+        click_on(mut r, mut s, page.child("top").child("all"))
+        assert !s.shot_open()
+    }
+}

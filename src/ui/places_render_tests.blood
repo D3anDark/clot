@@ -1,0 +1,210 @@
+namespace clot.screens
+
+fn found_worlds() -> Vec<clot.World> {
+    [
+        clot.World { name: "Dom nad rzeką", dir: "New World (3)", version: "26.4.1", mode: .Survival, last_played_ms: 998000000, size: 412000000 }
+        clot.World { name: "Hardcore, day 212", dir: "Hardcore, day 212", version: "26.4.1", mode: .Hardcore, last_played_ms: 900000000, size: 1340000000 }
+        clot.World { name: "世界の果てまで歩く旅と小さな家", dir: "world-jp", version: "1.21.4", mode: .Creative, last_played_ms: 600000000, size: 88000000 }
+        clot.World { name: "The world of a very long name that nobody could ever fit on one line of a launcher window, not even a wide one", dir: "The world of a very long name that nobody could ever fit", version: "26.4 Release Candidate 2", mode: .Adventure, last_played_ms: 400000000, size: 5000000 }
+        clot.World { name: "Linked", dir: "Linked", version: "", mode: .Spectator, last_played_ms: 0, size: 0 }
+    ]
+}
+
+fn found_servers() -> Vec<clot.Server> {
+    [
+        a_server("Kawiarnia", "play.kawiarnia.example"), a_server("世界サーバー", "[2001:db8::1]:25565")
+        a_server("A server of a very long name that goes on and on past the end of its row", "a-very-long-host-name-of-a-server.somewhere.in.the.deep.example.com:25566"), a_server("Minecraft Server", "192.168.0.20")
+    ]
+}
+
+/// The first instance with its worlds or servers in the state called `name`.
+fn place_scene(name: str, lang: clot.Lang) -> State {
+    let s = used(lang)
+    s.unix_ms = 1000000000
+    if name.ends_with("old") {
+        if s.find("a") is .Some(i) { s.instances[i].version = "1.12.2" }
+        assert !joins_worlds(s.game_of("a"))
+    }
+    let servers = name.starts_with("servers")
+    s.update(.Go(.Instance))
+    s.update(.Tab(if servers { .Servers } else { .Worlds }))
+    if name.ends_with("loading") { return s }
+    s.tick(1, 1000000000)
+    if name.ends_with("failed") {
+        s.apply(fault(.Do(if servers { .Servers("a") } else { .Worlds("a") }), .Disk))
+        return s
+    }
+    if servers {
+        s.apply(servers_of("a", if name == "serversempty" { [] } else { found_servers() }))
+        match name {
+            "serversmany" => s.apply(servers_of("a", [a_server("Server $i", "s$i.example.com") for i in 0..300u64]))
+            "serversremove" => s.update(.Places(.Sure(.Remove { at: 1, was: found_servers()[1].clone() })))
+            "serversedit" => s.update(.Places(.Edit(0)))
+            "serversbad" => {
+                s.update(.Places(.Add))
+                s.update(.Places(.Address("2001:db8::1")))
+                s.update(.Places(.Save))
+            }
+            "serverslost" => {
+                s.update(.Places(.Edit(0)))
+                s.update(.Places(.Name("Kawiarnia nocna")))
+                s.update(.Places(.Save))
+                s.apply(fault(.Do(.SaveServers { id: "a", list: [] }), .Disk))
+            }
+            "serverssaving" => {
+                s.update(.Places(.Edit(2)))
+                s.update(.Places(.Name("世界サーバー")))
+                s.update(.Places(.Save))
+            }
+            "serversbusy" => s.slow.push(.Work(.FinishPack("a")))
+            "serverslonely" => s.apply(servers_of("a", [found_servers()[2].clone()]))
+            "serversrunning" => s.apply(.Runs([a_run("r", "a", .Running)]))
+            _ => {}
+        }
+        return s
+    }
+    let list = found_worlds()
+    if name == "worldsmany" { list = [a_world("World $i", "26.4.1", 990000000 - i * 1000000) for i in 0..300u64] }
+    if name == "worldsnewer" || name == "worldsopen" {
+        list[0].version = "26.5"
+        list[1].version = "Combat Test 8c"
+    }
+    if name == "worldsold" { list[1].version = "1.12.2" }
+    s.apply(worlds_of("a", if name == "worldsempty" { [] } else { list }))
+    match name {
+        "worldsdrop" => s.update(.Places(.Sure(.Drop("Hardcore, day 212"))))
+        "worldsopen" => s.update(.Places(.Sure(.Open("New World (3)"))))
+        "worldsdropping" => {
+            s.update(.Places(.Sure(.Drop("Hardcore, day 212"))))
+            s.update(.Places(.Drop("Hardcore, day 212")))
+        }
+        "worldsbusy" => s.slow.push(.Work(.FinishPack("a")))
+        "worldsrunning" => s.apply(.Runs([a_run("r", "a", .Running)]))
+        _ => {}
+    }
+    s
+}
+
+test "worlds draw in both themes, languages and sizes" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in ["worlds", "worldsdrop", "worldsnewer", "worldsopen", "worldsold", "worldsempty", "worldsfailed", "worldsrunning", "worldsmany", "worldsloading", "worldsdropping", "worldsbusy"] {
+            assert shoot_state(name, place_scene(name, .En), false, 960.0, 640.0, false)
+            assert shoot_state(name, place_scene(name, .Pl), true, 1280.0, 800.0, false)
+        }
+        assert shoot_state("worldsnewer", place_scene("worldsnewer", .Pl), true, 960.0, 640.0, false)
+        assert shoot_state("worldsopen", place_scene("worldsopen", .Pl), false, 960.0, 640.0, false)
+        assert shoot_state("worldsdrop", place_scene("worldsdrop", .Pl), false, 960.0, 640.0, false)
+        assert shoot_state("worlds", place_scene("worlds", .En), false, 1920.0, 1080.0, false)
+    }
+}
+
+test "servers draw in both themes, languages and sizes" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in ["servers", "serversremove", "serversedit", "serversbad", "serverslost", "serversempty", "serversfailed", "serversrunning", "serversmany", "serverssaving", "serversbusy", "serverslonely"] {
+            assert shoot_state(name, place_scene(name, .En), false, 960.0, 640.0, false)
+            assert shoot_state(name, place_scene(name, .Pl), true, 1280.0, 800.0, false)
+        }
+        for name in ["servers", "serversremove", "serversbad", "serverslost", "serversrunning"] { assert shoot_state(name, place_scene(name, .Pl), false, 960.0, 640.0, false) }
+        assert shoot_state("servers", place_scene("servers", .En), false, 1920.0, 1080.0, false)
+    }
+}
+
+test "a double click trashes no world, and the server form takes the keyboard" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = place_scene("worlds", .En)
+        poke(mut r, mut s, 0, 0, 0)
+        places_sent(mut s)
+        // "To trash" of the first world, then what took its place.
+        let b = rect_in(mut r, s.page_id().child("clip").child("all").child("body").child("list").child("r0").child("in").child("do").child("drop"))
+        let (x, y) = ((b.x + b.w / 2.0).to_i32(), (b.y + b.h / 2.0).to_i32())
+        click(mut r, mut s, x, y)
+        assert s.places.sure is .Drop(_)
+        click(mut r, mut s, x, y)
+        assert s.places.sure is .Nothing
+        assert places_sent(mut s) == ""
+
+        s = place_scene("servers", .En)
+        r.invalidate(ui.app.MAIN)
+        poke(mut r, mut s, 0, 0, 0)
+        s.update(.Places(.Add))
+        // The loop of the window ticks before each frame.
+        s.tick(2, 1000000000)
+        r.invalidate(ui.app.MAIN)
+        poke(mut r, mut s, 0, 0, 0)
+        letter(mut r, mut s)
+        assert s.places.form is .Some(f) && f.name == "q"
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
+        letter(mut r, mut s)
+        assert s.places.form is .Some(f) && f.address == "q"
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.places.form is .Some(f) && f.sent
+    }
+}
+
+/// Presses the mouse at a point.
+fn click(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, x: i32, y: i32) needs { ui.WindowHost } {
+    poke(mut r, mut s, ui.engine.EV_DOWN, x * 16, y * 16)
+    poke(mut r, mut s, ui.engine.EV_UP, x * 16, y * 16)
+}
+
+test "a double click removes one server and does nothing else" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let hits: u64 = 0
+        for part in 0..12u64 {
+            let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+            defer r.close()
+            r.set_fonts(fonts("share/clot"))
+            r.set_quit_policy(.Explicit)
+            r.set_idle_wait_ms(0)
+            let s = place_scene("serversremove", .En)
+            poke(mut r, mut s, 0, 0, 0)
+            places_sent(mut s)
+            let b = rect_in(mut r, s.page_id().child("clip").child("all").child("body").child("list").child("r1").child("in").child("do").child("yes"))
+            let (x, y) = ((b.x + b.w * (part.to_f32() + 0.5) / 12.0).to_i32(), (b.y + b.h / 2.0).to_i32())
+            click(mut r, mut s, x, y)
+            if places_sent(mut s) != "save:a:Kawiarnia,A server of a very long name that goes on and on past the end of its row,Minecraft Server" { continue }
+            hits += 1
+            click(mut r, mut s, x, y)
+            assert places_sent(mut s) == "" && s.places.form is .None && s.places.sure is .Nothing && s.want_play is .None
+        }
+        assert hits > 5
+    }
+}
+
+test "the keyboard goes along with a moved server and stays where one was removed" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = place_scene("servers", .En)
+        for _i in 0..2u64 { poke(mut r, mut s, 0, 0, 0) }
+        let list = s.page_id().child("clip").child("all").child("body").child("list")
+        let down = list.child("r0").child("in").child("do").child("down")
+        for _i in 0..60u64 { if s.focus != down { poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0) } }
+        assert s.focus == down
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        // The loop of the window ticks before each frame.
+        s.tick(2, 1000000000)
+        r.invalidate(ui.app.MAIN)
+        poke(mut r, mut s, 0, 0, 0)
+        assert s.focus == list.child("r1").child("in").child("do").child("down")
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.places.sure is .Remove { .. }
+        s.update(.Places(.Remove))
+        s.tick(3, 1000000000)
+        r.invalidate(ui.app.MAIN)
+        poke(mut r, mut s, 0, 0, 0)
+        assert s.places.servers.len() == 3 && s.focus == list.child("r1").child("in").child("do").child("drop")
+    }
+}

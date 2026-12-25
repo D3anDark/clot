@@ -1,0 +1,84 @@
+namespace clot.mrpack
+
+/// `path=sum`, `path=sum@project`, with `-` in front of a path that is switched off, split by spaces.
+priv fn table_of(s: str) -> Vec<(str, bool, str, str)> {
+    let out: Vec<(str, bool, str, str)> = []
+    for one in s.split(" ") {
+        if one.is_empty() { continue }
+        let off = one.starts_with("-")
+        let half = one[if off { 1 } else { 0 }..].clone().split("=")
+        let tail = half[1].split("@")
+        out.push((half[0].clone(), off, tail[0].clone(), if tail.len() > 1 { tail[1].clone() } else { "" }))
+    }
+    out
+}
+
+/// What an update does, as `from>path=sum` for every step and `!path` for what is kept.
+priv fn moved(old: str, disk: str, next: str) -> str needs { std.sys.Random } fails { clot.Fault } {
+    let m = moves(
+        table_of(old).map(|t| Was { path: t.0.clone(), sha512: t.2.clone(), project: t.3.clone() }),
+        table_of(disk).map(|t| There { path: t.0.clone(), off: t.1, sha512: if t.2 == "?" { "" } else { t.2.clone() }, project: t.3.clone() }),
+        table_of(next).map(|t| Next { path: t.0.clone(), sha512: t.2.clone(), off: t.1, project: t.3.clone() }),
+    )?
+    let out = m.steps.map(|s| "${s.from}>${if s.off { "-" } else { "" }}${s.path}${if s.path.is_empty() { "" } else { "=" }}${s.sha512}")
+    for k in m.kept { out.push("!$k") }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "an update keeps what the player did, the whole table" {
+    provide { std.sys.Random.Live } {
+        // (before, on the disk, new, what happens)
+        let rows: Vec<(str, str, str, str)> = [
+            // Nothing changed, by nobody.
+            ("a=1", "a=1", "a=1", "")
+            ("a=1", "a=1", "a=2", "a>a=2")
+            ("a=1", "a=1", "", "a>")
+            ("", "", "a=1", ">a=1")
+            // Changed by the player.
+            ("a=1", "a=9", "a=1", "")
+            ("a=1", "a=9", "a=2", "!a")
+            ("a=1", "a=9", "", "!a")
+            ("a=1", "a=2", "a=2", "")
+            // Deleted by the player.
+            ("a=1", "", "a=1", "")
+            ("a=1", "", "a=2", ">a=2")
+            ("a=1", "", "", "")
+            // In the way, and there already.
+            ("", "a=9", "a=1", "!a")
+            ("", "a=1", "a=1", "")
+            ("a=1", "a=?", "a=2", "!a")
+            ("a=1", "a=?", "", "!a")
+            // Added by the player.
+            ("a=1", "a=1 mods/own.jar=7@Q", "a=1", "")
+            ("", "mods/own.jar=7@P", "mods/p.jar=1@P", "!mods/own.jar")
+            // A new file name of one project, on and off.
+            ("mods/p1.jar=1@P", "mods/p1.jar=1@P", "mods/p2.jar=2@P", "mods/p1.jar>mods/p2.jar=2")
+            ("mods/p1.jar=1@P", "-mods/p1.jar=1@P", "mods/p2.jar=2@P", "mods/p1.jar>-mods/p2.jar=2")
+            ("mods/p1.jar=1", "-mods/p1.jar=1", "mods/p1.jar=2", "mods/p1.jar>-mods/p1.jar=2")
+            ("mods/p1.jar=1@P", "mods/p1.jar=1@P", "mods/p2.jar=1@P", "mods/p1.jar>mods/p2.jar=1")
+            ("mods/p1.jar=1@P", "mods/p1.jar=9", "mods/p2.jar=2@P", "!mods/p1.jar")
+            ("mods/p1.jar=1@P", "", "mods/p2.jar=2@P", ">mods/p2.jar=2")
+            // Another version of the project, chosen by the player.
+            ("mods/p1.jar=1@P", "mods/p3.jar=3@P", "mods/p2.jar=2@P", "!mods/p3.jar")
+            ("mods/p1.jar=1@P", "mods/p3.jar=3@P", "mods/p1.jar=1@P", "")
+            ("mods/p1.jar=1@P", "mods/p3.jar=3@P", "mods/p1.jar=2@P", "!mods/p3.jar")
+            ("mods/p1.jar=1@P", "mods/p3.jar=3@P", "", "")
+            ("mods/p1.jar=1@P", "mods/p2.jar=2@P", "mods/p2.jar=2@P", "")
+            // One project as a mod and as a resource pack.
+            ("mods/p.jar=1@P", "mods/p.jar=1@P", "resourcepacks/p.zip=2@P", ">resourcepacks/p.zip=2 mods/p.jar>")
+            // Optional in the new version.
+            ("", "", "-mods/o.jar=1@O", ">-mods/o.jar=1")
+            // Two files swap names, and one waits for the place of another.
+            ("mods/a.jar=1@A mods/b.jar=2@B", "mods/a.jar=1@A mods/b.jar=2@B", "mods/a.jar=2@B mods/b.jar=1@A", "mods/a.jar>mods/a.jar=2 mods/b.jar>mods/b.jar=1")
+            ("mods/a.jar=1@A mods/b.jar=2@B", "mods/a.jar=1@A mods/b.jar=2@B", "mods/b.jar=3@A", "mods/a.jar> mods/b.jar>mods/b.jar=3")
+            ("mods/a.jar=1@A mods/b.jar=2@B", "mods/a.jar=1@A mods/b.jar=2@B mods/c.jar=9", "mods/b.jar=4@B mods/c.jar=3@A", "!mods/c.jar mods/b.jar>mods/b.jar=4")
+            // Without a baseline every file that differs is the player's.
+            ("", "a=9 b=2", "a=1 b=2 c=3", "!a >c=3")
+        ]
+        for (old, disk, next, want) in rows {
+            let got = moved(old, disk, next)?
+            std.r#test.assert_msg(got == want, "[$old] [$disk] [$next]: $got")
+        }
+    }
+}

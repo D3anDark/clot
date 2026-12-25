@@ -1,0 +1,150 @@
+namespace clot.net
+
+/// One question to a server. `body` makes it a POST of JSON.
+@derive(Eq)
+pub struct Ask {
+    pub url: str
+    pub body: Option<str> = .None
+    /// The player's key for the API of CurseForge.
+    pub key: str = ""
+    pub max: u64
+    /// For `call` only: the path of a modpack, which makes it a POST of that file as it is.
+    pub pack: str = ""
+    /// For `call` only: the secret that allows a DELETE, which this makes it.
+    pub bearer: str = ""
+    /// Any server with a public name may answer, not only those of the list.
+    pub any: bool = false
+}
+
+/// The answer of one hop, redirects included.
+@derive(Eq)
+pub struct Answer {
+    pub status: u16
+    pub location: Option<str> = .None
+    pub pause_ms: u64 = 0
+    pub body: Vec<u8> = []
+}
+
+/// Requests whose answer nothing else confirms: metadata, APIs, codes and updates.
+pub shareable service Web {
+    fn ask(q: Ask, job: clot.Job) -> Answer fails { Miss }
+}
+
+/// Follows redirects by hand, because every hop must stay on HTTPS and on the list.
+priv fn ask(q: Ask, job: clot.Job) -> Vec<u8> needs { Web } fails { Miss } {
+    let url = q.url.clone()
+    for _ in 0..REDIRECTS + 1 {
+        alive(job) catch { f => fail Miss { fault: f, again: false } }
+        let at = if q.any { public(url)? } else { allowed(url)? }
+        if !q.key.is_empty() && at.host != "api.curseforge.com" { fail miss(.Refused, "a key for another server: $url", false) }
+        let a = Web.ask(Ask { url: url.clone(), ..q.clone() }, job)?
+        match a.status {
+            200 => return a.body
+            301 | 302 | 303 | 307 | 308 => {
+                // The body may hold a token, and it was meant for the first address. So was the key.
+                if q.body is .Some(_) || !q.key.is_empty() { fail miss(.Refused, "redirect of a request with a body or a key: $url", false) }
+                url = next_hop(at, a.location, url)?
+            }
+            s => fail turned_down(s, url, a.pause_ms)
+        }
+    }
+    fail miss(.Refused, "too many redirects: ${q.url}", false)
+}
+
+/// The system's `curl`, whose TLS has been audited. The whole request goes through its input, so
+/// neither a token nor an address shows up in the process list.
+pub layer Curl: Web needs { std.sys.Process } {
+    fn ask(q: Ask, job: clot.Job) -> Answer fails { Miss } {
+        // `-q` has to come first: it keeps the player's own ~/.curlrc out.
+        let cmd = std.sys.Command { args: ["-q", "--config", "-"], ..std.sys.command("curl") }
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group: true, stderr: .Null, ..std.sys.SpawnOptions.piped() }) catch {
+            e => fail miss(.Refused, if e.kind is .NotFound { "curl is not installed" } else { "curl does not start" }, false)
+        }
+        // When it quit early, its exit code says why.
+        c.write_all(request(q.clone())) ?? ()
+        c.close_stdin()
+        let raw = std.bytes.Bytes.new()
+        let bad: Option<Miss> = .None
+        while bad is .None {
+            try {
+                alive(job)?
+                if c.read_stdout_within(mut raw, 100_000_000)? == 0 { break }
+                if raw.len() > q.max + HEAD_MAX { bad = .Some(miss(.Refused, "over ${q.max} bytes: ${q.url}", false)) }
+            } catch {
+                clot.Fault { kind, detail } => { bad = .Some(miss(kind, detail, false)) }
+                std.sys.IoError { kind, .. } => if kind != .TimedOut { bad = .Some(miss(.Offline, "curl: ${q.url}", true)) }
+            }
+        }
+        if bad is .Some(m) {
+            std.sys.IoChild.abort(move c)
+            fail m
+        }
+        let end = std.sys.IoChild.wait(move c) catch { _ => fail miss(.Offline, "curl: ${q.url}", true) }
+        let code = match end {
+            .Code { code } => code.to_i64()
+            .Signal { .. } | .Unknown => -1
+        }
+        if code != 0 { fail gave_up(code, q.url) }
+        answer(raw, q)?
+    }
+}
+
+priv const HEAD_MAX: u64 = 262_144
+
+priv fn request(move q: Ask) -> str {
+    let out = ""
+    let proto = if q.url.starts_with("http://127.0.0.1") { "=http" } else { "=https" }
+    for (key, value) in [("url", q.url), ("proto", proto), ("user-agent", "clot/0.1"), ("connect-timeout", "10"), ("max-time", "60"), ("speed-limit", "1"), ("speed-time", "20")] {
+        out.push("$key = ${quoted(value)}\n")
+    }
+    out.push("silent\ninclude\ncompressed\ngloboff\nsuppress-connect-headers\n")
+    if q.body is .Some(b) { out.push("header = \"Content-Type: application/json\"\ndata-raw = ${quoted(b)}\n") }
+    if !q.key.is_empty() { out.push("header = ${quoted("x-api-key: ${q.key}")}\n") }
+    if !q.pack.is_empty() { out.push("header = \"Content-Type: application/x-modrinth-modpack+zip\"\ndata-binary = ${quoted("@${q.pack}")}\n") }
+    if !q.bearer.is_empty() { out.push("request = \"DELETE\"\nheader = ${quoted("Authorization: Bearer ${q.bearer}")}\n") }
+    out
+}
+
+/// A value of curl's configuration. Only these escapes exist there.
+priv fn quoted(s: str) -> str {
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\""
+}
+
+/// The exit codes are listed in curl(1).
+priv fn gave_up(code: i64, url: str) -> Miss {
+    let why = "curl $code: $url"
+    match code {
+        51 | 60 | 77 | 80 | 83 | 90 | 91 => miss(.BadData, why, false)
+        -1 | 5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92 | 95 | 96 => miss(.Offline, why, true)
+        _ => miss(.Refused, why, false)
+    }
+}
+
+/// Splits what `--include` printed. Blocks with a 1xx status come before the real one.
+priv fn answer(raw: [u8], q: Ask) -> Answer fails { Miss } {
+    let from = 0u64
+    loop {
+        let end = from
+        while end + 4 <= raw.len() && !(raw[end] == '\r' && raw[end + 1] == '\n' && raw[end + 2] == '\r' && raw[end + 3] == '\n') { end += 1 }
+        if end + 4 > raw.len() || end - from > HEAD_MAX { fail miss(.BadData, "no headers: ${q.url}", true) }
+        let lines = (std.text.from_utf8_slice(raw[from..end]) catch { _ => fail miss(.BadData, "headers are not text: ${q.url}", true) }).split("\r\n")
+        from = end + 4
+        let words = lines[0].split(" ")
+        let status = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+        if status < 100 || status > 599 { fail miss(.BadData, "no status: ${q.url}", true) }
+        if status < 200 { continue }
+        if raw.len() - from > q.max { fail miss(.Refused, "over ${q.max} bytes: ${q.url}", false) }
+        let a = Answer { status: status.to_u16() }
+        for l in lines {
+            let at = l.find(":") catch { std.NotFound => continue }
+            let value = l[at + 1..l.len()].trim()
+            match l[0..at].lower() {
+                "location" => { a.location = .Some(value.clone()) }
+                "retry-after" => { a.pause_ms = std.num.min<u64>(std.num.parse_u64(value) ?? 0, MAX_PAUSE_MS / 1000) * 1000 }
+                _ => ()
+            }
+        }
+        a.body = raw[from..raw.len()].to_vec()
+        return a
+    }
+}

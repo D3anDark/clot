@@ -1,0 +1,30 @@
+namespace clot.mrpack
+
+test "a dead server costs its files, a dead network the install, a damaged kept file nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let t = std.r#test.TempDir.with_prefix("clot-loose")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let sum = std.enc.hex_str(std.crypto.sha512(std.bytes.of_str("A")))
+        let kept = "${dirs.data}/${clot.content.kept(sum)}"
+        std.sys.Fs.make_dir_all(std.path.parent(kept)?)?
+        std.sys.write_text(kept, "damaged")?
+        http.ClientStubCtrl.on_get("/a.jar", 200, "A")
+        http.ClientStubCtrl.on_get("/dead.jar", 503, "")
+        let wants = [Want { path: "mods/$n.jar", sha512: "", size: 0, off: false, urls: ["https://some.example.org/$n.jar"] } for n in ["a", "dead"]]
+        let list = [Loose { sum: .None, any: true, by_hand: clot.Manual { name: "$n.jar", sha1: "", page: "", folder: "mods" } } for n in ["a", "dead"]]
+        for (stage, status, want) in [("s1", 404u16, "1 1"), ("s2", 503u16, "FaultKind.Offline")] {
+            http.ClientStubCtrl.on_get("/", status, "")
+            let files = wants.clone()
+            let manual: Vec<clot.Manual> = []
+            let said = try { loose(dirs, stage, mut files, list, mut manual, job)?; "${files.len()} ${manual.len()}" } catch { f => "${f.kind}" }
+            std.r#test.assert_msg(said == want, "$stage: $said")
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/a.jar", 200, "A")
+            http.ClientStubCtrl.on_get("/dead.jar", 503, "")
+        }
+        assert std.sys.Fs.read_text(kept)? == "A"
+    }
+}

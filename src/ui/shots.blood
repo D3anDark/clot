@@ -1,0 +1,346 @@
+namespace clot.screens
+
+// The Screenshots tab: a grid of small pictures, or the one that was opened.
+
+struct Shots {
+    /// The instance the rest is about.
+    of: str = ""
+    state: Ready = .Loading
+    /// Newest first.
+    list: Vec<clot.Shot> = []
+    /// Why there is no list.
+    fault: Option<clot.Fault> = .None
+    /// The file shown large, "" for the grid, and its place in the list.
+    open: str = ""
+    at: u64 = 0
+    /// A list is on its way.
+    asked: bool = false
+    /// The file on its way to the trash.
+    dropping: str = ""
+    /// Until then a press on the buttons of the open picture may be the second one of a double click.
+    calm: u64 = 0
+}
+
+enum ShotsMsg {
+    /// Asks again for a list that could not be read.
+    Reread
+    Open(str)
+    Close
+    /// To an older picture, or a newer one below zero.
+    Step(i64)
+    /// Shows the open picture in the viewer of the desktop, or with false the directory.
+    View(bool)
+    Drop
+}
+
+/// Longer side of a small picture in pixels. It is the same at every width of the window and every scale,
+/// so nothing is read again when they change, and a full window of them fits ICON_BYTES_HELD.
+const THUMB: f32 = 256.0
+/// The large picture is asked for in these steps, so a resize does not read it at every pixel.
+const LARGE_STEP: f32 = 512.0
+const LARGE_MOST: f32 = 2048.0
+/// The second press of a double click comes sooner than this.
+const DOUBLE_MS: u64 = 500
+
+/// The tab opened, or shows another instance.
+fn State.shots_enter(mut s: State) {
+    if s.shots.of != s.selected { s.shots = Shots { of: s.selected.clone() } }
+    s.shots.open = ""
+    s.page = 0.0
+    // What could not be shown may be whole by now.
+    s.icons.retain(|c| !(c.state == .Failed && c.of is .Shot { .. }))
+    s.ask_shots()
+}
+
+fn State.ask_shots(mut s: State) {
+    if s.shots.list.is_empty() { s.shots.state = .Loading }
+    s.shots.asked = true
+    s.ask(.Shots(s.shots.of.clone()))
+}
+
+fn State.shots_did(mut s: State, move a: clot.Answer) {
+    let .Shots { id, list } = move a else { return }
+    if id != s.shots.of { return }
+    s.shots.state = .Ready
+    s.shots.fault = .None
+    // A list asked for before the trash still has the picture; the one after it follows.
+    let early = s.shots.asked && list.any(|x| x.file == s.shots.dropping)
+    s.shots.asked = false
+    if !early { s.shots.dropping = "" }
+    s.shots.list = list
+    if s.shots.open.is_empty() { return }
+    // The next picture takes the place of one that is gone.
+    let at = s.shots.list.find_index(|x| x.file == s.shots.open) ?? s.shots.at
+    if s.shots.list.is_empty() { s.shots.open = "" } else { s.show_shot(std.num.min(at, s.shots.list.len() - 1)) }
+}
+
+/// Ends the waiting for `what`. `f` is why it failed, none when it was never sent. True when the page itself tells it.
+fn State.shots_undid(mut s: State, what: clot.Errand, f: Option<clot.Fault>) -> bool {
+    match what {
+        .Shots(id) => {
+            // Nobody looks at that instance now.
+            if id != s.shots.of { return true }
+            s.shots.asked = false
+            if s.shots.state == .Ready { return false }
+            s.shots.state = .Failed
+            s.shots.fault = f.clone()
+            f is .Some(_)
+        }
+        .DropShot { id, .. } => {
+            if id == s.shots.of {
+                s.shots.dropping = ""
+                // It may have failed after the picture was gone.
+                if f is .Some(_) { s.ask_shots() }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+fn State.shots_wait(s: State) -> bool { s.shots.asked || !s.shots.dropping.is_empty() }
+
+/// The clock of a press is that of the turn before it, so the pause starts with the next turn.
+fn State.shots_tick(mut s: State) { if s.shots.calm == NEVER { s.shots.calm = s.now_ms + DOUBLE_MS } }
+
+fn State.shots_act(mut s: State, move m: ShotsMsg) {
+    match m {
+        .Reread => s.ask_shots()
+        .Open(file) => {
+            if s.shots.list.find_index(|x| x.file == file) is .Some(i) {
+                s.show_shot(i)
+                // The buttons come up where the pictures were.
+                s.shots.calm = NEVER
+                if !s.focus.is_none() { s.hop = s.page_id().child("top").child("all") }
+            }
+        }
+        .Close => s.shots_close()
+        .Step(by) => {
+            if s.shots.open.is_empty() || s.shots.list.is_empty() { return }
+            let last = s.shots.list.len() - 1
+            s.show_shot(moved(s.shots.at, by, last))
+            // The button that led here cannot be pressed at the end, and the focus would be lost with it.
+            let top = s.page_id().child("top")
+            if s.shots.at == 0 && s.focus == top.child("newer") { s.hop = top.child(if last > 0 { "older" } else { "all" }) }
+            if s.shots.at == last && s.focus == top.child("older") { s.hop = top.child(if last > 0 { "newer" } else { "all" }) }
+        }
+        .View(file) => {
+            if s.now_ms < s.shots.calm { return }
+            s.shots.calm = NEVER
+            s.ask(.OpenShot { id: s.shots.of.clone(), file: if file { s.shots.open.clone() } else { "" } })
+        }
+        .Drop => {
+            if s.shots.open.is_empty() || !s.shots.dropping.is_empty() || s.now_ms < s.shots.calm { return }
+            // The answer may come between two presses, and the next picture must stay.
+            s.shots.calm = NEVER
+            s.shots.dropping = s.shots.open.clone()
+            s.ask(.DropShot { id: s.shots.of.clone(), file: s.shots.open.clone() })
+        }
+    }
+}
+
+priv fn State.show_shot(mut s: State, at: u64) {
+    s.shots.at = at
+    s.shots.open = s.shots.list[at].file.clone()
+}
+
+/// The large picture is on the screen.
+fn State.shot_open(s: State) -> bool { s.screen == .Instance && s.tab == .Shots && !s.shots.open.is_empty() }
+
+/// Back to the grid, scrolled to the picture that was open.
+fn State.shots_close(mut s: State) {
+    let g = s.shots_grid()
+    let row = s.shots.at / g.cols
+    let y = 8.0 + row.to_f32() * g.row
+    s.page = std.num.max(std.num.clamp(s.page, y + g.row - g.view, y - 8.0), 0.0)
+    if !s.focus.is_none() { s.hop = s.page_id().child("clip").child("all").child("body").child("r$row").child("s-${s.shots.open}") }
+    s.shots.open = ""
+}
+
+// Places. The state asks for the pictures that the drawing shows, so both count with these.
+
+/// The page of the tab without its own edges.
+priv fn State.shots_room(s: State) -> Size {
+    let d = s.dug(s.body_h())
+    Size { w: d.w - 40.0, h: d.h - UNDER_TABS }
+}
+
+/// `w` and `h` are of the place for a picture in a tile, `row` is a line of tiles with the gap under it,
+/// `view` what the scrolled part shows.
+@derive(Copy) struct Grid { cols: u64, w: f32, h: f32, row: f32, view: f32 }
+
+const SHOT_GAP: f32 = 12.0
+const SHOT_HEAD: f32 = 44.0
+/// The words and buttons beside a large picture. Below it they would take a third of its height in a small window.
+const SHOT_SIDE: f32 = 220.0
+const SHOT_SIDE_H: f32 = 170.0
+/// The tile around its picture.
+const TILE_SIDE: f32 = 8.0
+const TILE_FOOT: f32 = 30.0
+
+fn State.shots_grid(s: State) -> Grid {
+    let room = s.shots_room()
+    let w = room.w - PAGE_BAR
+    let cols = std.num.clamp(((w + SHOT_GAP) / 222.0).to_u64(), 1, 8)
+    let one = ((w + SHOT_GAP) / cols.to_f32() - SHOT_GAP).to_u64().to_f32() - 2.0 * TILE_SIDE
+    let h = (one * 9.0 / 16.0).to_u64().to_f32()
+    Grid { cols, w: one, h, row: h + TILE_SIDE + TILE_FOOT + SHOT_GAP, view: std.num.max(room.h - SHOT_HEAD, 0.0) }
+}
+
+/// The place for the large picture.
+fn State.large(s: State) -> Size {
+    let room = s.shots_room()
+    Size { w: room.w - PAGE_BAR - SHOT_SIDE - SHOT_GAP, h: std.num.max(room.h - SHOT_HEAD - 8.0, 0.0) }
+}
+
+/// Longer side of the large picture in points. A wide screen fits best; other shapes get a little less.
+priv fn State.large_edge(s: State) -> f32 {
+    let at = s.large()
+    let px = std.num.min(at.w, at.h * 16.0 / 9.0) * s.scale
+    std.num.min(((px / LARGE_STEP).to_u64() + 1).to_f32() * LARGE_STEP, LARGE_MOST) / s.scale
+}
+
+/// The pictures that show, from top to bottom, and their longer side in points.
+fn State.shots_pictures(s: State) -> (Vec<clot.Picture>, f32) {
+    if s.shot_open() {
+        let edge = s.large_edge()
+        let one = s.shot(s.shots.open)
+        // One at a time: held down, an arrow passes pictures faster than they are read.
+        let busy = s.icons.any(|c| c.state == .Asked && c.edge > THUMB.to_u64() && c.of != one)
+        return (if busy { [] } else { [one] }, edge)
+    }
+    let g = s.shots_grid()
+    let first = (std.num.max(s.page - 8.0, 0.0) / g.row).to_u64()
+    let end = (std.num.max(s.page + g.view - 8.0, 0.0) / g.row).to_u64() + 1
+    let out = [s.shot(x.file) for x in s.shots.list.slice(std.num.min(first * g.cols, s.shots.list.len()), std.num.min(end * g.cols, s.shots.list.len()))]
+    (out, THUMB / s.scale)
+}
+
+fn State.shot(s: State, file: str) -> clot.Picture { .Shot { id: s.shots.of.clone(), file: file.clone() } }
+
+// Drawing.
+
+/// Megabytes as players know them from their files.
+fn weight(lang: clot.Lang, size: u64) -> str {
+    if size < 1000000 { return "${std.num.max(size / 1000, 1)} kB" }
+    "${size / 1000000}${if lang == .En { "." } else { "," }}${size / 100000 % 10} MB"
+}
+
+priv fn taken(s: State, x: clot.Shot) -> str { if x.taken_ms == 0 { both(s.lang, "date unknown", "data nieznana") } else { ago(s.lang, x.taken_ms, s.unix_ms) } }
+
+fn shots_page(s: State, p: Paint, _i: clot.Instance, w: f32, h: f32, mut v: ui.View<Msg>) {
+    if s.shot_open() { return shot_large(s, p, s.shots.list[s.shots.at], w, h, mut v) }
+    let count = s.shots.list.len()
+    if count == 0 { return shots_none(s, p, w, mut v) }
+    let g = s.shots_grid()
+    v.row("head", ui.Box { h: .Fixed(SHOT_HEAD), pad: pads(0.0, 8.0, PAGE_BAR, 0.0) }) { mut v =>
+        v.col("count", ui.Box { w: .Hug, h: .Fixed(36.0), justify: .Center }) { mut v =>
+            text(mut v, "t", if s.lang == .En { english(count, "screenshot") } else { plural(count, "zrzut ekranu", "zrzuty ekranu", "zrzutów ekranu") }, 15.0, p.ink)
+        }
+        v.space()
+        button(mut v, p, "folder", both(s.lang, "Show the folder", "Pokaż folder"), 36.0, .Raised, .Shots(.View(false)))
+    }
+    page_box(s, p, g.view, mut v) { mut v => shot_rows(s, p, g, mut v) }
+}
+
+priv fn shot_rows(s: State, p: Paint, g: Grid, mut v: ui.View<Msg>) {
+    let count = s.shots.list.len()
+    let rows = (count + g.cols - 1) / g.cols
+    let at = near(s, 8.0, rows, g.row)
+    room(mut v, "before", at.0, g.row)
+    for r in at.0..at.1 {
+        v.row("r$r", ui.Box { h: .Fixed(g.row), gap: SHOT_GAP }) { mut v =>
+            for i in r * g.cols..std.num.min((r + 1) * g.cols, count) { shot_tile(s, p, s.shots.list[i], g, mut v) }
+        }
+    }
+    room(mut v, "after", rows - at.1, g.row)
+}
+
+priv fn shot_tile(s: State, p: Paint, x: clot.Shot, g: Grid, mut v: ui.View<Msg>) {
+    let key = "s-${x.file}"
+    let id = v.scope_id().child(key)
+    let st = block(mut v, p, id, p.up, p.hi)
+    v.col(key, ui.Box { style: st, w: .Fixed(g.w + 2.0 * TILE_SIDE), h: .Fixed(g.row - SHOT_GAP), gap: 3.0, pad: pads(TILE_SIDE, TILE_SIDE, TILE_SIDE, 0.0) }) { mut v =>
+        v.on_click(.Shots(.Open(x.file.clone())))
+        let when = taken(s, x)
+        v.describe(0, "${x.file}, $when")
+        shot_image(s, p, x.file, THUMB / s.scale, g.w, g.h, mut v)
+        v.row("under", ui.Box { h: .Fixed(20.0), pad: pads(4.0, 0.0, 4.0, 0.0) }) { mut v => name_box(mut v, "when", when, ONEST, 14.0, g.w - 8.0, 20.0, p.ink) }
+    }
+    ring(mut v)
+}
+
+/// A picture whole in its place, or the name of a file that is none. A small one stands in for a
+/// large one on its way.
+priv fn shot_image(s: State, p: Paint, file: str, points: f32, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let of = s.shot(file)
+    let slot = plain(mut v, p.panel)
+    v.col("picture", ui.Box { style: slot, w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+        for side in [points, THUMB / s.scale] {
+            let image = s.icon(of, side)
+            if image.is_none() { continue }
+            if s.icons.find_index(|c| c.image == image) is .Some(i) {
+                let c = s.icons[i]
+                let by = std.num.min(w / c.w.to_f32(), h / c.h.to_f32())
+                v.image("i", ui.Size { w: c.w.to_f32() * by, h: c.h.to_f32() * by }, image)
+            }
+            return
+        }
+        if s.icons.any(|c| c.state == .Failed && c.of == of) { name_box(mut v, "file", file, ONEST, 14.0, std.num.min(v.measure_text(file, ui.Font.sized(14.0, ONEST)) + 2.0, w - 16.0), 20.0, p.ink) }
+    }
+}
+
+/// What the tab says without pictures.
+priv fn shots_none(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    if s.shots.state == .Failed {
+        let detail = if s.shots.fault is .Some(f) { f.detail.clone() } else { "" }
+        return mishap(mut v, p, both(s.lang, "The screenshots could not be read.", "Nie udało się odczytać zrzutów ekranu."), detail, w, .Some((word(s.lang, .Retry), .Shots(.Reread))))
+    }
+    if s.shots.state == .Loading { return para(mut v, "wait", both(s.lang, "Reading the screenshots…", "Odczytuję zrzuty ekranu…"), 15.0, p.dim, w) }
+    v.col("none", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        para(mut v, "t", both(s.lang, "No screenshots yet", "Nie ma jeszcze zrzutów ekranu"), 15.0, p.ink, w)
+        para(mut v, "how", both(s.lang, "Press F2 in the game to take one.", "Zrobisz go w grze klawiszem F2."), 15.0, p.dim, w)
+    }
+}
+
+
+/// One picture as large as fits, with what can be done with it. It takes the place and the key of the
+/// grid, so `page_id` finds it.
+priv fn shot_large(s: State, p: Paint, x: clot.Shot, w: f32, h: f32, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Shots(.Step(-1)))
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Shots(.Step(1)))
+    let count = s.shots.list.len()
+    v.col("view", ui.Box { w: .Fixed(w - PAGE_BAR), h: .Fixed(h) }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(SHOT_HEAD + 8.0), gap: 8.0, pad: pads(0.0, 8.0, 0.0, 0.0) }) { mut v =>
+            button(mut v, p, "all", both(s.lang, "All screenshots", "Wszystkie zrzuty"), 36.0, .Raised, .Shots(.Close))
+            v.space()
+            v.col("count", ui.Box { w: .Hug, h: .Fixed(36.0), justify: .Center, pad: pads(0.0, 0.0, 8.0, 0.0) }) { mut v => text(mut v, "t", files(s.lang, s.shots.at + 1, count), 15.0, p.ink) }
+            sign(mut v, p, "newer", both(s.lang, "Newer screenshot", "Nowszy zrzut"), 36.0, if s.shots.at == 0 { .Off } else { .Raised }, .Back, .Shots(.Step(-1)))
+            sign(mut v, p, "older", both(s.lang, "Older screenshot", "Starszy zrzut"), 36.0, if s.shots.at + 1 == count { .Off } else { .Raised }, .Next, .Shots(.Step(1)))
+        }
+        let at = s.large()
+        v.row("under", ui.Box { h: .Fixed(at.h), gap: SHOT_GAP }) { mut v =>
+            shot_image(s, p, x.file, s.large_edge(), at.w, at.h, mut v)
+            shot_side(s, p, x, at.h, mut v)
+        }
+    }
+}
+
+/// With an error and a task on the screen of a small window only the buttons fit, and smaller.
+priv fn shot_side(s: State, p: Paint, x: clot.Shot, room: f32, mut v: ui.View<Msg>) {
+    let low = room < SHOT_SIDE_H
+    let h: f32 = if low { 28.0 } else { 36.0 }
+    v.col("side", ui.Box { w: .Fixed(SHOT_SIDE), h: .Hug, gap: if low { 4.0 } else { 8.0 } }) { mut v =>
+        if !low { v.col("words", ui.Box { h: .Hug }) { mut v =>
+            // As many lines as leave room for the buttons.
+            let lines = wrap(mut v, x.file, text_face(x.file, ONEST_BOLD), 15.0, SHOT_SIDE, std.num.min(1 + ((room - SHOT_SIDE_H) / 20.0).to_u64(), 5))
+            for i in 0..lines.len() { name_box(mut v, "file$i", lines[i], ONEST_BOLD, 15.0, SHOT_SIDE, 20.0, p.ink) }
+            let what = if s.shots.dropping == x.file { word(s.lang, .Trashing) } else { "${taken(s, x)}, ${weight(s.lang, x.size)}" }
+            name_box(mut v, "about", what, ONEST, 14.0, SHOT_SIDE, 18.0, p.dim)
+        } }
+        button(mut v, p, "open", both(s.lang, "Open", "Otwórz"), h, .Raised, .Shots(.View(true)))
+        button(mut v, p, "folder", both(s.lang, "Show the folder", "Pokaż folder"), h, .Raised, .Shots(.View(false)))
+        // While this one is on its way the button stays, and with it the focus; a second press does nothing.
+        button(mut v, p, "trash", word(s.lang, .MoveToTrash), h, if s.shots.dropping.is_empty() || s.shots.dropping == x.file { .Raised } else { .Off }, .Shots(.Drop))
+    }
+}

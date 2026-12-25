@@ -1,0 +1,219 @@
+namespace clot.screens
+
+test "the new form offers packs and still fits" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in ["new", "newlong"] {
+            assert shoot_state("find$name", scene(name, .En), false, 960.0, 640.0, false)
+            assert shoot_state("find$name", scene(name, .Pl), true, 960.0, 640.0, false)
+            assert shoot_state("find$name", scene(name, .Pl), true, 1280.0, 800.0, false)
+        }
+    }
+}
+
+test "the new form fits in its fullest states" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/tmp")?
+        for name in ["bothnew", "detailnew", "newloaderfailed", "newloadernone"] { assert shoot_state("find$name", scene(name, .Pl), true, 960.0, 640.0, false) }
+    }
+}
+
+/// Results as Modrinth has them: long names, other scripts, no picture, no material.
+priv fn real_hits(from: u64, n: u64, kind: clot.Kind) -> Vec<clot.Hit> {
+    let some: [(str, str, str, u64, Option<clot.Material>); 8] = [
+        ("Sodium", "jellysquid3", "The fastest and most compatible rendering optimization mod for Minecraft. Now available for both NeoForge and Fabric!", 170330123, .Some(.Speed))
+        ("Fabric API", "modmuss50", "Lightweight and modular API providing common hooks and intercompatibility measures utilized by mods using the Fabric toolchain.", 307518343, .Some(.Library))
+        ("Terralith", "Starmute", "Explore almost 100 new biomes consisting of both realism and light fantasy, using just Vanilla blocks.", 999950, .Some(.World))
+        ("機械動力 Create 日本語 Крафт", "工房さん", "回転する機械と自動化。Крутящиеся механизмы.", 12340, .Some(.Tech))
+        ("A Very Long Name Of A Project That Explains All It Does Before You Have Opened It, Reforged and Continued", "somebody_with_a_long_name_too", "Short.", 71, .Some(.Magic))
+        ("Mod Menu", "Prospector", "Adds a mod menu to view the list of mods you have installed.", 98123456, .Some(.Interface))
+        ("Żółw", "", "", 0, .None)
+        ("Iris Shaders", "coderbot", "A modern shader pack loader for Minecraft intended to be compatible with existing OptiFine shader packs", 151000000, .Some(.Speed))
+    ]
+    let out: Vec<clot.Hit> = []
+    for i in from..from + n {
+        let one = some[i % 8]
+        out.push(clot.Hit { project: "p$i", slug: "s$i", kind, title: one.0.clone(), author: one.1.clone(), summary: one.2.clone(), icon: if i % 8 == 6 { "" } else { "https://cdn.modrinth.com/$i.png" }, downloads: one.3, material: one.4 })
+    }
+    out
+}
+
+priv fn find_scene(name: str, lang: clot.Lang, sharp: bool) -> State {
+    let s = used(lang)
+    let packs = name.starts_with("packs")
+    let id = if packs { "" } else { "a" }
+    if packs { s.update(.Finder(.Packs)) } else {
+        s.update(.Show("a"))
+        s.update(.Go(.Instance))
+        s.update(.Tab(.Mods))
+        s.apply(if name == "noloader" { .Sheet { id: "a", own: [], common: [], asks: [], parts: [clot.Part { uid: "net.minecraft", version: "26.4.1" }] } } else { parts_sheet("a", "custom.optifine") })
+        s.finder_enter("a")
+        s.finder.have = ["p1", "p4"]
+    }
+    s.tick(1, 1000000000)
+    let kind: clot.Kind = if packs { .Pack } else { .Mod }
+    let first = clot.Query { kind, text: "", instance: id.clone(), from: 0 }
+    if name == "offline" { s.apply(fault(.Do(.Search(first)), .Offline)) } else if name == "refused" {
+        s.apply(.Failed { cmd: .Do(.Search(first)), fault: clot.Fault { kind: .Offline, detail: "status 429 from https://api.modrinth.com/v2/search?query=&limit=20&offset=0&index=relevance&facets=[[%22project_type:mod%22]]" } })
+    } else if name != "wait" && name != "noloader" {
+        s.apply(.Did(.Found { query: first, hits: if name == "nothing" || name == "nowords" { [] } else { real_hits(0, if name == "one" { 1 } else { 20 }, kind) }, total: if name == "nothing" || name == "nowords" { 0 } else if name == "one" { 1 } else { 81307 } }))
+    }
+    let edge = if sharp { 80u64 } else { 40 }
+    for i in 0..5u64 {
+        let px: Vec<u8> = []
+        for y in 0..edge { for x in 0..edge { for c in [(x * 255 / edge).to_u8(), (y * 255 / edge).to_u8(), (i * 60).to_u8(), 255] { px.push(c) } } }
+        s.icons.push(Icon { of: .Icon("https://cdn.modrinth.com/$i.png"), edge, state: .Received, seen_ms: 1, w: edge, h: edge, px })
+    }
+    if name == "kept" {
+        s.update(.Finder(.Text("a text nobody will find, long enough to pass the end of its field and go on")))
+        s.tick(2000, 1000000000)
+        if s.finder.asked is .Some(q) { s.apply(fault(.Do(.Search(q.clone())), .Offline)) }
+    }
+    if name == "nowords" { s.finder.text = "zzzz" }
+    if name == "end" {
+        s.finder.hits = real_hits(0, 200, kind)
+        s.finder.next = FOUND_MOST
+        s.page_end = 100000.0
+        s.page = 200.0 * HIT_H - 300.0
+    }
+    if name == "packsbad" || name == "packsbusy" {
+        s.update(.Finder(.File("/home/player/Downloads/Better Minecraft [FABRIC] 26.4.1.mrpack")))
+        s.update(.Finder(.OpenFile))
+        s.tick(2, 1000000000)
+        if name == "packsbad" { s.apply(.Failed { cmd: .Do(.OpenPack { file: "/home/player/Downloads/Better Minecraft [FABRIC] 26.4.1.mrpack", name: "" }), fault: clot.Fault { kind: .BadData, detail: "/home/player/Downloads/Better Minecraft [FABRIC] 26.4.1.mrpack has no modrinth.index.json" } }) }
+    }
+    let shown = if name == "there" { 4u64 } else if name == "longname" { 4 } else { 0 }
+    let opened: Vec<str> = ["project", "there", "longname", "nofit", "adding", "added", "addbad", "relfail", "relwait", "packsone", "packsname"]
+    if opened.contains(name) {
+        if name == "longname" { s.finder.have = [] }
+        s.update(.Finder(.Open("p$shown")))
+        s.tick(3, 1000000000)
+        let list: Vec<clot.Release> = [clot.Release { id: "r$i", number: if i == 2 { "mc26.4.1-0.6.0-beta.2+build.very.long.number.of.a.release.that.nobody.reads-fabric" } else { "mc26.4.1-0.7.$i-fabric" }, channel: if i % 5 == 0 { "beta" } else if i == 3 { "alpha" } else { "release" }, released: "2026-07-01T10:00:00Z", games: ["26.4", "26.4.1"], loaders: ["fabric"] } for i in 0..40u64]
+        if name == "relfail" { s.apply(fault(.Do(.Releases { site: .Modrinth, project: "p$shown", kind, instance: id.clone() }), .BadData)) } else if name != "relwait" && name != "there" {
+            s.apply(.Did(.Releases { project: "p$shown", instance: id.clone(), list: if name == "nofit" { [] } else { list } }))
+        }
+        if name == "packsname" { s.update(.Finder(.Name(std.text.repeat("Zima ", 30)))) }
+        if name == "adding" || name == "added" || name == "addbad" {
+            let what: clot.Errand = .Add { id: "a", site: .Modrinth, project: "p0", version_id: "r1" }
+            s.update(.Finder(.Install))
+            s.tick(4, 1000000000)
+            if name == "adding" { s.apply(.Progress { step: .Mods, done: 2, total: 5 }) }
+            if name == "added" {
+                s.apply(.Did(.Added { id: "a", files: ["sodium-fabric-0.7.0+mc26.4.1.jar", "fabric-api-0.140.2+26.4.1.jar", "Sodium needs Reese's Options, which is not on Modrinth"] }))
+                s.apply(.Did(.Done(what.clone())))
+            }
+            if name == "addbad" { s.apply(.Failed { cmd: .Do(what.clone()), fault: clot.Fault { kind: .Refused, detail: "Sodium does not work with OptiFine, which the instance has" } }) }
+        }
+    }
+    s
+}
+
+priv fn shoot_find(names: Vec<str>) needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("build/tmp")?
+    for name in names {
+        assert shoot_state("finder$name", find_scene(name, .En, false), false, 960.0, 640.0, false)
+        assert shoot_state("finder$name", find_scene(name, .Pl, false), true, 1280.0, 800.0, false)
+        // The longest words in the smallest window.
+        assert shoot_state("finder$name", find_scene(name, .Pl, false), true, 960.0, 640.0, false)
+    }
+}
+
+test "find draws its results" { provide { ui.WindowHost, std.sys.SystemFs } { shoot_find(["list", "one", "end", "kept"])? } }
+test "find draws without results" { provide { ui.WindowHost, std.sys.SystemFs } { shoot_find(["wait", "nothing", "nowords", "offline", "refused", "noloader"])? } }
+test "find draws packs and a file" { provide { ui.WindowHost, std.sys.SystemFs } { shoot_find(["packs", "packsbad", "packsbusy", "packsone", "packsname"])? } }
+test "find draws a project" { provide { ui.WindowHost, std.sys.SystemFs } { shoot_find(["project", "longname", "nofit", "relwait", "relfail"])? } }
+test "find draws an installation" { provide { ui.WindowHost, std.sys.SystemFs } { shoot_find(["there", "adding", "added", "addbad"])? } }
+
+/// Presses Tab until the control has the keyboard.
+priv fn find_tab(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, id: ui.Id) needs { ui.WindowHost } {
+    for _i in 0..80u64 {
+        if s.focus == id { return }
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB, 0)
+    }
+    assert s.focus == id
+}
+
+test "find works from the keyboard" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = find_scene("list", .En, false)
+        s.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        let page = ui.Id.root().child("root").child("page").child("body").child("place").child("chamber").child("in")
+        // The field has the focus at once, so a letter lands in it.
+        assert s.focus == s.finder_field(page)
+        letter(mut r, mut s)
+        assert s.finder.text == "q"
+        find_tab(mut r, mut s, page.child("from").child("Resource packs"))
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.finder.kind == .Resources
+
+        let packs = find_scene("packs", .En, false)
+        packs.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
+        s = move packs
+        r.invalidate(ui.app.MAIN)
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        find_tab(mut r, mut s, page.child("file").child("row").child("path").child("in").child("f"))
+        letter(mut r, mut s)
+        assert s.finder.file == "q"
+        find_tab(mut r, mut s, page.child("file").child("row").child("open"))
+        s.update(.Finder(.Open("p0")))
+        r.invalidate(ui.app.MAIN)
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        // Enter pressed twice on a result must not install it.
+        assert s.focus == page.child("head").child("back")
+    }
+}
+
+/// Opens the state in the headless window at the smallest size.
+priv fn find_keys(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
+    s.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
+    r.invalidate(ui.app.MAIN)
+    for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+}
+
+test "find reaches its results, retries, names and versions from the keyboard" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let page = ui.Id.root().child("root").child("page").child("body").child("place").child("chamber").child("in")
+        let long = page.child("view").child("clip").child("all").child("body")
+        let s = find_scene("list", .En, false)
+        assert s.page_id() == page.child("view")
+        find_keys(mut r, mut s)
+        find_tab(mut r, mut s, page.child("from").child("Mods"))
+        find_tab(mut r, mut s, page.child("from").child("Shaders"))
+        // Tab went once around the page, so the list is at its end, and Tab enters it where it shows.
+        s.update(.Wheel(-s.page))
+        r.invalidate(ui.app.MAIN)
+        poke(mut r, mut s, 0, 0, 0)
+        assert s.page == 0.0
+        for i in 0..12u64 { find_tab(mut r, mut s, long.child("h-p$i")) }
+        assert s.page > 0.0
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.finder.open is .Some(h) && h.project == "p11"
+
+        s = find_scene("offline", .En, false)
+        find_keys(mut r, mut s)
+        find_tab(mut r, mut s, long.child("mishap").child("again"))
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.finder.why is .None
+
+        s = find_scene("packsone", .En, false)
+        find_keys(mut r, mut s)
+        find_tab(mut r, mut s, long.child("name").child("of").child("in").child("f"))
+        find_tab(mut r, mut s, long.child("do").child("install"))
+        find_tab(mut r, mut s, long.child("r-r2"))
+        poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+        assert s.finder.pick == "r2"
+        // The pressed row is gone from the list, and the keyboard must not be lost with it.
+        assert s.focus == page.child("head").child("back")
+    }
+}

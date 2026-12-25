@@ -1,0 +1,150 @@
+namespace clot.sites
+
+// The places addons and packs come from, behind one door each for the window and the command line.
+
+/// Hits of one page.
+pub const PAGE: u64 = 20
+
+priv const JSON_MAX: u64 = 32u64 << 20
+
+/// What can be looked for on a site.
+pub fn has(site: clot.Site, kind: clot.Kind) -> bool {
+    match site {
+        .None => false
+        .Modrinth | .CurseForge => true
+        .Ftb | .AtLauncher | .Technic => kind == .Pack
+    }
+}
+
+pub fn search(dirs: clot.Dirs, q: clot.Query, job: clot.Job) -> clot.modrinth.Page needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, clot.net.Web } fails { clot.Fault } {
+    if !has(q.site, q.kind) { fail refused("this site has only packs") }
+    if q.text.len() > 256 { fail refused("a search has at most 256 bytes") }
+    match q.site {
+        .None | .Modrinth => clot.modrinth.search(dirs, q, job)?
+        .CurseForge => clot.flame.search(dirs, q, clot.flame.read_key(dirs)?, job)?
+        .Ftb => ftb_search(q, job)?
+        .AtLauncher => atl_search(q, job)?
+        .Technic => technic_search(q, job)?
+    }
+}
+
+pub fn releases(dirs: clot.Dirs, site: clot.Site, project: str, kind: clot.Kind, instance: str, job: clot.Job) -> Vec<clot.Release> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, clot.net.Web } fails { clot.Fault } {
+    match site {
+        .None | .Modrinth => clot.modrinth.releases(dirs, project, kind, instance, job)?
+        .CurseForge => clot.flame.releases(dirs, project, kind, instance, clot.flame.read_key(dirs)?, job)?
+        .Ftb => ftb_releases(project, job)?
+        .AtLauncher => atl_releases(project, job)?
+        .Technic => technic_releases(project, job)?
+    }
+}
+
+pub fn add(dirs: clot.Dirs, id: str, site: clot.Site, project: str, version_id: str, job: clot.Job) -> clot.flame.Added needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    match site {
+        .None | .Modrinth => clot.flame.Added { files: clot.modrinth.add(dirs, id, project, version_id, job)?, manual: [] }
+        .CurseForge => clot.flame.add(dirs, id, project, version_id, clot.flame.read_key(dirs)?, job)?
+        .Ftb | .AtLauncher | .Technic => fail refused("this site has only packs")
+    }
+}
+
+/// Makes an instance from a pack. An empty `version_id` takes the newest.
+pub fn get_pack(dirs: clot.Dirs, site: clot.Site, project: str, version_id: str, name: str, job: clot.Job) -> clot.flame.Installed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    match site {
+        .None | .Modrinth => clot.flame.Installed { id: clot.mrpack.get_pack(dirs, project, version_id, name, job)?, manual: [] }
+        .CurseForge => clot.flame.get_pack(dirs, project, version_id, name, clot.flame.read_key(dirs)?, job)?
+        .Ftb => ftb_pack(dirs, project, version_id, name, job)?
+        .AtLauncher => atl_pack(dirs, project, version_id, name, job)?
+        .Technic => technic_pack(dirs, project, version_id, name, job)?
+    }
+}
+
+priv fn refused(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }
+
+priv fn bad(detail: str) -> clot.Fault { clot.Fault { kind: .BadData, detail: detail.clone() } }
+
+priv fn missing(detail: str) -> clot.Fault { clot.Fault { kind: .Missing, detail: detail.clone() } }
+
+priv fn text(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+priv fn count(n: std.json.DocNode, key: str) -> u64 { if n.get(key) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
+
+priv fn flag(n: std.json.DocNode, key: str) -> bool { if n.get(key) is .Some(v) { v.as_bool() ?? false } else { false } }
+
+priv fn json(raw: Vec<u8>, what: str) -> std.json.Doc fails { clot.Fault } {
+    let d = std.json.Doc.new()
+    std.json.Doc.parse_bytes_into(mut d, raw) catch { _ => fail bad("not JSON: $what") }
+    d
+}
+
+priv fn doc(url: str, job: clot.Job) -> std.json.Doc needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let d = std.json.Doc.new()
+    let raw = clot.net.get(url, JSON_MAX, job)?
+    // Not through `json`: the compiler refuses to return a document another function made.
+    std.json.Doc.parse_bytes_into(mut d, raw) catch { _ => fail bad("not JSON: $url") }
+    d
+}
+
+/// An address to open in a browser or to load a picture from, or nothing.
+priv fn link(url: str) -> str {
+    let safe = url.starts_with("https://") && url.len() <= 1000
+    for c in std.bytes.of_str(url) { if c <= ' ' || c >= 0x7f { safe = false } }
+    if safe { url.clone() } else { "" }
+}
+
+/// An address as sites write it, names of files as they are, in the form a server takes.
+priv fn clean(url: str) -> str {
+    let start = if url.starts_with("http://") { "https://${url[7..url.len()]}" } else { url.clone() }
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = start
+    for i in 0..b.len() {
+        let c = b[i]
+        let kept = c > ' ' && c < 0x7f && !std.bytes.of_str("\"<>[]\\^`{|}#%").contains(c)
+        let done = c == '%' && i + 2 < b.len() && std.enc.is_lower_hex((std.text.from_utf8_slice(b[i + 1..i + 3]) ?? "-").lower())
+        if kept || done { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_str(std.enc.hex_str([c]).upper())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn one(text: str) -> Vec<str> { if text.is_empty() { [] } else { [text.clone()] } }
+
+/// The version of a loader as Prism's metadata lists it. An empty one is the recommended one. Packs also write the
+/// version of the game before or after it.
+priv fn loader_version(dirs: clot.Dirs, loader: clot.Loader, raw: str, game: str, job: clot.Job) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web } fails { clot.Fault } {
+    let list = clot.meta.loaders(dirs, loader, game, job)?
+    let want = raw.trim()
+    let version = if want.is_empty() || want == "latest" || want == "recommended" { clot.meta.best(list) } else {
+        if want.starts_with("$game-") { want = want[game.len() + 1..want.len()].clone() }
+        if want.ends_with("-$game") { want = want[0..want.len() - game.len() - 1].clone() }
+        want.clone()
+    }
+    if version.is_empty() || !list.any({ v => v.id == version }) { fail refused("$loader ${clot.mrpack.line(version)} for Minecraft ${clot.mrpack.line(game)} is unknown") }
+    version
+}
+
+/// What a provider learned about a pack, ready to become an instance.
+priv struct Recipe { title: str, version: str, game: str, loader: Option<clot.Loader>, loader_version: str }
+
+/// Takes over what was unpacked into `folders` of `stage/zip`, the first folder wins, gets the rest and makes the
+/// instance. Files in `files` win over every folder.
+priv fn cook(dirs: clot.Dirs, short: str, r: Recipe, word: str, name: str, folders: Vec<str>, move wants: Vec<clot.mrpack.Want>, spare: Vec<clot.mrpack.Loose>, move manual: Vec<clot.Manual>, job: clot.Job) -> clot.flame.Installed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let stage = "${dirs.data}/$short"
+    let files = wants
+    if files.len() > clot.mrpack.FILES { fail refused("the pack has over ${clot.mrpack.FILES} files") }
+    let total: u64 = 0
+    for f in files {
+        if f.size > clot.mrpack.FILE_BYTES { fail refused("${f.path} is larger than ${clot.mrpack.FILE_BYTES} bytes") }
+        total += f.size
+        if total > clot.mrpack.ALL_BYTES { fail refused("the pack is larger than ${clot.mrpack.ALL_BYTES} bytes") }
+    }
+    let version = if r.loader is .Some(l) { loader_version(dirs, l, r.loader_version, r.game, job)? } else { "" }
+    let _ = clot.mrpack.overrides("$stage/zip", folders, stage, mut files, job)?
+    clot.mrpack.loose(dirs, short, mut files, spare, mut manual, job)?
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    let index = clot.mrpack.Index { name: clot.mrpack.line(r.title), version: clot.mrpack.line(r.version), game: r.game.clone(), loader: r.loader, loader_version: version, files: [], optional: [] }
+    let from = clot.Pack { name: "", version: "", project: "", version_id: "" }
+    let ix = clot.content.Index.new()
+    let id = clot.mrpack.make_from(dirs, stage, clot.mrpack.Loaded { index, files, lists: ["", "", ""] }, name, from, word, job, { _ => .Ok([]) }, { at, n, instead => try clot.content.install_in(mut ix, dirs, at, n, instead) })?
+    clot.flame.Installed { id, manual }
+}

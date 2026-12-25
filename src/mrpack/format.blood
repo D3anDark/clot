@@ -1,0 +1,214 @@
+namespace clot.mrpack
+
+/// Most files in `files` of an index. The largest packs name about 600.
+pub const FILES: u64 = 10_000
+
+priv const ADDRESSES: u64 = 16
+
+pub const FILE_BYTES: u64 = 2u64 << 30
+
+pub const ALL_BYTES: u64 = 16u64 << 30
+
+priv const PATH_BYTES: u64 = 1024
+
+/// What a file system allows less the endings Clot adds: `.disabled` and those of temporary files.
+priv const NAME_BYTES: u64 = 200
+
+/// The only servers the format allows.
+priv const HOSTS: [str; 4] = ["https://cdn.modrinth.com/", "https://github.com/", "https://raw.githubusercontent.com/", "https://gitlab.com/"]
+
+/// One file a pack puts into the game directory. `urls` is empty for one that lies in the archive itself.
+@derive(Eq, Show)
+pub struct Want {
+    /// Without `.disabled`.
+    pub path: str
+    pub sha512: str
+    pub size: u64
+    pub off: bool
+    pub urls: Vec<str>
+}
+
+/// What `modrinth.index.json` says, checked. Every path is safe to join to the game directory.
+@derive(Eq, Show)
+pub struct Index {
+    pub name: str
+    pub version: str
+    pub game: str
+    pub loader: Option<clot.Loader>
+    pub loader_version: str
+    pub files: Vec<Want>
+    pub optional: Vec<str>
+}
+
+priv fn refused(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }
+
+priv fn bad(detail: str) -> clot.Fault { clot.Fault { kind: .BadData, detail: detail.clone() } }
+
+priv fn disk(e: std.sys.IoError, path: str) -> clot.Fault { clot.Fault { kind: .Disk, detail: "${e.with_path(path).path}: ${e.kind}" } }
+
+priv fn has_control(s: str) -> bool {
+    for c: u32 in s.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { return true }
+    }
+    false
+}
+
+/// A path of a pack, safe below the game directory. Refuses what Clot and Prism keep about it.
+pub fn inside(raw: str) -> str fails { clot.Fault } {
+    let path = clot.store.safe_path(raw.replace("\\", "/"))?
+    if path.len() > PATH_BYTES || has_control(path) { fail refused("unsafe path: $raw") }
+    for part in path.split("/") {
+        if part.len() > NAME_BYTES { fail refused("a name in $path is too long") }
+        if part.eq_ignore_ascii_case(".index") { fail refused("a pack may not bring $path") }
+    }
+    for own in ["instance.cfg", "mmc-pack.json", "clot-content.json"] {
+        if path.eq_ignore_ascii_case(own) { fail refused("a pack may not bring $path") }
+    }
+    path
+}
+
+/// The kind of a file that belongs directly into `mods`, `resourcepacks` or `shaderpacks`.
+pub fn kind_of(path: str) -> Option<clot.Kind> {
+    let part = path.split("/")
+    if part.len() != 2 || part[1].starts_with(".") { return .None }
+    let low = part[1].lower()
+    let zipped = low.ends_with(".zip")
+    match part[0] {
+        "mods" => if zipped || low.ends_with(".jar") || low.ends_with(".litemod") { .Some(.Mod) } else { .None }
+        "resourcepacks" => if zipped { .Some(.Resources) } else { .None }
+        "shaderpacks" => if zipped { .Some(.Shader) } else { .None }
+        _ => .None
+    }
+}
+
+/// The path without `.disabled` and whether it had it. Elsewhere than at an addon the ending means nothing.
+priv fn switched(path: str) -> (str, bool) {
+    if path.ends_with(".disabled") {
+        let bare = path[0..path.len() - 9].clone()
+        if kind_of(bare).is_some() { return (bare, true) }
+    }
+    (path.clone(), false)
+}
+
+priv fn is_sum(s: str) -> bool { s.len() == 128 && std.enc.is_lower_hex(s) }
+
+priv fn text_in(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+/// A name for one line of a settings file.
+pub fn line(raw: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c: u32 in raw.chars() {
+        if n == 200 { break }
+        std.text.push_char(mut out, if c < 0x20 || (c >= 0x7f && c < 0xa0) { std.text.Char(32) } else { std.text.Char(c) })
+        n += 1
+    }
+    out.trim().clone()
+}
+
+/// A version becomes a part of addresses and file names.
+pub fn number_of(v: str, what: str) -> str fails { clot.Fault } {
+    if v.is_empty() || v.len() > 200 || has_control(v) || v.contains("/") || v.contains("\\") || v.contains("..") { fail bad("the pack names no usable version of $what") }
+    v.clone()
+}
+
+priv fn index_of(raw: [u8]) -> Index fails { clot.Fault } {
+    let doc = try { std.json.Doc.parse_bytes(raw)? } catch { std.json.Bad { .. } => fail bad("modrinth.index.json is not JSON") }
+    let top = doc.root()
+    if !(top.get("formatVersion") is .Some(f) && f.as_u64() is .Some(1)) { fail bad("the pack has an unknown format") }
+    if text_in(top, "game") != "minecraft" { fail bad("the pack is for another game") }
+    let out = Index { name: line(text_in(top, "name")), version: line(text_in(top, "versionId")), game: "", loader: .None, loader_version: "", files: [], optional: [] }
+
+    let .Some(needs) = top.get("dependencies") else { fail bad("the pack names no Minecraft version") }
+    let it = needs.fields()
+    while it.next(needs) is .Some(field) {
+        let key = field.key_str()
+        let loader = match key {
+            "minecraft" => { out.game = number_of(field.value.as_str() ?? "", key)?; continue }
+            "fabric-loader" => clot.Loader.Fabric
+            "quilt-loader" => clot.Loader.Quilt
+            "forge" => clot.Loader.Forge
+            "neoforge" => clot.Loader.NeoForge
+            _ => fail refused("the pack needs $key, which Clot does not know")
+        }
+        if out.loader.is_some() { fail refused("the pack needs two mod loaders") }
+        out.loader = .Some(loader)
+        out.loader_version = number_of(field.value.as_str() ?? "", key)?
+    }
+    if out.game.is_empty() { fail bad("the pack names no Minecraft version") }
+
+    let .Some(files) = top.get("files") else { fail bad("the pack has no list of files") }
+    if !files.is_array() { fail bad("the pack has no list of files") }
+    let total: u64 = 0
+    let count: u64 = 0
+    let each = files.elems()
+    while each.next(files) is .Some(f) {
+        count += 1
+        if count > FILES { fail refused("the pack has more than $FILES files") }
+        let (w, optional) = want_of(f)?
+        total += w.size
+        if total > ALL_BYTES { fail refused("the pack is larger than $ALL_BYTES bytes") }
+        let off = false
+        if f.get("env") is .Some(env) && env.is_object() && env.len() > 0 {
+            let client = text_in(env, "client")
+            // Prism takes an `env` without a client for a file of the server.
+            if client.is_empty() || client == "unsupported" { continue }
+            if client == "optional" {
+                out.optional.push(w.path.clone())
+                if !optional { continue }
+                off = true
+            }
+        }
+        w.off = w.off || off
+        out.files.push(w)
+    }
+    out
+}
+
+/// One entry of `files`, and whether it can lie there switched off.
+priv fn want_of(f: std.json.DocNode) -> (Want, bool) fails { clot.Fault } {
+    let raw = text_in(f, "path")
+    let (path, off) = switched(inside(raw)?)
+    let sha512 = if f.get("hashes") is .Some(h) { text_in(h, "sha512").lower() } else { "" }
+    if !is_sum(sha512) { fail bad("$path has no SHA-512 sum") }
+    let size: u64 = 0
+    if f.get("fileSize") is .Some(s) && s.as_u64() is .Some(n) { size = n } else { fail bad("$path has no size") }
+    if size > FILE_BYTES { fail refused("$path is larger than $FILE_BYTES bytes") }
+    let urls: Vec<str> = []
+    if f.get("downloads") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(u) {
+            if urls.len() == ADDRESSES { fail refused("$path has more than $ADDRESSES addresses") }
+            urls.push(address(path, u.as_str() ?? "")?)
+        }
+    }
+    if urls.is_empty() { fail bad("$path has no address") }
+    let addon = kind_of(path).is_some()
+    (Want { path, sha512, size, off, urls }, addon)
+}
+
+/// The slash after the host keeps out `https://github.com@elsewhere` and other ports.
+priv fn address(path: str, url: str) -> str fails { clot.Fault } {
+    let known = false
+    for h in HOSTS { if url.starts_with(h) { known = true } }
+    let clean = url.len() <= 4096
+    for c in std.bytes.of_str(url) { if c <= ' ' || c == 0x7f || c == '\\' { clean = false } }
+    if !known || !clean { fail refused("$path comes from an address packs may not use: ${url[0..url.floor_char_boundary(200)]}") }
+    url.clone()
+}
+
+/// The project a file of Modrinth's own server belongs to: `/data/<project>/versions/<version>/<file>`.
+priv fn project_in(url: str) -> str {
+    let part = url.split("/")
+    if url.starts_with("https://cdn.modrinth.com/data/") && part.len() >= 8 && part[5] == "versions" { part[4].clone() } else { "" }
+}
+
+/// Refuses two files of one name, also in different case, and a file below another file.
+priv fn no_clash(paths: Vec<str>) fails { clot.Fault } {
+    // NUL sorts first, so whatever lies under a name comes right after it.
+    let keys = paths.map(|p| p.lower().replace("/", "\0"))
+    keys.sort()
+    for i in 1..keys.len() {
+        if keys[i] == keys[i - 1] || keys[i].starts_with("${keys[i - 1]}\0") { fail refused("the pack has two files for one name: ${keys[i].replace("\0", "/")}") }
+    }
+}

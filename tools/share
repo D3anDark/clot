@@ -1,0 +1,21 @@
+#!/bin/bash
+# Puts the bundled files into a directory: tools/share [DIR]. By default share/clot beside build/,
+# where a development build looks for them.
+set -eu
+root="$(cd "$(dirname "$0")/.." && pwd)"
+dest="${1:-$root/share/clot}"
+mkdir -p "$dest/fonts"
+cp "$root"/assets/fonts/* "$dest/fonts/"
+if [ -x "$root/java/build" ]; then "$root/java/build" "$dest/NewLaunch.jar"; fi
+
+# The Forge installer needs exactly this zlib, see preload in src/launch/launch.blood.
+if [ ! -e "$dest/libz.so.1" ]; then
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    curl -fsSL --retry 3 -m 120 -o "$work/zlib.tar.gz" https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz
+    echo "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584  $work/zlib.tar.gz" | sha256sum -c -
+    tar -xzf "$work/zlib.tar.gz" -C "$work" --strip-components=1
+    (cd "$work" && clang -O2 -fPIC -shared -s -DHAVE_UNISTD_H -D_LARGEFILE64_SOURCE=1 -Wl,-soname,libz.so.1 -Wl,--version-script,zlib.map \
+        -o libz.so.1 adler32.c compress.c crc32.c deflate.c infback.c inffast.c inflate.c inftrees.c trees.c uncompr.c zutil.c gz*.c)
+    cp "$work/libz.so.1" "$dest/libz.so.1"
+fi

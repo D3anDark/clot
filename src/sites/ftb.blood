@@ -1,0 +1,145 @@
+namespace clot.sites
+
+priv const FTB: str = "https://api.feed-the-beast.com/v1/modpacks/public/modpack"
+
+priv fn ftb_id(raw: str) -> u64 fails { clot.Fault } {
+    let n = std.num.parse_u64(raw) catch { _ => 0 }
+    if n == 0 { fail refused("not a number of FTB: ${clot.mrpack.line(raw)}") }
+    n
+}
+
+priv fn ftb_doc(url: str, job: clot.Job) -> std.json.Doc needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let d = doc(url, job)?
+    // Failures come with the status of a success.
+    if text(d.root(), "status") == "error" { fail missing(url) }
+    d
+}
+
+/// The site answers a search with everything at once and refuses an empty one. Its own packs all have FTB in their name.
+priv fn ftb_search(q: clot.Query, job: clot.Job) -> clot.modrinth.Page needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let page = clot.modrinth.Page { hits: [], total: 0 }
+    if q.from > 0 { return page }
+    let term = if q.text.trim().is_empty() { "ftb" } else { q.text.trim() }
+    let d = doc("$FTB/search/50/detailed?term=${clot.modrinth.escaped(term)}", job)?
+    let .Some(list) = d.root().get("packs") else { return page }
+    let it = list.elems()
+    while page.hits.len() < 50 && it.next(list) is .Some(x) {
+        let id = count(x, "id")
+        let title = clot.mrpack.line(text(x, "name"))
+        // Others are packs of CurseForge.
+        if id == 0 || title.is_empty() || (text(x, "platform") != "modpacksch" && text(x, "platform") != "ftb" && !text(x, "platform").is_empty()) { continue }
+        let icon = ""
+        let picture = ""
+        if x.get("art") is .Some(art) {
+            let a = art.elems()
+            while a.next(art) is .Some(p) {
+                if text(p, "type") == "square" { icon = link(text(p, "url")) }
+                if text(p, "type") == "splash" { picture = link(text(p, "url")) }
+            }
+        }
+        let author = "FTB"
+        if x.get("authors") is .Some(who) {
+            let w = who.elems()
+            if w.next(who) is .Some(p) && !text(p, "name").is_empty() { author = clot.mrpack.line(text(p, "name")) }
+        }
+        page.hits.push(clot.Hit { project: "$id", slug: "$id", kind: .Pack, title, author, summary: clot.mrpack.line(text(x, "synopsis")), icon, downloads: count(x, "installs"), material: .None, picture, page: "https://www.feed-the-beast.com/modpacks/$id" })
+    }
+    page.total = page.hits.len()
+    page
+}
+
+/// The game and the loader a version is for.
+priv fn ftb_targets(n: std.json.DocNode) -> (str, str, str) {
+    let game = ""
+    let loader = ""
+    let version = ""
+    if n.get("targets") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(t) {
+            if text(t, "type") == "game" { game = text(t, "version") }
+            if text(t, "type") == "modloader" {
+                loader = text(t, "name").lower()
+                version = text(t, "version")
+            }
+        }
+    }
+    (game, loader, version)
+}
+
+priv fn ftb_releases(project: str, job: clot.Job) -> Vec<clot.Release> needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let d = ftb_doc("$FTB/${ftb_id(project)?}", job)?
+    ftb_versions(d.root())
+}
+
+priv fn ftb_versions(root: std.json.DocNode) -> Vec<clot.Release> {
+    let out: Vec<clot.Release> = []
+    let .Some(list) = root.get("versions") else { return out }
+    let it = list.elems()
+    while out.len() < 500 && it.next(list) is .Some(v) {
+        if count(v, "id") == 0 { continue }
+        let (game, loader, _) = ftb_targets(v)
+        let at = std.time.Timestamp { ns: std.num.min<u64>(count(v, "updated"), 9_000_000_000).to_i64() * 1_000_000_000 }
+        out.push(clot.Release { id: "${count(v, "id")}", number: clot.mrpack.line(text(v, "name")), channel: text(v, "type").lower(), released: std.time.format_rfc3339(at), games: one(game), loaders: one(loader) })
+    }
+    out.sort_by { a, b => b.released.cmp(a.released) }
+    out
+}
+
+/// Every file has its SHA-512 there, so nothing but the list is asked of the site first.
+priv fn ftb_pack(dirs: clot.Dirs, project: str, version_id: str, name: str, job: clot.Job) -> clot.flame.Installed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let about = ftb_doc("$FTB/${ftb_id(project)?}", job)?
+    let version = version_id.clone()
+    if version.is_empty() {
+        let all = ftb_versions(about.root())
+        let .Some(r) = picked(all, "", "release") else { fail missing("a finished version of this pack") }
+        version = r.id.clone()
+    }
+    let d = ftb_doc("$FTB/${ftb_id(project)?}/${ftb_id(version)?}", job)?
+    let (game, word, raw) = ftb_targets(d.root())
+    if game.is_empty() { fail bad("the pack does not name its Minecraft") }
+    let files: Vec<clot.mrpack.Want> = []
+    let manual: Vec<clot.Manual> = []
+    let .Some(list) = d.root().get("files") else { fail bad("the pack has no list of files") }
+    let it = list.elems()
+    while it.next(list) is .Some(f) {
+        if flag(f, "serveronly") { continue }
+        if files.len() == clot.mrpack.FILES { fail refused("the pack has over ${clot.mrpack.FILES} files") }
+        let file = text(f, "name")
+        let folder = text(f, "path").replace("\\", "/")
+        while folder.starts_with("./") { folder = folder[2..folder.len()].clone() }
+        while folder.ends_with("/") { folder = folder[0..folder.len() - 1].clone() }
+        if folder == "." { folder = "" }
+        let path = clot.mrpack.inside(if folder.is_empty() { file.clone() } else { "$folder/$file" })?
+        let sha512 = if f.get("hashes") is .Some(h) { text(h, "sha512").lower() } else { "" }
+        let url = clean(text(f, "url"))
+        if url.is_empty() || sha512.len() != 128 || !std.enc.is_lower_hex(sha512) {
+            let page = if f.get("curseforge") is .Some(c) && count(c, "project") > 0 { "https://www.curseforge.com/projects/${count(c, "project")}" } else { "https://www.feed-the-beast.com/modpacks/$project" }
+            manual.push(clot.Manual { name: clot.mrpack.line(file), sha1: "", page, folder })
+            continue
+        }
+        let urls: Vec<str> = [url]
+        if f.get("mirrors") is .Some(more) {
+            let m = more.elems()
+            while urls.len() < 4 && m.next(more) is .Some(u) { if u.as_str() is .Some(s) { urls.push(clean(s)) } }
+        }
+        files.push(clot.mrpack.Want { path, sha512, size: count(f, "size"), off: flag(f, "optional") && clot.mrpack.kind_of(path).is_some(), urls })
+    }
+    let loader: Option<clot.Loader> = match word {
+        "" => .None
+        "forge" => .Some(.Forge)
+        "neoforge" => .Some(.NeoForge)
+        "fabric" => .Some(.Fabric)
+        "quilt" => .Some(.Quilt)
+        _ => fail refused("unknown loader: ${clot.mrpack.line(word)}")
+    }
+    let short = clot.mrpack.stage_name()?
+    defer { std.sys.Fs.remove_tree("${dirs.data}/$short") ?? () }
+    let r = Recipe { title: text(about.root(), "name"), version: text(d.root(), "name"), game, loader, loader_version: raw }
+    cook(dirs, short, r, "ftb", name, [], files, [], manual, job)?
+}
+
+/// The version asked for, else the first one of `channel`.
+priv fn picked(all: Vec<clot.Release>, version_id: str, channel: str) -> Option<clot.Release> {
+    for r in all { if if version_id.is_empty() { r.channel == channel } else { r.id == version_id } { return .Some(r.clone()) } }
+    .None
+}

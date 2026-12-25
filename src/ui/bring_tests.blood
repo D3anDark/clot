@@ -1,0 +1,339 @@
+namespace clot.screens
+
+fn shelf_of(n: u64) -> Vec<clot.Instance> { [an_instance("p$i", "Pack $i", 0) for i in 0..n] }
+
+/// The import page with the instances of one Prism.
+fn importing_from(n: u64) -> State {
+    let s = loaded()
+    s.update(.Go(.New))
+    s.update(.Go(.Import))
+    s.apply(.Homes(["/prism"]))
+    s.apply(.Shelf { home: "/prism", list: shelf_of(n) })
+    s.effects.clear()
+    s
+}
+
+fn shares(on: bool, move topics: Vec<clot.Topic>, move apart: Vec<str>) -> clot.Sharing { clot.Sharing { on, topics, apart } }
+
+priv fn State.off(s: State) -> bool { if s.sharing() is .Some(n) { !n.on } else { false } }
+
+/// The common settings as the disk has them.
+fn sharing_page(on: bool) -> State {
+    let s = loaded()
+    s.update(.Go(.Settings))
+    s.apply(.Sheet { id: "", own: [], common: [], parts: [], asks: [] })
+    s.apply(.Sharing(shares(on, [.Volume, .Chat], [])))
+    s.effects.clear()
+    s
+}
+
+test "one Prism opens at once, several wait for a choice and a late list is dropped" {
+    let s = loaded()
+    s.update(.Go(.Import))
+    assert sent(mut s) == "homes" && s.pause_ms() == 100
+    s.apply(.Homes(["/a", "/b"]))
+    assert sent(mut s).is_empty() && s.bring.home.is_empty() && s.pause_ms() == 1000
+    s.update(.Bring(.Home("/a")))
+    s.update(.Bring(.Home("/b")))
+    assert sent(mut s) == "shelf:/a shelf:/b"
+    s.apply(.Shelf { home: "/a", list: shelf_of(3) })
+    assert s.bring.shelf.is_empty() && s.bring.shelf_state == .Loading
+    s.apply(fault(.Shelf("/a"), .Disk))
+    assert s.bring.shelf_state == .Loading && s.bring.fault is .None
+    s.apply(fault(.Shelf("/b"), .Disk))
+    assert s.bring.shelf_state == .Failed && s.bring.fault is .Some(_) && s.trouble is .None
+    s.update(.Bring(.Reread))
+    assert sent(mut s) == "shelf:/b" && s.bring.shelf_state == .Loading
+    s.apply(.Shelf { home: "/b", list: shelf_of(2) })
+    assert s.bring.shelf.len() == 2 && s.bring.fault is .None
+
+    let one = loaded()
+    one.update(.Go(.Import))
+    one.apply(.Homes(["/a"]))
+    assert sent(mut one) == "homes shelf:/a"
+    one.unsent(.Shelf("/a"))
+    assert one.bring.shelf_state == .Failed && one.trouble is .Some(.Full)
+}
+
+test "an import sends the chosen ones in their order and ends at the first new one" {
+    let s = importing_from(3)
+    s.update(.Bring(.Send))
+    assert turn(mut s, 1) == "versions" || s.slow.len() <= 1
+    s.apply(.Versions([]))
+    s.update(.Bring(.PickAll))
+    s.update(.Bring(.Pick("p1")))
+    s.update(.Bring(.Pick("p0")))
+    s.update(.Bring(.Pick("p0")))
+    s.effects.clear()
+    s.update(.Bring(.Send))
+    s.update(.Bring(.Send))
+    assert turn(mut s, 2) == "clear import:p0,p2"
+    assert s.task_h() == TASK_H && s.carried() == .Some(0) && s.carry_text(0) == "Importing 2 instances"
+    s.update(.Bring(.Pick("p1")))
+    assert s.bring.picked.len() == 2
+    s.apply(.Instances([an_instance("n1", "New", 0), an_instance("a", "Alpha", 5), an_instance("b", "Beta", 9)]))
+    s.apply(.Imported(["n1", "n2"]))
+    assert s.screen == .Home && s.selected == "n1" && s.bring.picked.is_empty() && s.task_h() == 0.0 && s.slow.is_empty()
+
+    // Coming back asks again and keeps the folder.
+    s.update(.Go(.Import))
+    s.apply(.Homes(["/prism"]))
+    assert sent(mut s).contains("homes shelf:/prism") && s.bring.shelf.len() == 3
+
+    // Elsewhere only the choice changes, and an open log not even that.
+    let e = importing_from(1)
+    e.update(.Go(.Settings))
+    e.apply(.Imported(["a"]))
+    assert e.screen == .Settings && e.selected == "a"
+    e.update(.Go(.Home))
+    e.update(.Go(.Instance))
+    e.apply(.Imported(["b"]))
+    assert e.screen == .Instance && e.selected == "a"
+}
+
+test "a canceled or failed import keeps the choice, and one that failed out of sight is told" {
+    let s = importing_from(3)
+    s.want_versions = false
+    s.update(.Bring(.PickAll))
+    s.update(.Bring(.Send))
+    // Not sent yet: there is nothing to stop.
+    s.update(.Cancel)
+    assert !s.importing() && turn(mut s, 1).is_empty() && s.bring.picked.len() == 3
+    s.update(.Bring(.Send))
+    let _ = turn(mut s, 2)
+    s.update(.Cancel)
+    assert sent(mut s) == "cancel" && s.carry_text(0) == "Canceling"
+    s.apply(fault(.Import { home: "/prism", ids: ["p0"] }, .Canceled))
+    assert !s.importing() && s.trouble is .None && s.bring.fault is .None && s.bring.picked.len() == 3
+
+    s.update(.Bring(.Send))
+    let _ = turn(mut s, 3)
+    s.apply(.Failed { cmd: .Import { home: "/prism", ids: ["p0"] }, fault: clot.Fault { kind: .Busy, detail: "p1" } })
+    assert s.bring.fault is .Some(_) && s.trouble is .None && s.bring.picked.len() == 3 && s.import_why(clot.Fault { kind: .Busy, detail: "p1" }).contains("Pack 1")
+
+    s.update(.Bring(.Send))
+    let _ = turn(mut s, 4)
+    s.update(.Back)
+    s.apply(fault(.Import { home: "/prism", ids: ["p0"] }, .Disk))
+    assert s.trouble is .Some(.Told(_))
+    // The page it points to still has the reason, also after the folders and the list were read again.
+    s.update(.Go(.New))
+    s.update(.Go(.Import))
+    s.apply(.Homes(["/prism"]))
+    s.apply(.Shelf { home: "/prism", list: shelf_of(3) })
+    assert s.bring.fault is .Some(_) && s.bring.picked.len() == 3
+}
+
+test "a copy shows its bar, but not over a game that is prepared before it" {
+    let s = loaded()
+    s.want_slow.push(.Copy { id: "a", name: "Alpha 2" })
+    let _ = turn(mut s, 1)
+    assert s.task_h() == TASK_H && s.carry_name(0) == "Alpha" && s.carry_text(0) == "Copying the instance"
+    s.slow = [.Versions, .Play("b"), .Copy("a")]
+    assert s.carried() is .None
+    s.slow = [.Versions, .Copy("a"), .Play("b")]
+    assert s.carried() == .Some(1) && s.carry_text(1) == "Getting ready"
+}
+
+test "quick clicks are saved one after another and none is lost" {
+    let s = sharing_page(true)
+    s.update(.Bring(.Topic(.Chat)))
+    s.update(.Bring(.Topic(.Camera)))
+    s.update(.Bring(.Apart("a")))
+    let want = shares(true, [.Volume, .Camera], ["a"])
+    assert s.sharing() == .Some(want.clone()) && sent(mut s) == "share:" && s.pause_ms() == 100
+    // The disk has the first click only; the levers still show all three.
+    s.apply(.Sharing(shares(true, [.Volume], [])))
+    assert s.sharing() == .Some(want.clone())
+    assert s.effects.any(|e| if e is .Send(.Share { sharing, .. }) { sharing == want } else { false })
+    s.effects.clear()
+    // The disk may keep another order. That ends it too.
+    s.apply(.Sharing(shares(true, [.Camera, .Volume], ["a"])))
+    assert s.bring.wish is .None && sent(mut s).is_empty() && s.pause_ms() == 1000
+}
+
+test "a click while the choice is being read waits, and the read does not confirm it" {
+    let s = sharing_page(true)
+    s.update(.Back)
+    s.update(.Go(.Settings))
+    s.update(.Bring(.Topic(.Chat)))
+    assert sent(mut s) == "open: sharing"
+    s.apply(.Sharing(shares(true, [.Volume, .Chat], [])))
+    assert s.sharing() == .Some(shares(true, [.Volume], [])) && s.bring.wish is .Some(_) && sent(mut s) == "share:"
+    s.apply(.Sharing(shares(true, [.Volume], [])))
+    assert s.bring.wish is .None
+}
+
+test "turning on asks for a source, stays off until saved and a failure can be repeated" {
+    let s = sharing_page(false)
+    s.update(.Bring(.Share))
+    assert s.bring.choosing && sent(mut s).is_empty()
+    s.update(.Bring(.From("b")))
+    s.update(.Bring(.From("a")))
+    assert sent(mut s) == "share:b" && s.off()
+    s.page = 400.0
+    s.apply(fault(.Share { sharing: shares(true, [], []), source: "b" }, .Missing))
+    assert s.page == 0.0 && s.off() && s.bring.choosing && s.bring.lost is .Some(_) && s.trouble is .None && s.bring.wish is .None
+    s.update(.Bring(.SaveAgain))
+    assert sent(mut s) == "share:b"
+    s.apply(.Sharing(shares(true, [.Volume, .Chat], [])))
+    assert !s.off() && !s.bring.choosing && s.bring.lost is .None
+    // Off needs no source. On again while that is being saved does.
+    s.update(.Bring(.Share))
+    s.update(.Bring(.Share))
+    s.update(.Bring(.From("a")))
+    assert sent(mut s) == "share:" && s.off()
+    s.apply(.Sharing(shares(false, [.Volume, .Chat], [])))
+    assert sent(mut s) == "share:a"
+    // Told on another screen, and still there to repeat after coming back.
+    s.update(.Back)
+    s.apply(fault(.Share { sharing: shares(true, [], []), source: "a" }, .Busy))
+    assert s.trouble is .Some(.Told(_)) && s.bring.lost is .Some(_)
+}
+
+test "off that was not saved shows on again, also when a new source was being chosen" {
+    for picked in [false, true] {
+        let s = sharing_page(true)
+        s.update(.Bring(.Share))
+        s.update(.Bring(.Share))
+        if picked { s.update(.Bring(.From("a"))) }
+        assert s.bring.choosing && s.off()
+        s.apply(fault(.Share { sharing: shares(false, [], []), source: "" }, .Disk))
+        assert !s.off() && !s.bring.choosing && s.bring.lost is .Some(_) && s.trouble is .None
+    }
+}
+
+test "a save that failed while its place is out of sight is told" {
+    let far = sharing_page(true)
+    far.update(.Bring(.Apart("a")))
+    far.page = 4000.0
+    far.apply(fault(.Share { sharing: shares(true, [], []), source: "" }, .Disk))
+    assert far.trouble is .Some(.Told(_)) && far.bring.lost is .Some(_)
+    far.update(.Bring(.SaveAgain))
+    assert far.trouble is .None && far.bring.wish is .Some(_)
+    let found = sharing_page(true)
+    found.update(.Bring(.Topic(.Chat)))
+    found.update(.Opt(.Search("java")))
+    found.apply(fault(.Share { sharing: shares(true, [], []), source: "" }, .Disk))
+    assert found.trouble is .Some(.Told(_))
+}
+
+test "sharing that could not be read is asked for again, and without instances needs no source" {
+    let s = sharing_page(false)
+    s.bring = Bring {}
+    s.sharing_enter()
+    s.apply(fault(.Sharing, .BadData))
+    s.effects.clear()
+    assert s.sharing() is .None && s.bring.why is .Some(_) && s.trouble is .None
+    s.update(.Bring(.Reread))
+    assert sent(mut s) == "sharing"
+    s.apply(.Sharing(shares(false, [.Volume], [])))
+    s.instances = []
+    s.regroup()
+    s.update(.Bring(.Share))
+    assert sent(mut s) == "share:" && !s.bring.choosing
+}
+
+/// The scenes of these pages for render_tests.
+fn bring_scene(name: str, lang: clot.Lang) -> State {
+    let s = used(lang)
+    if name.starts_with("bringshare") {
+        s.update(.Go(.Settings))
+        s.apply(.Sheet { id: "", own: [], common: [], parts: [], asks: [] })
+        if name == "bringsharewait" { return s }
+        if name == "bringshareunread" {
+            s.apply(.Failed { cmd: .Sharing, fault: clot.Fault { kind: .BadData, detail: "/home/player/.local/share/clot/options.json is damaged" } })
+            return s
+        }
+        let on = name == "bringshareon" || name == "bringsharesave" || name == "bringsharelost" || name == "bringsharelots" || name == "bringsharefar"
+        s.apply(.Sharing(shares(on, [.Volume, .Controls, .Camera, .Accessibility, .Language], ["c"])))
+        if name == "bringsharelots" || name == "bringsharefar" {
+            s.apply(.Instances([an_instance("p$i", "Pack $i", 0) for i in 0..300u64]))
+            s.page = 4000.0
+        }
+        if name == "bringsharefar" {
+            s.update(.Bring(.Apart("p110")))
+            s.apply(.Failed { cmd: .Share { sharing: shares(true, [], []), source: "" }, fault: clot.Fault { kind: .Disk, detail: "no space left on device" } })
+        }
+        if name == "bringsharepick" || name == "bringshareturn" || name == "bringsharenofile" { s.update(.Bring(.Share)) }
+        if name == "bringshareturn" || name == "bringsharenofile" { s.update(.Bring(.From("b"))) }
+        if name == "bringsharenofile" { s.apply(.Failed { cmd: .Share { sharing: shares(true, [], []), source: "b" }, fault: clot.Fault { kind: .Missing, detail: "Śnieżna wyprawa/minecraft/options.txt" } }) }
+        if name == "bringsharesave" || name == "bringsharelost" { s.update(.Bring(.Topic(.Chat))) }
+        if name == "bringsharelost" { s.apply(.Failed { cmd: .Share { sharing: shares(true, [], []), source: "" }, fault: clot.Fault { kind: .Busy, detail: "shared game options" } }) }
+        return s
+    }
+    s.update(.Go(.New))
+    s.update(.Go(.Import))
+    if name == "bringlook" { return s }
+    if name == "bringnone" {
+        s.apply(.Homes([]))
+        return s
+    }
+    if name == "bringhomes" {
+        s.apply(.Homes(["/home/player/.local/share/PrismLauncher", "/home/player/.var/app/org.prismlauncher.PrismLauncher/data/${std.text.repeat("very-long-folder/", 8)}PrismLauncher"]))
+        return s
+    }
+    let home = "/home/player/.local/share/PrismLauncher"
+    s.apply(.Homes([home.clone()]))
+    if name == "bringunread" {
+        s.apply(.Failed { cmd: .Shelf(home), fault: clot.Fault { kind: .Missing, detail: "the settings of the launcher in /home/player/.local/share/PrismLauncher" } })
+        return s
+    }
+    let list = shelf_of(if name == "bringempty" { 0 } else if name == "bringfew" { 3 } else { 300 })
+    if name == "bringfew" {
+        list[0].name = LONG_NAME.clone()
+        list[1].name = std.text.repeat("日本語ж", 16)
+        list[1].version = "1.21.11-pre5 snapshot"
+    }
+    s.apply(.Shelf { home: home.clone(), list })
+    if name == "bringempty" { return s }
+    s.update(.Bring(.Pick("p0")))
+    s.update(.Bring(.Pick("p2")))
+    if name == "bringend" { s.page = 100000.0 }
+    if name == "bringrun" || name == "bringbad" || name == "bringbusy" || name == "bringaway" {
+        s.bring.shelf[2].name = std.text.repeat("W", 64)
+        s.update(.Bring(.Send))
+        s.tick(1, 1000000000)
+        s.tick(2, 1000000000)
+        s.apply(.Versions([]))
+        if name == "bringaway" { s.update(.Go(.Home)) }
+        let detail = if name != "bringbad" { "p2" } else { "/home/player/.local/share/clot/${std.text.repeat("very-long-folder/", 12)}saves: no space left on device" }
+        if name != "bringrun" { s.apply(.Failed { cmd: .Import { home, ids: ["p0"] }, fault: clot.Fault { kind: if name == "bringbad" { .Disk } else { .Busy }, detail } }) }
+    }
+    s
+}
+
+test "a game and an import exclude each other, so Cancel stops one of them" {
+    let s = importing_from(2)
+    let _ = turn(mut s, 1)
+    s.slow.clear()
+    s.update(.Bring(.PickAll))
+    s.update(.Bring(.Send))
+    assert turn(mut s, 2).contains("import:p0,p1")
+    s.update(.Play("a"))
+    assert s.preparing() is .None && s.play_problem("a") is .Some(.WaitImport)
+    s.update(.Go(.New))
+    s.apply(.Versions([clot.Version { id: "2.0", kind: "release", released: "" }]))
+    s.update(.Base(.Loader(.Some(.Fabric))))
+    assert s.build_problem() is .Some(.WaitImport)
+    s.slow.clear()
+    s.update(.Play("a"))
+    s.update(.Go(.Import))
+    s.apply(.Homes(["/prism"]))
+    s.apply(.Shelf { home: "/prism", list: shelf_of(2) })
+    s.bring.picked = ["p0"]
+    s.update(.Bring(.Send))
+    assert s.preparing() == .Some("a") && !s.importing()
+}
+
+test "an import that ends under the settings leaves the open instance" {
+    let s = loaded()
+    s.update(.Show("a"))
+    s.update(.Go(.Instance))
+    s.update(.Go(.Settings))
+    s.apply(.Instances([an_instance("a", "Alpha", 5), an_instance("b", "Beta", 9), an_instance("n", "New", 0)]))
+    s.apply(.Imported(["n"]))
+    s.apply(.Created("n"))
+    s.update(.Back)
+    assert s.screen == .Instance && s.selected == "a"
+}

@@ -1,0 +1,396 @@
+namespace clot.config
+
+/// One argument or variable longer than 128 KiB stops a program from starting.
+const VALUE_MAX: u64 = 64u64 << 10
+const ENV_MAX: u64 = 256
+
+/// `Memory` is in MiB, 0 for automatic.
+@derive(Copy, Eq)
+priv enum Kind { Bool, Memory, Window, Path, Text, Env, Command }
+
+priv struct Key {
+    name: str
+    /// What older versions of Prism called it.
+    old: str
+    /// The instance's key that has to be on for its own value to count.
+    gate: str
+    kind: Kind
+    /// Instances only: there is no common value.
+    own: bool
+}
+
+priv fn key(name: str, old: str, gate: str, kind: Kind) -> Key {
+    Key { name: name.clone(), old: old.clone(), gate: gate.clone(), kind, own: false }
+}
+
+priv fn own_key(name: str, old: str, gate: str, kind: Kind) -> Key {
+    Key { name: name.clone(), old: old.clone(), gate: gate.clone(), kind, own: true }
+}
+
+/// As in Prism's `Application.cpp`, `BaseInstance.cpp` and `MinecraftInstance.cpp`.
+priv fn keys() -> Vec<Key> {
+    [
+        own_key("OverrideJavaLocation", "", "", .Bool)
+        own_key("AutomaticJava", "", "", .Bool)
+        key("JavaPath", "", "OverrideJavaLocation", .Path)
+        key("IgnoreJavaCompatibility", "", "OverrideJavaLocation", .Bool)
+        own_key("OverrideJavaArgs", "", "", .Bool)
+        key("JvmArgs", "", "OverrideJavaArgs", .Text)
+        own_key("OverrideMemory", "", "", .Bool)
+        key("MinMemAlloc", "MinMemoryAlloc", "OverrideMemory", .Memory)
+        key("MaxMemAlloc", "MaxMemoryAlloc", "OverrideMemory", .Memory)
+        own_key("OverrideWindow", "", "", .Bool)
+        key("LaunchMaximized", "MCWindowMaximize", "OverrideWindow", .Bool)
+        key("MinecraftWinWidth", "MCWindowWidth", "OverrideWindow", .Window)
+        key("MinecraftWinHeight", "MCWindowHeight", "OverrideWindow", .Window)
+        own_key("OverrideNativeWorkarounds", "", "", .Bool)
+        key("UseNativeOpenAL", "", "OverrideNativeWorkarounds", .Bool)
+        key("CustomOpenALPath", "", "OverrideNativeWorkarounds", .Path)
+        key("UseNativeGLFW", "", "OverrideNativeWorkarounds", .Bool)
+        key("CustomGLFWPath", "", "OverrideNativeWorkarounds", .Path)
+        key("UseNativeSDL", "", "OverrideNativeWorkarounds", .Bool)
+        key("CustomSDLPath", "", "OverrideNativeWorkarounds", .Path)
+        own_key("OverridePerformance", "", "", .Bool)
+        key("EnableFeralGamemode", "", "OverridePerformance", .Bool)
+        key("EnableMangoHud", "", "OverridePerformance", .Bool)
+        key("UseDiscreteGpu", "", "OverridePerformance", .Bool)
+        key("UseZink", "", "OverridePerformance", .Bool)
+        own_key("OverrideLegacySettings", "", "", .Bool)
+        key("OnlineFixes", "", "OverrideLegacySettings", .Bool)
+        own_key("OverrideEnv", "", "", .Bool)
+        key("Env", "", "OverrideEnv", .Env)
+        own_key("OverrideGameTime", "", "", .Bool)
+        key("RecordGameTime", "", "OverrideGameTime", .Bool)
+        own_key("JoinServerOnLaunch", "", "", .Bool)
+        own_key("JoinServerOnLaunchAddress", "", "JoinServerOnLaunch", .Text)
+        own_key("JoinWorldOnLaunch", "", "JoinServerOnLaunch", .Text)
+        own_key("OverrideCommands", "OverrideLaunchCmd", "", .Bool)
+        key("PreLaunchCommand", "PreLaunchCmd", "OverrideCommands", .Command)
+        key("WrapperCommand", "", "OverrideCommands", .Command)
+        key("PostExitCommand", "PostExitCmd", "OverrideCommands", .Command)
+    ]
+}
+
+priv fn key_of(name: str) -> Key fails { clot.Fault } {
+    let .Some(k) = keys().find(|k| k.name == name) else { fail refused("unknown setting $name") }
+    k
+}
+
+priv fn refused(why: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: why.clone() } }
+
+// The two files
+
+priv struct File {
+    path: str
+    data: Vec<u8>
+    ini: clot.ini.Ini
+}
+
+/// `id` "" is the common file, which does not exist until something is set in it.
+priv fn file(dirs: clot.Dirs, id: str) -> File needs { std.sys.Fs } fails { clot.Fault } {
+    let path = "${dirs.data}/clot.cfg"
+    if !id.is_empty() {
+        if id.contains("/") || clot.store.safe_path(id)? != id { fail refused("instance $id") }
+        path = "${dirs.data}/instances/$id/instance.cfg"
+    }
+    let data = clot.store.read(path, clot.store.TEXT_MAX) catch { f => {
+        if !id.is_empty() || f.kind != .Missing { fail f }
+        []
+    } }
+    let ini = clot.ini.ini_of(data)
+    File { path, data, ini }
+}
+
+/// The value as written. A value no program can be given is a Fault, because starting without it
+/// would hide that it is there.
+priv fn raw(f: File, k: Key) -> Option<str> fails { clot.Fault } {
+    let found = clot.ini.value_of(f.ini, f.data, k.name)
+    if found is .None && !k.old.is_empty() { found = clot.ini.value_of(f.ini, f.data, k.old) }
+    if found is .Some(v) && (v.len() > VALUE_MAX || v.contains("\0")) { fail clot.Fault { kind: .BadData, detail: "${k.name} in ${f.path}" } }
+    found
+}
+
+/// As Qt reads a bool.
+priv fn truth(v: str) -> bool { !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false")) }
+
+priv fn on(f: File, name: str) -> bool fails { clot.Fault } { truth(raw(f, key_of(name)?)? ?? "") }
+
+priv struct Both {
+    id: str
+    common: File
+    own: Option<File>
+}
+
+/// A value and the id of the file it came from.
+priv struct Pick {
+    text: str
+    from: str
+}
+
+priv fn both(dirs: clot.Dirs, id: str) -> Both needs { std.sys.Fs } fails { clot.Fault } {
+    let common = file(dirs, "")?
+    let own: Option<File> = if id.is_empty() { .None } else { .Some(file(dirs, id)?) }
+    Both { id: id.clone(), common, own }
+}
+
+/// The value that counts. Empty and absent are the same to every key.
+priv fn pick(b: Both, name: str) -> Pick fails { clot.Fault } {
+    let k = key_of(name)?
+    // A path that Prism picked by itself is no choice of the player, and it may be long gone.
+    if b.own is .Some(f) && on(f, k.gate)? && !(name == "JavaPath" && on(f, "AutomaticJava")?) && raw(f, k)? is .Some(text) { return Pick { text, from: b.id.clone() } }
+    Pick { text: if k.own { "" } else { raw(b.common, k)? ?? "" }, from: "" }
+}
+
+priv fn flag(b: Both, name: str) -> bool fails { clot.Fault } { truth(pick(b, name)?.text) }
+
+/// A number outside the range is as good as none.
+priv fn count(b: Both, name: str, or: u64) -> u64 fails { clot.Fault } { fitting(key_of(name)?.kind, pick(b, name)?.text) ?? or }
+
+/// The ranges of Prism's settings window.
+priv fn fitting(kind: Kind, text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { std.Malformed | std.Overflow => return .None }
+    let fits = if kind == .Window { n >= 1 && n <= 65536 } else { n == 0 || (n >= 8 && n <= 1048576) }
+    if fits { .Some(n) } else { .None }
+}
+
+/// What a start of instance `id` uses; "" gives the common settings alone.
+pub fn settings(dirs: clot.Dirs, id: str) -> clot.Settings needs { std.sys.Fs } fails { clot.Fault } {
+    let b = both(dirs, id)?
+    let counted = pick(b, "RecordGameTime")?.text
+    let s = clot.Settings {
+        java: pick(b, "JavaPath")?.text, any_java: flag(b, "IgnoreJavaCompatibility")?
+        jvm_args: split(pick(b, "JvmArgs")?.text)
+        min_mib: count(b, "MinMemAlloc", 0)?, max_mib: count(b, "MaxMemAlloc", 0)?
+        maximized: flag(b, "LaunchMaximized")?, width: count(b, "MinecraftWinWidth", 854)?, height: count(b, "MinecraftWinHeight", 480)?
+        env: env_of(pick(b, "Env")?.text)
+        gamemode: flag(b, "EnableFeralGamemode")?, mangohud: flag(b, "EnableMangoHud")?
+        discrete_gpu: flag(b, "UseDiscreteGpu")?, zink: flag(b, "UseZink")?
+        openal: library(b, "UseNativeOpenAL", "CustomOpenALPath", "libopenal.so")?
+        glfw: library(b, "UseNativeGLFW", "CustomGLFWPath", "libglfw.so")?
+        sdl: library(b, "UseNativeSDL", "CustomSDLPath", "libSDL3.so")?
+        online_fixes: flag(b, "OnlineFixes")?, count_time: counted.is_empty() || truth(counted)
+        server: pick(b, "JoinServerOnLaunchAddress")?.text.trim().clone(), world: pick(b, "JoinWorldOnLaunch")?.text
+    }
+    if !s.server.is_empty() { s.world = "" }
+    let waiting = held(dirs, b)?
+    for c in commands(b)? {
+        if waiting.any(|w| w.key == c.key) { continue }
+        match c.key {
+            "PreLaunchCommand" => s.before = c.text.clone()
+            "WrapperCommand" => s.wrapper = c.text.clone()
+            _ => s.after = c.text.clone()
+        }
+    }
+    s
+}
+
+/// The player's own library, else the system's under Prism's name for it.
+/// ponytail: the usual directories instead of the loader's cache; a library elsewhere needs its path set.
+priv fn library(b: Both, use_it: str, custom: str, name: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    if !flag(b, use_it)? { return "" }
+    let path = pick(b, custom)?.text
+    if !path.is_empty() { return path }
+    for d in ["/usr/lib64", "/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib", "/lib", "/usr/local/lib64", "/usr/local/lib"] {
+        if std.sys.Fs.exists("$d/$name") ?? false { return "$d/$name" }
+    }
+    ""
+}
+
+/// The keys this file sets, in a fixed order, with the gates. Bools read `true` or `false`.
+pub fn values(dirs: clot.Dirs, id: str) -> Vec<clot.EnvVar> needs { std.sys.Fs } fails { clot.Fault } {
+    let f = file(dirs, id)?
+    let out: Vec<clot.EnvVar> = []
+    for k in keys() {
+        if k.own && id.is_empty() { continue }
+        if raw(f, k)? is .Some(v) { out.push(clot.EnvVar { name: k.name.clone(), value: if k.kind == .Bool { "${truth(v)}" } else { v } }) }
+    }
+    out
+}
+
+/// Sets one key. In an instance its gate goes on with it. A command and the variables
+/// set here count as approved.
+pub fn set(dirs: clot.Dirs, id: str, key: str, value: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let k = key_of(key)?
+    if id.is_empty() && k.own { fail refused("$key belongs to an instance") }
+    check(k, value)?
+    let held = clot.store.lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let f = file(dirs, id)?
+    let data = if f.data.is_empty() { b"[General]\nConfigVersion=1.3\n".to_vec() } else { f.data.clone() }
+    data = put(f.path, move data, k, value)?
+    if !id.is_empty() && !k.gate.is_empty() && !on(f, k.gate)? { data = put(f.path, move data, key_of(k.gate)?, "true")? }
+    if key == "JavaPath" && !id.is_empty() && on(f, "AutomaticJava")? { data = put(f.path, move data, key_of("AutomaticJava")?, "false")? }
+    // Prism starts into the server when both are there.
+    let other = match key { "JoinServerOnLaunchAddress" => "JoinWorldOnLaunch", "JoinWorldOnLaunch" => "JoinServerOnLaunchAddress", _ => "" }
+    if !other.is_empty() && !value.is_empty() && !(raw(f, key_of(other)?)? ?? "").is_empty() { data = put(f.path, move data, key_of(other)?, "")? }
+    clot.store.write(f.path, data)?
+    // Only this one: the gate may have woken others that came with the instance.
+    if (k.kind == .Command || k.kind == .Env) && !value.trim().is_empty() { allow(dirs, Command { key: k.name, text: value.clone(), from: id.clone() })? }
+}
+
+priv fn check(k: Key, value: str) fails { clot.Fault } {
+    let bytes: [u8] = value
+    if bytes.len() > VALUE_MAX || bytes.any(|b| b < 0x20 || b == 0x7f) { fail refused("${k.name}: too long or a control character") }
+    let good = match k.kind {
+        .Bool => value == "true" || value == "false"
+        .Memory | .Window => fitting(k.kind, value).is_some()
+        // Only a program is looked up by its bare name.
+        .Path => value.is_empty() || value.starts_with("/") || (k.name == "JavaPath" && !value.contains("/"))
+        .Env => value.is_empty() || env_fits(value)
+        .Text | .Command => true
+    }
+    // Variables may hold secrets.
+    if !good { fail refused(if k.kind == .Env { "Env is not an object of texts" } else { "${k.name}: $value" }) }
+}
+
+/// The file with one key set. Files from before `ConfigVersion` cannot hold every text, and what
+/// does not read back as it was must not be written.
+priv fn put(path: str, move data: Vec<u8>, k: Key, value: str) -> Vec<u8> fails { clot.Fault } {
+    let (out, want) = match k.kind {
+        .Bool => (clot.ini.with_number(data, k.name, if value == "true" { 1 } else { 0 }), if value == "true" { "1" } else { "0" })
+        .Memory | .Window => {
+            let n = fitting(k.kind, value) ?? 0
+            (clot.ini.with_number(data, k.name, n), "$n")
+        }
+        _ => (clot.ini.with_text(data, k.name, value), value.clone())
+    }
+    if clot.ini.value_of(clot.ini.ini_of(out), out, k.name) != .Some(want) {
+        fail clot.Fault { kind: .BadData, detail: "$path is in an old format that cannot hold this ${k.name}" }
+    }
+    out
+}
+
+// Commands and their approval
+
+/// Also stands for the variables, with the key `Env`.
+priv struct Command {
+    key: str
+    text: str
+    from: str
+}
+
+priv fn commands(b: Both) -> Vec<Command> fails { clot.Fault } {
+    let out: Vec<Command> = []
+    for key in ["PreLaunchCommand", "WrapperCommand", "PostExitCommand"] {
+        let Pick { text, from } = pick(b, key)?
+        if !text.trim().is_empty() { out.push(Command { key: key.clone(), text, from }) }
+    }
+    out
+}
+
+/// One file per approved command, named by where it is set, which one it is and its exact text.
+/// It is not in the instance, so it does not travel with one.
+priv fn mark(dirs: clot.Dirs, c: Command) -> str {
+    "${dirs.data}/approved/${std.enc.hex_str(std.crypto.sha256("${c.from}\0${c.key}\0${c.text}"))}"
+}
+
+priv fn approved(dirs: clot.Dirs, c: Command) -> bool needs { std.sys.Fs } fails { clot.Fault } {
+    let _ = clot.store.read(mark(dirs, c), VALUE_MAX) catch { f => {
+        if f.kind == .Missing { return false }
+        fail f
+    } }
+    true
+}
+
+priv fn allow(dirs: clot.Dirs, c: Command) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    // Not the text: variables may hold secrets, and this file outlives the instance.
+    clot.store.write(mark(dirs, c), c.key)?
+}
+
+/// The variables while nobody approved them. They decide which program a command's name means.
+priv fn foreign_env(dirs: clot.Dirs, b: Both) -> Option<Command> needs { std.sys.Fs } fails { clot.Fault } {
+    let Pick { text, from } = pick(b, "Env")?
+    let c = Command { key: "Env", text, from }
+    if env_of(c.text).is_empty() || approved(dirs, c)? { .None } else { .Some(c) }
+}
+
+/// The commands that may not run yet: all of them while the variables are not approved.
+priv fn held(dirs: clot.Dirs, b: Both) -> Vec<Command> needs { std.sys.Fs } fails { clot.Fault } {
+    let foreign = foreign_env(dirs, b)?.is_some()
+    let out: Vec<Command> = []
+    for c in commands(b)? { if foreign || !approved(dirs, c)? { out.push(c.clone()) } }
+    out
+}
+
+/// The commands a start of `id` leaves out, for the log.
+pub fn left_out(dirs: clot.Dirs, id: str) -> Vec<str> needs { std.sys.Fs } fails { clot.Fault } {
+    held(dirs, both(dirs, id)?)?.map(|c| c.text.clone())
+}
+
+/// What the player has to see before the commands of `id` run: the commands left out, then every
+/// variable when those are not approved. For the screen only, never for a log.
+pub fn asks(dirs: clot.Dirs, id: str) -> Vec<clot.Ask> needs { std.sys.Fs } fails { clot.Fault } { shown(waiting(dirs, both(dirs, id)?)?) }
+
+/// The commands left out and the variables, when both wait.
+priv fn waiting(dirs: clot.Dirs, b: Both) -> Vec<Command> needs { std.sys.Fs } fails { clot.Fault } {
+    let out = held(dirs, b)?
+    if !out.is_empty() && foreign_env(dirs, b)? is .Some(env) { out.push(env) }
+    out
+}
+
+priv fn shown(all: Vec<Command>) -> Vec<clot.Ask> {
+    let out: Vec<clot.Ask> = []
+    for c in all {
+        if c.key != "Env" { out.push(clot.Ask { key: c.key.clone(), text: c.text.clone() }); continue }
+        for e in env_of(c.text) { out.push(clot.Ask { key: "Env", text: "${e.name}=${e.value}" }) }
+    }
+    out
+}
+
+/// Approves what waits, when it is still what the player has `seen`. False when it is not, and then
+/// nothing is approved.
+pub fn approve(dirs: clot.Dirs, id: str, seen: Vec<clot.Ask>) -> bool needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    // An approval names the exact text read here, so a change on the disk after this cannot slip in.
+    let all = waiting(dirs, both(dirs, id)?)?
+    if shown(all) != seen { return false }
+    for c in all { allow(dirs, c)? }
+    true
+}
+
+// Formats inside a value
+
+/// `Env` is a JSON object of texts. What cannot be a variable is left out.
+/// The variables in a value of `Env`.
+pub fn env_of(text: str) -> Vec<clot.EnvVar> {
+    let out: Vec<clot.EnvVar> = []
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return out }
+    let root = doc.root()
+    let fields = root.fields()
+    while out.len() < ENV_MAX && fields.next(root) is .Some(f) {
+        let name = f.key_str()
+        if f.value.as_str() is .Some(value) && is_name(name) && !value.contains("\0") { out.push(clot.EnvVar { name, value }) }
+    }
+    out
+}
+
+priv fn is_name(name: str) -> bool { !(name.is_empty() || name.contains("=") || name.contains("\0")) }
+
+priv fn env_fits(text: str) -> bool {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
+    doc.root().is_object() && doc.root().len() == env_of(text).len()
+}
+
+/// Splits a command line as Prism does: quotes of both kinds group, and only inside them a
+/// backslash hides the quote or another backslash. Nothing is left of an empty argument.
+pub fn split(line: str) -> Vec<str> {
+    let bytes: [u8] = line
+    let out: Vec<str> = []
+    let arg = std.bytes.Bytes.new()
+    let quote = 0u8
+    let i = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if quote != 0 {
+            if c == '\\' && i < bytes.len() && (bytes[i] == quote || bytes[i] == '\\') {
+                arg.push_byte(bytes[i])
+                i += 1
+            } else if c == quote { quote = 0 } else { arg.push_byte(c) }
+        } else if c == '"' || c == '\'' { quote = c } else if std.text.is_ascii_space(c) {
+            if !arg.is_empty() { out.push(arg.to_str() ?? "") }
+            arg.clear()
+        } else { arg.push_byte(c) }
+    }
+    if !arg.is_empty() { out.push(arg.to_str() ?? "") }
+    out
+}

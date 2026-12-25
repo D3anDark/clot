@@ -1,0 +1,25 @@
+#!/bin/bash
+# Builds the NewLaunch wrapper: java/build <output.jar>. Same sources and same JDK give the same bytes.
+set -euo pipefail
+export LC_ALL=C TZ=UTC
+[ $# -eq 1 ] || { echo "usage: java/build <output.jar>" >&2; exit 2; }
+src="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$(dirname "$1")" "$src/../build"
+out="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+tmp="$(mktemp -d "$src/../build/newlaunch.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/classes"
+
+# Old game versions run on Java 8. Newer compilers drop old releases one by one.
+release="$(javac --help | sed -n 's/.*Supported releases: *//p' | head -n 1 | tr -d ' ' | tr , '\n' | awk '$1 >= 8' | sort -n | head -n 1)"
+[ -n "$release" ] || { echo "java/build: javac names no supported release" >&2; exit 1; }
+
+cd "$src"
+find org -name '*.java' | sort > "$tmp/sources"
+javac --release "$release" -Xlint:-options -g:none -encoding UTF-8 -d "$tmp/classes" @"$tmp/sources"
+# A plain directory argument would add files in the order the file system returns them.
+cd "$tmp/classes"
+find org -name '*.class' | sort > "$tmp/list"
+printf 'Main-Class: org.prismlauncher.EntryPoint\n' > "$tmp/manifest"
+jar --create --file "$tmp/out.jar" --date 1980-01-01T00:00:02Z --manifest "$tmp/manifest" @"$tmp/list"
+mv "$tmp/out.jar" "$out"

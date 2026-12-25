@@ -1,0 +1,415 @@
+namespace clot.screens
+
+// The settings of an instance and the common ones. One table describes both pages.
+
+/// What a field holds until the disk has it. A refused text stays here with the reason.
+struct Draft { key: str, text: str, sent: bool, why: str }
+
+struct Opt {
+    drafts: Vec<Draft> = []
+    /// The variables as they are being edited; `env_due` while the disk lacks them.
+    env: Vec<clot.EnvVar> = []
+    env_due: bool = false
+    search: str = ""
+}
+
+enum OptMsg {
+    /// A lever.
+    Set { key: str, value: str }
+    Type { key: str, text: str }
+    /// Enter in a field.
+    Save
+    EnvName { at: u64, text: str }
+    EnvValue { at: u64, text: str }
+    EnvDrop(u64)
+    Search(str)
+}
+
+@derive(Copy, std.Eq) enum Shape { Flag, Memory, Side, Text, File, Env }
+
+struct Line { key: str, label: str, hint: str, shape: Shape }
+
+/// `gate` turns the own values of an instance on. `own` sections are not in the common settings.
+struct Section { gate: str, own: bool, title: str, hint: str, lines: Vec<Line> }
+
+const ENV_MOST: u64 = 64
+
+fn both(lang: clot.Lang, en: str, pl: str) -> str { if lang == .En { en.clone() } else { pl.clone() } }
+
+priv fn sections(lang: clot.Lang) -> Vec<Section> {
+    [
+        Section { gate: "OverrideMemory", own: false, title: both(lang, "Memory", "Pamięć"), hint: both(lang, "How much memory the game may take, in MiB.", "Ile pamięci może zająć gra, w MiB."), lines: [
+            Line { key: "MaxMemAlloc", label: both(lang, "At most", "Najwięcej"), hint: both(lang, "Automatic", "Dobierana"), shape: .Memory }
+            Line { key: "MinMemAlloc", label: both(lang, "From the start", "Od startu"), hint: both(lang, "Automatic", "Dobierana"), shape: .Memory }
+        ] }
+        Section { gate: "OverrideJavaLocation", own: false, title: "Java", hint: both(lang, "Clot downloads the right Java by itself. Set your own only if you need it.", "Clot sam pobiera właściwą Javę. Własną ustaw tylko, gdy jej potrzebujesz."), lines: [
+            Line { key: "JavaPath", label: both(lang, "Path to your Java", "Ścieżka do własnej Javy"), hint: both(lang, "Chosen by Clot", "Wybiera Clot"), shape: .File }
+            Line { key: "IgnoreJavaCompatibility", label: both(lang, "Allow a Java the version does not support", "Pozwól na Javę, której wersja nie wspiera"), hint: "", shape: .Flag }
+        ] }
+        Section { gate: "OverrideJavaArgs", own: false, title: both(lang, "Java arguments", "Argumenty Javy"), hint: both(lang, "Added to the command that starts the game.", "Dodawane do polecenia, które uruchamia grę."), lines: [
+            Line { key: "JvmArgs", label: both(lang, "Arguments", "Argumenty"), hint: both(lang, "None", "Brak"), shape: .Text }
+        ] }
+        Section { gate: "OverrideWindow", own: false, title: both(lang, "Game window", "Okno gry"), hint: both(lang, "The size at the start, in pixels.", "Rozmiar na starcie, w pikselach."), lines: [
+            Line { key: "LaunchMaximized", label: both(lang, "Start maximized", "Uruchamiaj zmaksymalizowane"), hint: "", shape: .Flag }
+            Line { key: "MinecraftWinWidth", label: both(lang, "Width", "Szerokość"), hint: "854", shape: .Side }
+            Line { key: "MinecraftWinHeight", label: both(lang, "Height", "Wysokość"), hint: "480", shape: .Side }
+        ] }
+        Section { gate: "OverridePerformance", own: false, title: both(lang, "Performance", "Wydajność"), hint: both(lang, "Tools that must be installed in the system.", "Narzędzia, które muszą być w systemie."), lines: [
+            Line { key: "EnableFeralGamemode", label: "Feral GameMode", hint: "", shape: .Flag }
+            Line { key: "EnableMangoHud", label: "MangoHud", hint: "", shape: .Flag }
+            Line { key: "UseDiscreteGpu", label: both(lang, "Use the dedicated graphics card", "Używaj osobnej karty graficznej"), hint: "", shape: .Flag }
+            Line { key: "UseZink", label: both(lang, "OpenGL through Vulkan (Zink)", "OpenGL przez Vulkana (Zink)"), hint: "", shape: .Flag }
+        ] }
+        Section { gate: "JoinServerOnLaunch", own: true, title: both(lang, "On start", "Po starcie"), hint: both(lang, "The game goes straight there. Fill in one of the two.", "Gra od razu tam wchodzi. Wypełnij jedno z dwojga."), lines: [
+            Line { key: "JoinServerOnLaunchAddress", label: both(lang, "Server address", "Adres serwera"), hint: both(lang, "None", "Brak"), shape: .Text }
+            Line { key: "JoinWorldOnLaunch", label: both(lang, "World folder", "Folder świata"), hint: both(lang, "None", "Brak"), shape: .Text }
+        ] }
+        Section { gate: "OverrideGameTime", own: false, title: both(lang, "Play time", "Czas gry"), hint: "", lines: [
+            Line { key: "RecordGameTime", label: both(lang, "Count the time played", "Licz czas gry"), hint: "", shape: .Flag }
+        ] }
+        Section { gate: "OverrideCommands", own: false, title: both(lang, "Commands", "Polecenia"), hint: both(lang, "They run on your computer with your rights.", "Działają na twoim komputerze z twoimi prawami."), lines: [
+            Line { key: "PreLaunchCommand", label: both(lang, "Before the game", "Przed grą"), hint: both(lang, "None", "Brak"), shape: .Text }
+            Line { key: "WrapperCommand", label: both(lang, "Wrapper around the game", "Otoczka gry"), hint: both(lang, "None", "Brak"), shape: .Text }
+            Line { key: "PostExitCommand", label: both(lang, "After the game", "Po grze"), hint: both(lang, "None", "Brak"), shape: .Text }
+        ] }
+        Section { gate: "OverrideEnv", own: false, title: both(lang, "Environment variables", "Zmienne środowiskowe"), hint: both(lang, "Given to the game and its commands.", "Dostaje je gra i jej polecenia."), lines: [
+            Line { key: "Env", label: both(lang, "Variables", "Zmienne"), hint: "", shape: .Env }
+        ] }
+        Section { gate: "OverrideNativeWorkarounds", own: false, title: both(lang, "System libraries", "Biblioteki systemu"), hint: both(lang, "Used instead of the ones the game brings. An empty path means the usual one.", "Zamiast tych, które ma gra. Pusta ścieżka to zwykłe miejsce."), lines: [
+            Line { key: "UseNativeOpenAL", label: both(lang, "OpenAL of the system", "OpenAL z systemu"), hint: "", shape: .Flag }
+            Line { key: "CustomOpenALPath", label: both(lang, "Path to OpenAL", "Ścieżka do OpenAL"), hint: "libopenal.so", shape: .File }
+            Line { key: "UseNativeGLFW", label: both(lang, "GLFW of the system", "GLFW z systemu"), hint: "", shape: .Flag }
+            Line { key: "CustomGLFWPath", label: both(lang, "Path to GLFW", "Ścieżka do GLFW"), hint: "libglfw.so", shape: .File }
+            Line { key: "UseNativeSDL", label: both(lang, "SDL of the system", "SDL z systemu"), hint: "", shape: .Flag }
+            Line { key: "CustomSDLPath", label: both(lang, "Path to SDL", "Ścieżka do SDL"), hint: "libSDL3.so", shape: .File }
+        ] }
+        Section { gate: "OverrideLegacySettings", own: false, title: both(lang, "Old versions", "Stare wersje"), hint: "", lines: [
+            Line { key: "OnlineFixes", label: both(lang, "Fix skins and sounds of old versions", "Napraw skórki i dźwięki starych wersji"), hint: "", shape: .Flag }
+        ] }
+    ]
+}
+
+priv fn shape_of(key: str) -> Shape {
+    for g in sections(.En) { for l in g.lines { if l.key == key { return l.shape } } }
+    .Flag
+}
+
+priv fn found(list: Vec<clot.EnvVar>, key: str) -> Option<str> {
+    if list.find_index(|e| e.name == key) is .Some(i) { .Some(list[i].value.clone()) } else { .None }
+}
+
+/// The value on the disk that a start would use, "" when there is none. Zero memory is none.
+priv fn State.kept(s: State, gate: str, key: str) -> str {
+    let mine = !s.sheet_of.is_empty() && s.gate_on(gate)
+    let v = if mine && found(s.sheet.own, key) is .Some(o) { o } else { found(s.sheet.common, key) ?? "" }
+    if shape_of(key) == .Memory && v == "0" { "" } else { v }
+}
+
+priv fn State.draft(s: State, key: str) -> Option<u64> { s.opt.drafts.find_index(|d| d.key == key) }
+
+/// Whether the instance has its own values in this section.
+priv fn State.gate_on(s: State, gate: str) -> bool {
+    if s.draft(gate) is .Some(i) { return s.opt.drafts[i].text == "true" }
+    (found(s.sheet.own, gate) ?? "") == "true"
+}
+
+/// What the control of a key shows.
+priv fn State.shown_value(s: State, gate: str, key: str) -> str {
+    if s.draft(key) is .Some(i) { return s.opt.drafts[i].text.clone() }
+    let v = s.kept(gate, key)
+    if key == "RecordGameTime" && v.is_empty() { "true" } else { v }
+}
+
+priv fn gate_of(key: str) -> str {
+    for g in sections(.En) { if g.lines.any(|l| l.key == key) { return g.gate.clone() } }
+    ""
+}
+
+priv fn State.write(mut s: State, key: str, move text: str, sent: bool) {
+    if s.draft(key) is .Some(i) { s.opt.drafts[i] = Draft { key: key.clone(), text: move text, sent, why: "" } } else {
+        s.opt.drafts.push(Draft { key: key.clone(), text: move text, sent, why: "" })
+    }
+}
+
+/// The settings came from the disk. What was sent is in them, unless more is on the way.
+fn State.opt_sheet(mut s: State) {
+    if s.sheets_due > 0 { return }
+    s.opt.drafts.retain(|d| !d.sent || !d.why.is_empty())
+    if !s.opt.env_due { s.opt.env = s.env_kept() }
+}
+
+priv fn State.env_kept(s: State) -> Vec<clot.EnvVar> { clot.config.env_of(s.kept("OverrideEnv", "Env")) }
+
+/// Whether a refused value was told beside its field.
+fn State.opt_refused(mut s: State, id: str, key: str, why: str) -> bool {
+    if id != s.sheet_of { return false }
+    let .Some(i) = s.draft(key) else { return false }
+    // Typed on since: the newer text gets its own answer.
+    if s.opt.drafts[i].sent { s.opt.drafts[i].why = refusal(s.lang, shape_of(key), why) }
+    true
+}
+
+priv fn refusal(lang: clot.Lang, shape: Shape, why: str) -> str {
+    let en = lang == .En
+    match shape {
+        .Memory => if en { "A whole number of MiB, from 8 to 1048576." } else { "Liczba całkowita w MiB, od 8 do 1048576." },
+        .Side => if en { "A whole number from 1 to 65536." } else { "Liczba całkowita od 1 do 65536." },
+        .File => if en { "A full path, starting with /." } else { "Pełna ścieżka, od znaku /." },
+        .Flag | .Text | .Env => if en { "Not saved: $why" } else { "Nie zapisano: $why" },
+    }
+}
+
+/// Sends every text that changed. Called when a field loses the keyboard and before anything
+/// that leaves the page or starts the game.
+fn State.opt_blur(mut s: State) {
+    if s.sheet_state != .Ready { return }
+    s.group_blur()
+    for i in 0..s.opt.drafts.len() {
+        let d = s.opt.drafts[i].clone()
+        if d.sent || !d.why.is_empty() { continue }
+        let text = d.text.trim().clone()
+        let shape = shape_of(d.key)
+        s.opt.drafts[i].sent = true
+        // An emptied number goes back to what the game takes by itself.
+        let value = if !text.is_empty() { text } else { match shape { .Memory => "0", .Side => if d.key == "MinecraftWinWidth" { "854" } else { "480" }, .Flag | .Text | .File | .Env => "" } }
+        s.change(.Set { key: d.key, value })
+    }
+    if s.opt.env_due && s.env_bad() is .None {
+        s.opt.env_due = false
+        let list = s.opt.env.filter { e => !e.name.trim().is_empty() }
+        if list != s.env_kept() { s.change(.Set { key: "Env", value: env_text(list) }) }
+    }
+}
+
+/// The first row of the variables that cannot be saved.
+priv fn State.env_bad(s: State) -> Option<u64> {
+    let list = s.opt.env
+    for i in 0..list.len() {
+        let n = list[i].name.trim()
+        if (n.is_empty() && !list[i].value.is_empty()) || n.contains("=") { return .Some(i) }
+        for j in 0..i { if !n.is_empty() && list[j].name.trim() == n { return .Some(i) } }
+    }
+    .None
+}
+
+/// The variables as the object the settings keep.
+priv fn env_text(list: Vec<clot.EnvVar>) -> str {
+    if list.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..list.len() {
+        out.push_str(if i == 0 { "{" } else { "," })
+        std.json.push_str_with(mut out, list[i].name.trim(), std.json.PutStrOptions {})
+        out.push_str(":")
+        std.json.push_str_with(mut out, list[i].value, std.json.PutStrOptions {})
+    }
+    out.push_str("}")
+    out.to_str() catch { std.Malformed => "" }
+}
+
+fn State.opt_act(mut s: State, move m: OptMsg) {
+    if s.sheet_state != .Ready { return }
+    match m {
+        .Set { key, value } => {
+            s.write(key, value.clone(), true)
+            s.change(.Set { key: move key, value: move value })
+        }
+        .Type { key, text } => {
+            // Back to what the disk holds is no change.
+            if !s.opt.drafts.any(|d| d.key == key && d.sent) && s.kept(gate_of(key), key) == text { s.opt.drafts.retain(|d| d.key != key) } else { s.write(key, move text, false) }
+        }
+        .Save => s.opt_blur()
+        .EnvName { at, text } => {
+            s.env_row(at)
+            if at < s.opt.env.len() { s.opt.env[at].name = text }
+        }
+        .EnvValue { at, text } => {
+            s.env_row(at)
+            if at < s.opt.env.len() { s.opt.env[at].value = text }
+        }
+        .EnvDrop(at) => {
+            if at < s.opt.env.len() {
+                try { let _ = s.opt.env.remove(at)? } catch { std.NotFound => () }
+                s.opt.env_due = true
+                s.opt_blur()
+            }
+        }
+        .Search(t) => {
+            s.opt.search = t
+            s.page = 0.0
+        }
+    }
+}
+
+/// Writing into the empty row at the end makes it a variable.
+priv fn State.env_row(mut s: State, at: u64) {
+    s.opt.env_due = true
+    if at == s.opt.env.len() && at < ENV_MOST { s.opt.env.push(clot.EnvVar { name: "", value: "" }) }
+}
+
+fn options_page(s: State, p: Paint, i: clot.Instance, w: f32, h: f32, mut v: ui.View<Msg>) {
+    page_box(s, p, h, mut v) { mut v =>
+        if !loading(s, p, w, mut v) {
+            search_field(s, p, w - PAGE_BAR, mut v)
+            tables(s, p, w - PAGE_BAR, mut v)
+            instance_end(s, p, i, w - PAGE_BAR, mut v)
+        }
+    }
+}
+
+fn common_page(s: State, p: Paint, mut v: ui.View<Msg>) {
+    let room = s.dug(s.body_h())
+    let w = room.w - 40.0
+    v.col("in", ui.Box { h: .Fill, pad: pads(24.0, 12.0, 16.0, 12.0) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(COMMON_HEAD), align: .Center }) { mut v =>
+            bold(mut v, "h", word(s.lang, .CommonSettings), 24.0, p.ink)
+            v.space()
+            button(mut v, p, "back", word(s.lang, .Back), 36.0, .Raised, .Back)
+        }
+        page_box(s, p, room.h - 24.0 - COMMON_HEAD, mut v) { mut v =>
+            if !loading(s, p, w, mut v) {
+                search_field(s, p, w - PAGE_BAR, mut v)
+                sharing_part(s, p, w - PAGE_BAR, mut v)
+                tables(s, p, w - PAGE_BAR, mut v)
+            }
+        }
+    }
+}
+
+const COMMON_HEAD: f32 = 54.0
+
+/// Says why there are no settings yet. False once there are.
+fn loading(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) -> bool {
+    if s.sheet_state == .Ready { return false }
+    para(mut v, "wait", word(s.lang, if s.sheet_state == .Loading { .SettingsLoading } else { .SettingsFailed }), 15.0, p.ink, w - 60.0)
+    if s.sheet_state == .Failed {
+        v.spacer("gap", .Fill, .Fixed(12.0))
+        button(mut v, p, "retry", word(s.lang, .Retry), 36.0, .Raised, .Reopen)
+    }
+    true
+}
+
+priv fn hit(want: str, t: str) -> bool { std.text.lower(t).contains(want) }
+
+/// Whether the search leaves the section with this title on the page.
+fn State.finds(s: State, title: Word) -> bool { hit(std.text.lower(s.opt.search.trim()), word(s.lang, title)) }
+
+/// Whether the search leaves a section that is not in the tables.
+priv fn State.finds_more(s: State) -> bool {
+    if s.sheet_of.is_empty() { return s.finds(.SharingTitle) || (s.finds(.ApartTitle) && s.sharing() is .Some(n) && n.on && !s.instances.is_empty()) }
+    s.finds(.Name) || s.finds(.Group) || s.finds(.Copy) || s.finds(.Trash) || (s.finds(.GroupName) && s.group_of(s.sheet_of) is .Some(_))
+}
+
+priv fn search_field(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    v.col("find", ui.Box { w: .Fixed(std.num.min(w, 420.0)) }) { mut v =>
+        entry(mut v, p, "search", word(s.lang, .FindSetting), s.opt.search, 40.0, .Opt(.Save)) { move t => Msg.Opt(.Search(t)) }
+    }
+    v.spacer("after", .Fill, .Fixed(8.0))
+}
+
+priv fn tables(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let want = std.text.lower(s.opt.search.trim())
+    let any = s.finds_more()
+    for g in sections(s.lang) {
+        if g.own && s.sheet_of.is_empty() { continue }
+        let whole = want.is_empty() || hit(want, g.title) || hit(want, g.hint)
+        if !whole && !g.lines.any(|l| hit(want, l.label) || hit(want, l.key)) { continue }
+        any = true
+        section(mut v, p, g.gate, g.title, g.hint, w, if s.sheet_of.is_empty() { .None } else { .Some(Gate { on: s.gate_on(g.gate), own: g.own, lang: s.lang }) }) { mut v =>
+            let works = s.sheet_of.is_empty() || s.gate_on(g.gate)
+            for l in g.lines {
+                if whole || hit(want, l.label) || hit(want, l.key) { line(s, p, g.gate, l, w - LABEL_W, works, mut v) }
+            }
+        }
+    }
+    if !any { para(mut v, "none", word(s.lang, .NothingFound), 15.0, p.ink, w) }
+}
+
+/// The lever that gives an instance its own values. `own` sections have no common ones.
+struct Gate { on: bool, own: bool, lang: clot.Lang }
+
+const LABEL_W: f32 = 240.0
+
+/// A section: its name and purpose on the left, the controls on the right.
+fn section(mut v: ui.View<Msg>, p: Paint, key: str, name: str, hint: str, w: f32, gate: Option<Gate>, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fixed(w), h: .Hug, pad: pads(0.0, 14.0, 0.0, 18.0) }) { mut v =>
+        v.col("about", ui.Box { w: .Fixed(LABEL_W), h: .Hug, gap: 4.0 }) { mut v =>
+            bold(mut v, "h", name, 14.0, p.ink)
+            if !hint.is_empty() { para(mut v, "t", hint, 14.0, p.dim, LABEL_W - 24.0) }
+            if gate is .Some(g) {
+                v.row("gate", ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center }) { mut v =>
+                    let label = word(g.lang, if g.own { if g.on { .On } else { .Off } } else if g.on { .OwnValues } else { .CommonValues })
+                    lever(mut v, p, "own", "$name: ${word(g.lang, if g.own { .On } else { .OwnValues })}", g.on, true, .Opt(.Set { key: key.clone(), value: "${!g.on}" }))
+                    text(mut v, "l", label, 14.0, p.ink)
+                }
+            }
+        }
+        v.col("controls", ui.Box { h: .Hug, gap: 8.0 }) { mut v => body(mut v) }
+    }
+}
+
+priv fn line(s: State, p: Paint, gate: str, l: Line, w: f32, works: bool, mut v: ui.View<Msg>) {
+    let value = s.shown_value(gate, l.key)
+    let ink_c = if works { p.ink } else { p.dim }
+    match l.shape {
+        .Flag => {
+            let on = value == "true" || value == "1"
+            v.row(l.key, ui.Box { h: .Fixed(34.0), gap: 12.0, align: .Center }) { mut v =>
+                lever(mut v, p, "on", l.label, on, works, .Opt(.Set { key: l.key.clone(), value: "${!on}" }))
+                text(mut v, "l", l.label, 15.0, ink_c)
+            }
+        }
+        .Memory | .Side => {
+            v.row(l.key, ui.Box { h: .Fixed(38.0), gap: 12.0, align: .Center }) { mut v =>
+                v.col("w", ui.Box { w: .Fixed(120.0) }) { mut v => setting(s, p, l, value, works, 120.0, mut v) }
+                text(mut v, "l", l.label, 15.0, ink_c)
+            }
+        }
+        .Text | .File => {
+            v.col(l.key, ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                text(mut v, "l", l.label, 15.0, ink_c)
+                setting(s, p, l, value, works, w, mut v)
+            }
+        }
+        .Env => env_rows(s, p, works, w, mut v)
+    }
+    if s.draft(l.key) is .Some(i) && !s.opt.drafts[i].why.is_empty() { wrong(mut v, p, "${l.key}-bad", s.opt.drafts[i].why) }
+}
+
+/// The field of a setting, or its text alone while the common value counts.
+priv fn setting(s: State, p: Paint, l: Line, value: str, works: bool, w: f32, mut v: ui.View<Msg>) {
+    if works {
+        entry(mut v, p, "f", if value.is_empty() { l.hint } else { l.label }, value, 38.0, .Opt(.Save)) { move t => Msg.Opt(.Type { key: l.key.clone(), text: t }) }
+    } else { still(mut v, p, if value.is_empty() { l.hint } else { value }, w) }
+    let _ = s.lang
+}
+
+/// A field that cannot be written in.
+priv fn still(mut v: ui.View<Msg>, p: Paint, t: str, w: f32) {
+    let st = block(mut v, p, ui.Id.none(), p.bg, p.bg)
+    v.row("f", ui.Box { style: st, h: .Fixed(38.0), align: .Center, pad: pads(22.0, 0.0, 14.0, 0.0) }) { mut v =>
+        let face = ink(mut v, text_face(t, ONEST), 16.0, p.dim)
+        v.text_box("t", part(t, 0), .Fixed(w - 36.0), .Fixed(22.0), face)
+        v.describe(ui.DISABLED, t)
+    }
+}
+
+priv fn env_rows(s: State, p: Paint, works: bool, w: f32, mut v: ui.View<Msg>) {
+    let list = s.opt.env
+    if !works {
+        if list.is_empty() { still(mut v, p, word(s.lang, .None), w) }
+        for i in 0..list.len() { v.col("still$i", ui.Box { h: .Hug }) { mut v => still(mut v, p, "${list[i].name}=${list[i].value}", w) } }
+        return
+    }
+    let half = (w - 60.0) / 2.0
+    let bad = s.env_bad()
+    let rows = if list.len() < ENV_MOST { list.len() + 1 } else { list.len() }
+    for i in 0..rows {
+        let (name, value) = if i < list.len() { (list[i].name.clone(), list[i].value.clone()) } else { ("", "") }
+        v.row("env$i", ui.Box { h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
+            v.col("n", ui.Box { w: .Fixed(half) }) { mut v => entry(mut v, p, "f", word(s.lang, .VarName), name, 38.0, .Opt(.Save)) { move t => Msg.Opt(.EnvName { at: i, text: t }) } }
+            v.col("v", ui.Box { w: .Fixed(half) }) { mut v => entry(mut v, p, "f", word(s.lang, .VarValue), value, 38.0, .Opt(.Save)) { move t => Msg.Opt(.EnvValue { at: i, text: t }) } }
+            if i < list.len() { sign(mut v, p, "x", "${word(s.lang, .Remove)} $name", 36.0, .Raised, .Close, .Opt(.EnvDrop(i))) }
+        }
+        if bad == .Some(i) { wrong(mut v, p, "envbad", word(s.lang, .VarBad)) }
+    }
+}

@@ -1,0 +1,54 @@
+namespace clot.screens
+
+fn an_icon(at: u64) -> clot.Picture { .Icon("https://cdn.modrinth.com/$at.png") }
+
+test "a long errand waits its turn, shows in the bar and ends with its answer" {
+    let s = loaded()
+    let what: clot.Errand = .Add { id: "b", site: .Modrinth, project: "p", version_id: "v" }
+    s.ask(what.clone())
+    assert s.working() && s.slow.is_empty()
+    assert turn(mut s, 1).starts_with("clear Errand.Add")
+    assert s.carried() == .Some(0) && s.carry_name(0) == "Beta"
+    s.update(.Cancel)
+    assert sent(mut s) == "cancel"
+    s.apply(.Did(.Done(what.clone())))
+    assert !s.working()
+    s.ask(what.clone())
+    let _ = turn(mut s, 2)
+    s.apply(fault(.Do(what), .Offline))
+    assert !s.working() && s.trouble is .Some(_)
+}
+
+test "a game joins the chosen world once, and the next one starts as the settings say" {
+    let s = loaded()
+    s.update(.Join { id: "b", to: .World("New World") })
+    let _ = turn(mut s, 1)
+    assert s.slow.contains(.Play("b")) && s.join == .World("New World")
+    s.apply(fault(.Play { id: "b", without: false, join: .Settings }, .Canceled))
+    s.update(.Play("b"))
+    assert s.join == .Settings
+}
+
+test "small pictures stay within their limits and the ones that show stay" {
+    let s = loaded()
+    s.now_ms = 5
+    for i in 0..ICONS_HELD + 10 { s.icons.push(Icon { of: an_icon(i), edge: 32, state: .Ready, seen_ms: if i == 0 { 5 } else { i % 4 }, w: 32, h: 32, image: ui.ImageId.none() }) }
+    s.trim_icons()
+    assert s.icons.len() == ICONS_HELD && s.icons[0].of == an_icon(0)
+    s.icons.clear()
+    for i in 0..10u64 { s.icons.push(Icon { of: an_icon(i), edge: 1024, state: .Ready, seen_ms: i % 5, w: 1024, h: 1024 }) }
+    s.trim_icons()
+    assert s.icons.len() == 4
+}
+
+test "an answer fills the picture it was asked for, and an empty one is not asked for again" {
+    let s = loaded()
+    s.icons.push(Icon { of: an_icon(1), edge: 2, seen_ms: 0 })
+    s.icons.push(Icon { of: an_icon(1), edge: 1, seen_ms: 0 })
+    s.apply(.Did(.Picture { of: an_icon(1), edge: 1, w: 1, h: 1, px: [1, 2, 3, 4] }))
+    assert s.icons[0].state == .Asked && s.icons[1].state == .Received
+    s.apply(.Did(.Picture { of: an_icon(1), edge: 2, w: 0, h: 0, px: [] }))
+    assert s.icons[0].state == .Failed
+    s.apply(fault(.Do(.Pictures { list: [an_icon(1)], edge: 2 }), .Offline))
+    assert s.icons.len() == 2 && s.trouble is .None
+}

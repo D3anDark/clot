@@ -1,0 +1,507 @@
+namespace clot.store
+
+/// Largest file `read` accepts for data the launcher parses.
+pub const TEXT_MAX: u64 = 16u64 << 20
+
+priv const CHUNK: u64 = 1u64 << 20
+
+priv const ZIP_ENTRIES: u64 = 100_000
+
+priv const ZIP_BYTES: u64 = 4u64 << 30
+
+/// The archive and the entry being unpacked are held in memory, so both have a cap of their own.
+priv const ZIP_IN_MEMORY: u64 = 480u64 << 20
+
+priv const ID_BYTES: u64 = 200
+
+priv const ID_TRIES: u64 = 9000
+
+/// Names Windows keeps for devices. A data directory may be copied there.
+priv const DEVICES: str = " con prn aux nul com1 com2 com3 com4 com5 com6 com7 com8 com9 lpt1 lpt2 lpt3 lpt4 lpt5 lpt6 lpt7 lpt8 lpt9 "
+
+priv fn refused(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }
+
+priv fn bad(detail: str) -> clot.Fault { clot.Fault { kind: .BadData, detail: detail.clone() } }
+
+/// A failed write names no file by itself, so `path` says what it was about.
+priv fn disk(e: std.sys.IoError, path: str) -> clot.Fault { clot.Fault { kind: .Disk, detail: "${e.with_path(path).path}: ${e.kind}" } }
+
+/// A relative path from the network or an archive, normalized. Refuses `..`, absolute paths,
+/// drive letters, backslashes, NUL and empty names.
+pub fn safe_path(raw: str) -> str fails { clot.Fault } {
+    if raw.starts_with("/") || raw.contains("\\") || raw.contains("\0") { fail refused("unsafe path: $raw") }
+    let out = ""
+    for part in raw.split("/") {
+        if part == ".." { fail refused("unsafe path: $raw") }
+        if part.is_empty() || part == "." { continue }
+        if !out.is_empty() { out.push("/") }
+        out.push(part)
+    }
+    // Checked on the result, so `./C:/x` does not get through.
+    let b: [u8] = out
+    if b.len() == 0 || (b.len() > 1 && b[1] == ':' && std.text.is_ascii_alpha(b[0])) { fail refused("unsafe path: $raw") }
+    out
+}
+
+/// Reads at most `max` bytes; a larger file is `.BadData`, an absent one `.Missing`.
+pub fn read(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { clot.Fault } {
+    try { std.sys.Fs.read_regular_bounded(path, max)?.into_vec() } catch {
+        e => match e.kind {
+            .NotFound => fail clot.Fault { kind: .Missing, detail: path.clone() }
+            .NotDir => fail clot.Fault { kind: .Missing, detail: path.clone() }
+            .Invalid => fail bad("$path is not a file of at most $max bytes")
+            .IsDir => fail bad("$path is a directory")
+            _ => fail disk(e, path)
+        }
+    }
+}
+
+/// Held from reading to writing a file that two windows, a command or a game's supervisor may edit
+/// at the same time. Never take it twice: the second waits for the first.
+pub fn lock(dirs: clot.Dirs) -> std.os.Fd needs { std.sys.Fs } fails { clot.Fault } {
+    try {
+        std.sys.Fs.make_dir_all(dirs.data)?
+        let fd = std.sys.Fs.open(dirs.data, .Read)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        fd
+    } catch { e => fail disk(e, dirs.data) }
+}
+
+/// Writes beside the target, then renames. Creates missing directories. A crash leaves the old file.
+/// Permissions stay: settings can hold secrets, and a file only its owner may read stays one.
+pub fn write(path: str, data: [u8]) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let salt = try { std.sys.Random.bytes(8)? } catch { e => fail clot.Fault { kind: .Disk, detail: "no random name for $path: ${e.code}" } }
+    let temp = "$path.${std.enc.hex_str(salt)}.tmp"
+    try { replace(path, temp, data)? } catch { e => fail disk(e, path) }
+}
+
+priv fn replace(path: str, temp: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let mode: Option<u32> = try { .Some((std.sys.Fs.stat(path)?.mode & 0o777).to_u32()) } catch { e => if e.kind == .NotFound { .None } else { fail e } }
+    let fd = std.sys.Fs.open(temp, .CreateNew)?
+    errdefer { let _ = try std.sys.Fs.remove(temp) }
+    fill(move fd, data, mode)?
+    std.sys.Fs.rename(temp, path)?
+}
+
+priv fn fill(move fd: std.os.Fd, data: [u8], mode: Option<u32>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close_quiet(move fd)
+    if mode is .Some(m) { std.sys.set_file_mode(fd, m)? }
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Whether the file is there with this size and checksum. Reads it in chunks.
+pub fn matches(path: str, sum: clot.Sum, size: u64) -> bool needs { std.sys.Fs } {
+    try { same(path, sum, size)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn same(path: str, sum: clot.Sum, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A FIFO in place of the file must not hang the launcher.
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != std.sys.FileKind.File || (size != 0 && st.len != size) { return false }
+    let buf = std.bytes.Bytes.with_capacity(if st.len < CHUNK { st.len + 1 } else { CHUNK })
+    match sum {
+        .None => true
+        .Sha1(want) => {
+            let h = std.crypto.Sha1.new()
+            while std.sys.Fs.read_some(fd, mut buf)? > 0 {
+                h.update(buf)
+                buf.clear()
+            }
+            std.enc.hex_str(h.finish()).eq_ignore_ascii_case(want)
+        }
+        .Sha256(want) => {
+            let h = std.crypto.Sha256.new()
+            while std.sys.Fs.read_some(fd, mut buf)? > 0 {
+                h.update(buf)
+                buf.clear()
+            }
+            std.enc.hex_str(h.finish()).eq_ignore_ascii_case(want)
+        }
+        .Md5(want) => {
+            let h = Md5.new()
+            while std.sys.Fs.read_some(fd, mut buf)? > 0 {
+                h.update(buf)
+                buf.clear()
+            }
+            h.finish().eq_ignore_ascii_case(want)
+        }
+        .Sha512(want) => {
+            let h = std.crypto.Sha512.new()
+            while std.sys.Fs.read_some(fd, mut buf)? > 0 {
+                h.update(buf)
+                buf.clear()
+            }
+            std.enc.hex_str(h.finish()).eq_ignore_ascii_case(want)
+        }
+    }
+}
+
+/// Unpacks a zip into `dest`, skipping names that start with an entry of `skip`. At most 100,000
+/// entries and 4 GB. Refuses links and paths that leave `dest`.
+pub fn unzip(archive: str, dest: str, skip: Vec<str>) needs { std.sys.Fs } fails { clot.Fault } {
+    let _ = unpack(archive, dest, skip, ZIP_ENTRIES, ZIP_BYTES) { .Ok(()) }?
+}
+
+/// `unzip` that a cancel ends at the next entry. What is unpacked by then stays.
+pub fn unzip_for(archive: str, dest: str, skip: Vec<str>, job: clot.Job) needs { std.sys.Fs } fails { clot.Fault } {
+    let _ = unzip_upto(archive, dest, skip, ZIP_BYTES, job)?
+}
+
+/// `unzip_for` of at most `most` bytes, which returns how many it wrote.
+pub fn unzip_upto(archive: str, dest: str, skip: Vec<str>, most: u64, job: clot.Job) -> u64 needs { std.sys.Fs } fails { clot.Fault } {
+    unpack(archive, dest, skip, ZIP_ENTRIES, std.num.min(most, ZIP_BYTES)) { try job.check() }?
+}
+
+/// One entry to write: its number in the archive, its path, and whether it is a directory.
+priv struct Item {
+    index: u64
+    path: str
+    dir: bool
+}
+
+priv fn unpack(archive: str, dest: str, skip: Vec<str>, max_entries: u64, max_bytes: u64, check: () -> Result<(), clot.Fault>) -> u64 needs { std.sys.Fs } fails { clot.Fault } {
+    let opts = zip.Options {
+        max_entries: max_entries,
+        max_archive_bytes: ZIP_IN_MEMORY,
+        max_entry_bytes: ZIP_IN_MEMORY,
+        max_inflated_bytes: max_bytes,
+        max_inflate_bytes: ZIP_IN_MEMORY,
+    }
+    // The archive keeps its own copy of the data, so the file's bytes go before unpacking.
+    let zipped = {
+        let raw = read(archive, ZIP_IN_MEMORY)?
+        try { zip.Archive.from_bytes_with(raw, opts)? } catch { e => fail zip_fault(archive, e) }
+    }
+    let items = plan(archive, zipped.entries(), skip)?
+    try { std.sys.Fs.make_dir_all(dest)? } catch { e => fail disk(e, dest) }
+    let scratch = zip.DecodeScratch.new()
+    let out: Vec<u8> = []
+    let total: u64 = 0
+    for item in items {
+        if check() is .Err(f) { fail f }
+        let target = "$dest/${item.path}"
+        if item.dir {
+            try { std.sys.Fs.make_dir_all(target)? } catch { e => fail disk(e, target) }
+            continue
+        }
+        out.clear()
+        try { zip.Archive.bytes_at_into(zipped, item.index, opts, mut scratch, mut out)? } catch { e => fail zip_fault(archive, e) }
+        total += out.len()
+        if total > max_bytes { fail refused("$archive unpacks to more than $max_bytes bytes") }
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent(target) ?? dest)?
+            std.sys.Fs.write_atomic(target, out)?
+        } catch { e => fail disk(e, target) }
+    }
+    total
+}
+
+/// Checks every name before anything is written.
+priv fn plan(archive: str, entries: [zip.Entry], skip: Vec<str>) -> Vec<Item> fails { clot.Fault } {
+    let items: Vec<Item> = []
+    let keys: Vec<(str, bool)> = []
+    for i in 0..entries.len() {
+        let raw = entries[i].path
+        if skip.any(|s: str| raw.starts_with(s)) { continue }
+        let kind = (entries[i].external_attrs >> 16) & 0xF000
+        if kind != 0 && kind != 0x8000 && kind != 0x4000 { fail refused("$archive holds a link or a device: $raw") }
+        let path = safe_path(raw)?
+        let dir = raw.ends_with("/")
+        // NUL sorts first, so whatever lies under a name comes right after it.
+        keys.push((path.lower().replace("/", "\0"), dir))
+        items.push(Item { index: i, path: path, dir: dir })
+    }
+    keys.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 1..keys.len() {
+        let above = keys[i - 1]
+        let here = keys[i]
+        let clash = if above.0 == here.0 { !(above.1 && here.1) } else { !above.1 && here.0.starts_with("${above.0}\0") }
+        if clash { fail refused("$archive holds two entries for one name: ${here.0.replace("\0", "/")}") }
+    }
+    items
+}
+
+priv fn zip_fault(archive: str, e: zip.Error) -> clot.Fault {
+    match e {
+        .InvalidName { .. } => refused("$archive: $e")
+        .DuplicateEntry { .. } => refused("$archive: $e")
+        .TooManyEntries { .. } => refused("$archive: $e")
+        .ArchiveTooLarge { .. } => refused("$archive: $e")
+        .EntryTooLarge { .. } => refused("$archive: $e")
+        .AggregateTooLarge { .. } => refused("$archive: $e")
+        .InflatedTooLarge { .. } => refused("$archive: $e")
+        _ => bad("$archive: $e")
+    }
+}
+
+/// Every readable instance, by name. An unreadable one is left out, never deleted.
+pub fn instances(dirs: clot.Dirs) -> Vec<clot.Instance> needs { std.sys.Fs } fails { clot.Fault } {
+    let found: Vec<clot.Instance> = []
+    for entry in listing("${dirs.data}/instances")? {
+        let one = try { instance(dirs, entry.name)? } catch { clot.Fault { .. } => continue }
+        found.push(one)
+    }
+    found.sort_by { a, b => a.name.lower().cmp(b.name.lower()).then(a.id.cmp(b.id)) }
+    found
+}
+
+priv fn listing(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { clot.Fault } {
+    try { std.sys.Fs.list(dir)? } catch {
+        e => match e.kind {
+            .NotFound => []
+            _ => fail disk(e, dir)
+        }
+    }
+}
+
+pub fn instance(dirs: clot.Dirs, id: str) -> clot.Instance needs { std.sys.Fs } fails { clot.Fault } {
+    let dir = home(dirs, id)?
+    let raw = read("$dir/instance.cfg", TEXT_MAX)?
+    let cfg = clot.ini.ini_of(raw)
+    let kind = clot.ini.value_of(cfg, raw, "InstanceType") ?? ""
+    if !kind.is_empty() && kind != "OneSix" { fail bad("$dir/instance.cfg has the type $kind") }
+    clot.Instance {
+        id: id.clone(),
+        name: clot.ini.value_of(cfg, raw, "name") ?? "Unnamed Instance",
+        version: game_version("$dir/mmc-pack.json")?,
+        biome: biome_of(clot.ini.value_of(cfg, raw, "ClotBiome") ?? ""),
+        seed: (clot.ini.value_of(cfg, raw, "ClotSeed") ?? "").parse_u64() ?? number(std.crypto.sha256(id)),
+        mods: mods_of(clot.ini.value_of(cfg, raw, "ClotMods") ?? ""),
+        played_s: clot.ini.count_of(cfg, raw, "totalTimePlayed"),
+        last_played_ms: clot.ini.count_of(cfg, raw, "lastLaunchTime"),
+    }
+}
+
+/// The directory of an instance. Ids come from the command line, so they get checked.
+pub fn home(dirs: clot.Dirs, id: str) -> str fails { clot.Fault } {
+    if id.is_empty() || id == "." || id == ".." || id.contains("/") || id.contains("\\") || id.contains("\0") { fail refused("not an instance id: $id") }
+    "${dirs.data}/instances/$id"
+}
+
+priv fn game_version(path: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    let .Some(game) = components(path)?.find(|c| c.uid == "net.minecraft") else { fail bad("$path names no Minecraft version") }
+    if game.version.is_empty() { fail bad("$path names no Minecraft version") }
+    game.version
+}
+
+/// What the instance is made of, without the parts the player turned off.
+pub fn parts(dirs: clot.Dirs, id: str) -> Vec<clot.Part> needs { std.sys.Fs } fails { clot.Fault } {
+    all_parts(dirs, id)?.filter(|p| p.on)
+}
+
+/// What the instance is made of, with the parts the player turned off.
+pub fn all_parts(dirs: clot.Dirs, id: str) -> Vec<clot.Part> needs { std.sys.Fs } fails { clot.Fault } {
+    let dir = home(dirs, id)?
+    let out: Vec<clot.Part> = []
+    for p in components("$dir/mmc-pack.json")? {
+        let part = p.clone()
+        // A part that is off takes no part in a start, so nothing about it is a fault.
+        if !part.on {
+            if !part.uid.is_empty() && !part.uid.contains("/") { out.push(part) }
+            continue
+        }
+        if part.uid.is_empty() { fail refused("$dir/mmc-pack.json has a component without a name") }
+        if part.uid.contains("/") { fail refused("component ${part.uid}") }
+        let path = "$dir/patches/${part.uid}.json"
+        let raw = try { read(path, TEXT_MAX)? } catch { e => { if e.kind != .Missing { fail e }; [] } }
+        part.patch = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail bad("$path is not text") }
+        if part.version.is_empty() && part.patch.is_empty() {
+            // The components that need it bring it back.
+            if part.auto { continue }
+            fail bad("$dir/mmc-pack.json gives no version of ${part.uid}")
+        }
+        out.push(part)
+    }
+    out
+}
+
+priv fn components(path: str) -> Vec<clot.Part> needs { std.sys.Fs } fails { clot.Fault } {
+    let raw = try { read(path, TEXT_MAX)? } catch {
+        e => match e.kind {
+            .Missing => fail bad("$path is missing")
+            _ => fail e
+        }
+    }
+    let doc = try { std.json.Doc.parse_bytes(raw)? } catch { std.json.Bad { .. } => fail bad("$path is not JSON") }
+    let root = doc.root()
+    if !(root.get("formatVersion") is .Some(f) && f.as_u64() is .Some(1)) { fail bad("$path has an unknown format") }
+    let out: Vec<clot.Part> = []
+    if root.get("components") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(part) {
+            let uid = if part.get("uid") is .Some(u) { u.as_str() ?? "" } else { "" }
+            let version = if part.get("version") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let auto = part.get("dependencyOnly") is .Some(d) && d.as_bool() is .Some(true)
+            let off = part.get("disabled") is .Some(o) && o.as_bool() is .Some(true)
+            // Prism ignores the switch on a part that something else needs.
+            let on = !off || auto || uid == "net.minecraft"
+            out.push(clot.Part { uid, version, auto, on })
+        }
+    }
+    out
+}
+
+priv fn number(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n = (n << 8) | b[i].to_u64() }
+    n
+}
+
+pub fn biome_of(s: str) -> clot.Biome {
+    match s {
+        "snow" => .Snow
+        "desert" => .Desert
+        "nether" => .Nether
+        "end" => .End
+        _ => .Forest
+    }
+}
+
+pub fn biome_name(b: clot.Biome) -> str {
+    match b {
+        .Forest => "forest"
+        .Snow => "snow"
+        .Desert => "desert"
+        .Nether => "nether"
+        .End => "end"
+    }
+}
+
+priv fn mods_of(s: str) -> Vec<clot.Material> {
+    let out: Vec<clot.Material> = []
+    for part in s.split(",") {
+        match part.trim() {
+            "world" => out.push(.World)
+            "speed" => out.push(.Speed)
+            "tech" => out.push(.Tech)
+            "magic" => out.push(.Magic)
+            "interface" => out.push(.Interface)
+            "library" => out.push(.Library)
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Makes a Prism-compatible instance and returns it. The id comes from the name and is unique.
+/// `more` holds the mod loader, if any.
+pub fn create(dirs: clot.Dirs, name: str, version: str, biome: clot.Biome, more: Vec<clot.Part>) -> clot.Instance needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let (id, cfg) = draft(dirs, name, version, biome, more)?
+    let dir = "${dirs.data}/instances/$id"
+    errdefer { let _ = try std.sys.Fs.remove_tree(dir) }
+    // Last, because a directory without it is not an instance yet.
+    write("$dir/instance.cfg", cfg)?
+    instance(dirs, id)?
+}
+
+/// `create` without its last step: the id and the text of the `instance.cfg` still to be written. Until then
+/// nothing lists the directory, and a caller that fails removes it.
+pub fn draft(dirs: clot.Dirs, name: str, version: str, biome: clot.Biome, more: Vec<clot.Part>) -> (str, str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let title = name.trim()
+    let n = title.char_count()
+    if n == 0 || n > 64 { fail refused("an instance name has 1 to 64 characters") }
+    for c: u32 in title.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { fail refused("an instance name has no control characters") }
+    }
+    if version.trim().is_empty() { fail refused("an instance needs a Minecraft version") }
+    let seed = try { number(std.sys.Random.bytes(8)?) } catch { e => fail clot.Fault { kind: .Disk, detail: "no random seed: ${e.code}" } }
+    let id = claim("${dirs.data}/instances", base_id(title))?
+    let dir = "${dirs.data}/instances/$id"
+    errdefer { let _ = try std.sys.Fs.remove_tree(dir) }
+    try { std.sys.Fs.create_dir("$dir/minecraft")? } catch { e => fail disk(e, dir) }
+    write("$dir/mmc-pack.json", pack_text(version, more))?
+    (id, "[General]\nConfigVersion=1.3\nInstanceType=OneSix\niconKey=default\nname=${clot.ini.quoted(title)}\nClotBiome=${biome_name(biome)}\nClotSeed=$seed\nClotMods=\n")
+}
+
+/// The `mmc-pack.json` of a new instance.
+pub fn pack_text(version: str, more: Vec<clot.Part>) -> str {
+    let pack = std.json.Writer.new()
+    pack.object { mut w =>
+        w.field_u64("formatVersion", 1)
+        w.field_array("components") { mut list =>
+            list.object { mut part =>
+                part.field_str("uid", "net.minecraft")
+                part.field_str("version", version.trim())
+                part.field_bool("important", true)
+            }
+            for p in more {
+                list.object { mut part =>
+                    part.field_str("uid", p.uid)
+                    part.field_str("version", p.version)
+                }
+            }
+        }
+    }
+    pack.finish()
+}
+
+/// Creates the first free directory out of `base`, `base(1)`, `base(2)` and so on, as Prism does.
+priv fn claim(root: str, base: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    try { std.sys.Fs.make_dir_all(root)? } catch { e => fail disk(e, root) }
+    let taken: Set<str> = Set.new()
+    for entry in listing(root)? { taken.insert(entry.name.lower()) }
+    for n in 0..ID_TRIES {
+        let id = if n == 0 { base.clone() } else { "$base($n)" }
+        if taken.contains(id.lower()) { continue }
+        let mine = try { std.sys.Fs.create_dir("$root/$id")?; true } catch {
+            e => match e.kind {
+                .Exists => false
+                _ => fail disk(e, root)
+            }
+        }
+        if mine { return id }
+    }
+    fail refused("too many instances named $base")
+}
+
+priv fn base_id(name: str) -> str {
+    let out = ""
+    for c: u32 in name.chars() {
+        // Prism's list, then characters that are invisible or turn the text around.
+        let bad = c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
+        out.push_scalar(if bad || (c < 0x80 && "<>:\"|?*!\\/".contains(std.text.from_scalar(c))) { 0x2d } else { c })
+    }
+    if out.starts_with(".") { out = "-${out[1..]}" }
+    out = out[0..out.floor_char_boundary(ID_BYTES)].trim()
+    if out.ends_with(".") { out = "${out[0..out.len() - 1]}-" }
+    let stem = out.lower().split(".")[0].trim()
+    if DEVICES.contains(" $stem ") { "_$out" } else { out }
+}
+
+/// Adds play time and the last start to `instance.cfg`, keeping every other line as it was.
+pub fn record_play(dirs: clot.Dirs, id: str, started_ms: u64, seconds: u64) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let path = "${home(dirs, id)?}/instance.cfg"
+    let held = lock(dirs)?
+    defer std.sys.Fs.close_quiet(move held)
+    let raw = read(path, TEXT_MAX)?
+    let total = clot.ini.count_of(clot.ini.ini_of(raw), raw, "totalTimePlayed").saturating_add(seconds)
+    raw = clot.ini.with_number(raw, "lastLaunchTime", started_ms)
+    raw = clot.ini.with_number(raw, "totalTimePlayed", total)
+    raw = clot.ini.with_number(raw, "lastTimePlayed", seconds)
+    // An unclosed quote swallows whatever is added after it.
+    let now = clot.ini.ini_of(raw)
+    if clot.ini.count_of(now, raw, "lastLaunchTime") != started_ms || clot.ini.count_of(now, raw, "totalTimePlayed") != total || clot.ini.count_of(now, raw, "lastTimePlayed") != seconds {
+        fail bad("$path is malformed")
+    }
+    write(path, raw)?
+}
+
+/// What the window remembers between starts, in `window.json`.
+@derive(Copy, std.Json)
+priv struct Look { night: bool }
+
+/// The saved theme. Night when nothing readable is saved: a theme is not worth an error.
+pub fn night(dirs: clot.Dirs) -> bool needs { std.sys.Fs } {
+    let raw = read("${dirs.data}/window.json", TEXT_MAX) catch { clot.Fault { .. } => return true }
+    let look = std.json.decode_bytes<Look>(raw) catch { std.json.Bad { .. } => return true }
+    look.night
+}
+
+pub fn keep_night(dirs: clot.Dirs, on: bool) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    write("${dirs.data}/window.json", std.json.encode(Look { night: on }))?
+}

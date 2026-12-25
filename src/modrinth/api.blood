@@ -1,0 +1,422 @@
+namespace clot.modrinth
+
+priv const API: str = "https://api.modrinth.com/v2"
+/// The largest answer. A long list of versions without its changelogs has a few megabytes.
+priv const ANSWER_MAX: u64 = 16u64 << 20
+priv const CACHE_MAX: u64 = 32u64 << 20
+priv const FRESH_NS: i64 = 600_000_000_000
+/// Names in one list of an answer, files and dependencies of one version, versions in one list.
+priv const NAMES_MAX: u64 = 2000
+priv const FILES_MAX: u64 = 200
+priv const VERSIONS_MAX: u64 = 10_000
+/// Sums and ids in one question.
+priv const SUMS: u64 = 100
+priv const IDS: u64 = 50
+
+priv struct File { name: str, url: str, sha512: str, size: u64, primary: bool }
+
+/// A dependency. Either id may be missing.
+priv struct Need { project: str, version: str, file: str, kind: str }
+
+/// One version of a project.
+priv struct Edition {
+    id: str
+    project: str
+    number: str
+    channel: str
+    released: str
+    /// Nanoseconds since 1970, 0 when the date is not one.
+    at: i64
+    games: Vec<str>
+    loaders: Vec<str>
+    files: Vec<File>
+    needs: Vec<Need>
+}
+
+priv struct Project {
+    id: str
+    slug: str
+    kind: clot.Kind
+    title: str
+    author: str
+    summary: str
+    icon: str
+    side: str
+    downloads: u64
+    material: Option<clot.Material>
+    picture: str
+}
+
+/// What a version has to match to run in an instance.
+pub struct Fit { pub game: str, pub loaders: Vec<str> }
+
+priv fn refused(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }
+
+priv fn bad(detail: str) -> clot.Fault { clot.Fault { kind: .BadData, detail: detail.clone() } }
+
+pub fn escaped(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+/// An id or a slug. It comes from answers, indexes and the command line, and becomes a part of an address.
+priv fn checked(id: str) -> str fails { clot.Fault } {
+    let b: [u8] = id
+    let ok = b.len() > 0 && b.len() <= 64 && id != "." && id != ".."
+    for c in b { if c <= ' ' || c > '~' || c == '/' || c == '\\' { ok = false } }
+    if !ok { fail refused("not a project or version on Modrinth: ${id[0..id.floor_char_boundary(std.num.min<u64>(id.len(), 80))]}") }
+    id.clone()
+}
+
+/// Asks once in ten minutes, and without a connection takes the last answer, however old. Only what is newest now
+/// is never told from an old answer. `body` makes it a POST.
+/// The first line of a cached answer is its time.
+priv fn ask(dirs: clot.Dirs, url: str, body: str, job: clot.Job) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let dir = "${dirs.data}/cache/modrinth"
+    let path = "$dir/${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$url\n$body")))}"
+    let old = clot.store.read(path, ANSWER_MAX + 32) ?? []
+    let cut = std.bytes.find_byte(old, 0, old.len(), '\n')
+    // One that cannot be read is asked for again.
+    let whole = cut < old.len() && try { !std.json.Doc.parse_bytes(old[cut + 1..])?.is_empty() } catch { std.json.Bad { .. } => false }
+    if whole {
+        let then = std.num.parse_i64(std.text.from_utf8_lossy(old[0..cut])) ?? std.i64.MAX
+        let now = std.sys.Clock.wall().ns
+        if then <= now && now - then < FRESH_NS { return old[cut + 1..].to_vec() }
+    }
+    let raw = try { if body.is_empty() { clot.net.get(url, ANSWER_MAX, job)? } else { clot.net.post(url, body, ANSWER_MAX, job)? } } catch {
+        f => {
+            if f.kind != .Offline || !whole || url.ends_with("/update") { fail f }
+            return old[cut + 1..].to_vec()
+        }
+    }
+    let _ = std.json.Doc.parse_bytes(raw) catch { e => fail bad("$url: ${e.format()}") }
+    let entry = std.bytes.of_str("${std.sys.Clock.wall().ns}\n")
+    entry.append_copy(raw)
+    // Without the cache everything still works, only slower.
+    clot.store.write(path, entry) ?? ()
+    trim(dir, CACHE_MAX)
+    raw
+}
+
+/// Removes the oldest files of the cache until the rest takes at most `max` bytes on disk.
+priv fn trim(dir: str, max: u64) needs { std.sys.Fs } {
+    let all: Vec<(i64, u64, str)> = []
+    let total = 0u64
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let st = std.sys.Fs.lstat("$dir/${e.name}") catch { std.sys.IoError { .. } => continue }
+        if st.kind != .File { continue }
+        // Many tiny answers cost a block each, which also bounds their count.
+        let size = (st.len + 4095) / 4096 * 4096
+        total += size
+        all.push((st.modified.ns, size, e.name.clone()))
+    }
+    if total <= max { return }
+    all.sort()
+    for (_, size, name) in all {
+        if total <= max { break }
+        std.sys.Fs.remove("$dir/$name") ?? ()
+        total -= size
+    }
+}
+
+priv fn text(n: std.json.DocNode, key: str) -> str {
+    let .Some(v) = n.get(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn count(n: std.json.DocNode, key: str) -> u64 {
+    let .Some(v) = n.get(key) else { return 0 }
+    v.as_u64() ?? 0
+}
+
+priv fn names(n: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = n.get(key) else { return out }
+    let it = list.elems()
+    while out.len() < NAMES_MAX && it.next(list) is .Some(x) { if x.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+/// The parts of a version that Clot uses. Nothing when it could not be installed anyway.
+priv fn edition(n: std.json.DocNode) -> Option<Edition> {
+    let released = text(n, "date_published")
+    let e = Edition {
+        id: text(n, "id")
+        project: text(n, "project_id")
+        number: text(n, "version_number")
+        channel: text(n, "version_type")
+        released: released
+        at: try { std.time.parse_rfc3339(released)?.ns } catch { std.Malformed { .. } => 0 }
+        games: names(n, "game_versions")
+        loaders: names(n, "loaders")
+        files: []
+        needs: []
+    }
+    if n.get("files") is .Some(list) {
+        let it = list.elems()
+        while e.files.len() < FILES_MAX && it.next(list) is .Some(x) {
+            let sha512 = if x.get("hashes") is .Some(h) { text(h, "sha512").lower() } else { "" }
+            let f = File { name: text(x, "filename"), url: text(x, "url"), sha512, size: count(x, "size"), primary: if x.get("primary") is .Some(p) { p.as_bool() ?? false } else { false } }
+            if named(f.name) && f.sha512.len() == 128 && std.enc.is_lower_hex(f.sha512) { e.files.push(f) }
+        }
+    }
+    if n.get("dependencies") is .Some(list) {
+        let it = list.elems()
+        while e.needs.len() < NAMES_MAX && it.next(list) is .Some(x) {
+            e.needs.push(Need { project: text(x, "project_id"), version: text(x, "version_id"), file: text(x, "file_name"), kind: text(x, "dependency_type") })
+        }
+    }
+    if e.id.is_empty() || e.project.is_empty() || e.files.is_empty() { return .None }
+    if e.channel != "release" && e.channel != "beta" { e.channel = "alpha" }
+    .Some(e)
+}
+
+/// Whether a file of this name may lie in a directory of the game. `.disabled` and a leading dot mean something there.
+priv fn named(name: str) -> bool {
+    let safe = try { !clot.content.plain(name)?.is_empty() } catch { clot.Fault { .. } => false }
+    if !safe || name.len() > 200 || name.starts_with(".") || name.lower().ends_with(".disabled") { return false }
+    for c in std.bytes.of_str(name) { if c < ' ' || c == 0x7f { return false } }
+    true
+}
+
+/// The file the author marked, else the first.
+priv fn main_file(e: Edition) -> File {
+    for f in e.files { if f.primary { return f.clone() } }
+    e.files[0].clone()
+}
+
+pub fn kind_name(k: clot.Kind) -> str {
+    match k {
+        .Mod => "mod"
+        .Resources => "resourcepack"
+        .Shader => "shader"
+        .Pack => "modpack"
+    }
+}
+
+priv fn kind_of(name: str) -> Option<clot.Kind> {
+    let all: [clot.Kind; 4] = [.Mod, .Resources, .Shader, .Pack]
+    for k in all { if kind_name(k) == name { return .Some(k) } }
+    .None
+}
+
+/// A project, or a hit of a search, which names its fields a little differently.
+priv fn project(n: std.json.DocNode) -> Option<Project> {
+    let .Some(kind) = kind_of(text(n, "project_type")) else { return .None }
+    let id = text(n, "id")
+    if id.is_empty() { id = text(n, "project_id") }
+    if id.is_empty() { return .None }
+    let categories = names(n, "categories")
+    for c in names(n, "additional_categories") { categories.push(c.clone()) }
+    let icon = text(n, "icon_url")
+    let picture = text(n, "featured_gallery")
+    if picture.is_empty() && n.get("gallery") is .Some(list) {
+        let it = list.elems()
+        if it.next(list) is .Some(x) { picture = x.as_str() ?? text(x, "url") }
+    }
+    .Some(Project {
+        id: id
+        slug: text(n, "slug")
+        kind: kind
+        title: text(n, "title")
+        author: text(n, "author")
+        summary: text(n, "description")
+        icon: if icon.starts_with("https://cdn.modrinth.com/") { icon } else { "" }
+        side: side_of(text(n, "client_side"), text(n, "server_side"))
+        downloads: count(n, "downloads")
+        material: material_of(categories)
+        picture: if picture.starts_with("https://cdn.modrinth.com/") { picture } else { "" }
+    })
+}
+
+priv fn side_of(client: str, server: str) -> str {
+    let c = client == "required" || client == "optional"
+    let s = server == "required" || server == "optional"
+    if c && s { "both" } else if c { "client" } else if s { "server" } else { "" }
+}
+
+/// A project has several categories. The first material in this order that has one of them wins.
+priv fn material_of(categories: Vec<str>) -> Option<clot.Material> {
+    let table: Vec<(clot.Material, str)> = [
+        (.Library, " library "),
+        (.Speed, " optimization "),
+        (.Magic, " magic "),
+        (.Tech, " technology storage transportation equipment game-mechanics "),
+        (.World, " worldgen adventure mobs food decoration "),
+        (.Interface, " utility management social economy minigame cursed "),
+    ]
+    for (m, words) in table { for c in categories { if words.contains(" $c ") { return .Some(m) } } }
+    .None
+}
+
+pub fn material_name(m: clot.Material) -> str {
+    match m {
+        .World => "world"
+        .Speed => "speed"
+        .Tech => "tech"
+        .Magic => "magic"
+        .Interface => "interface"
+        .Library => "library"
+    }
+}
+
+/// What the instance is, in Modrinth's words, its own loader first.
+pub fn fit_of(dirs: clot.Dirs, id: str) -> Fit needs { std.sys.Fs } fails { clot.Fault } {
+    let f = Fit { game: "", loaders: [] }
+    for p in clot.store.parts(dirs, id)? {
+        match p.uid {
+            "net.minecraft" => { f.game = p.version.clone() }
+            "org.quiltmc.quilt-loader" => f.loaders.push("quilt")
+            "net.fabricmc.fabric-loader" => f.loaders.push("fabric")
+            "net.neoforged" => f.loaders.push("neoforge")
+            "net.minecraftforge" => f.loaders.push("forge")
+            _ => ()
+        }
+    }
+    if f.game.is_empty() { fail bad("$id has no game version") }
+    if f.loaders.contains("quilt") && !f.loaders.contains("fabric") { f.loaders.push("fabric") }
+    if f.game == "1.20.1" && f.loaders.contains("neoforge") && !f.loaders.contains("forge") { f.loaders.push("forge") }
+    f.game = f.game.replace(" Pre-Release ", "-pre").replace(" ", "-")
+    f
+}
+
+/// The loaders a file of this kind may name. Only mods depend on one.
+pub fn loaders_for(f: Fit, kind: clot.Kind) -> Vec<str> fails { clot.Fault } {
+    if kind != .Mod { return [] }
+    if f.loaders.is_empty() { fail refused("the instance has no mod loader, so no mod fits it") }
+    f.loaders.clone()
+}
+
+priv fn fits(e: Edition, game: str, loaders: Vec<str>) -> bool {
+    e.games.contains(game) && (loaders.is_empty() || loaders.any(|l| e.loaders.contains(l)))
+}
+
+/// The projects with these ids or slugs that Modrinth still shows.
+priv fn projects(dirs: clot.Dirs, ids: Vec<str>, job: clot.Job) -> Vec<Project> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let out: Vec<Project> = []
+    for part in batches(ids, IDS) {
+        for id in part { let _ = checked(id)? }
+        let raw = ask(dirs, "$API/projects?ids=${escaped(std.json.encode(part))}", "", job)?
+        let doc = std.json.Doc.parse_bytes(raw) catch { e => fail bad(e.format()) }
+        let list = doc.root()
+        let it = list.elems()
+        let most = out.len() + part.len()
+        while out.len() < most && it.next(list) is .Some(x) {
+            if project(x) is .Some(p) && part.any(|id| called(p, id)) { out.push(p) }
+        }
+    }
+    out
+}
+
+/// Sorted and each once, so the same question has the same key in the cache.
+priv fn batches(all: Vec<str>, size: u64) -> Vec<Vec<str>> {
+    let sorted = all.clone()
+    sorted.sort()
+    let out: Vec<Vec<str>> = []
+    let last = ""
+    for x in sorted {
+        if x == last { continue }
+        last = x.clone()
+        if out.is_empty() || out[out.len() - 1].len() == size { out.push([]) }
+        let at = out.len() - 1
+        out[at].push(x.clone())
+    }
+    out
+}
+
+/// Modrinth finds slugs in any case.
+priv fn called(p: Project, id: str) -> bool { p.id == id || p.slug.lower() == id.lower() }
+
+priv fn one(all: Vec<Project>, id: str) -> Option<Project> {
+    for p in all { if called(p, id) { return .Some(p.clone()) } }
+    .None
+}
+
+/// The versions of a project that fit, newest first. Without a game all of them.
+priv fn editions(dirs: clot.Dirs, project: str, game: str, loaders: Vec<str>, job: clot.Job) -> Vec<Edition> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let raw = ask(dirs, editions_url(checked(project)?, game, loaders), "", job)?
+    let doc = std.json.Doc.parse_bytes(raw) catch { e => fail bad(e.format()) }
+    let list = doc.root()
+    let out: Vec<Edition> = []
+    let it = list.elems()
+    while out.len() < VERSIONS_MAX && it.next(list) is .Some(x) {
+        if edition(x) is .Some(e) && (game.is_empty() || fits(e, game, loaders)) { out.push(e) }
+    }
+    out.sort_by { (a: Edition, b: Edition) -> std.Ordering => b.at.cmp(a.at) }
+    out
+}
+
+priv fn editions_url(project: str, game: str, loaders: Vec<str>) -> str {
+    let url = "$API/project/${escaped(project)}/version?include_changelog=false"
+    if !game.is_empty() { url.push("&game_versions=${escaped(std.json.encode<Vec<str>>([game.clone()]))}") }
+    if !loaders.is_empty() { url.push("&loaders=${escaped(std.json.encode(loaders))}") }
+    url
+}
+
+priv fn edition_by(dirs: clot.Dirs, id: str, job: clot.Job) -> Edition needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let raw = ask(dirs, "$API/version/${escaped(checked(id)?)}", "", job)?
+    let doc = std.json.Doc.parse_bytes(raw) catch { e => fail bad(e.format()) }
+    let .Some(e) = edition(doc.root()) else { fail bad("version $id on Modrinth has no usable file") }
+    e
+}
+
+/// The versions with these ids that Modrinth still shows, in as few questions as possible.
+priv fn editions_by(dirs: clot.Dirs, ids: Vec<str>, job: clot.Job) -> Vec<Edition> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let out: Vec<Edition> = []
+    for part in batches(ids, IDS) {
+        for id in part { let _ = checked(id)? }
+        let raw = ask(dirs, "$API/versions?ids=${escaped(std.json.encode(part))}", "", job)?
+        let doc = std.json.Doc.parse_bytes(raw) catch { e => fail bad(e.format()) }
+        let list = doc.root()
+        let it = list.elems()
+        let most = out.len() + part.len()
+        while out.len() < most && it.next(list) is .Some(x) { if edition(x) is .Some(e) && part.contains(e.id) { out.push(e) } }
+    }
+    out
+}
+
+/// Which version each sum belongs to. With `game` instead the newest one for it and `loaders`.
+priv fn by_sums(dirs: clot.Dirs, sums: Vec<str>, game: str, loaders: Vec<str>, stable: bool, job: clot.Job) -> Vec<(str, Edition)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let out: Vec<(str, Edition)> = []
+    for part in batches(sums, SUMS) {
+        let raw = ask(dirs, "$API/version_files${if game.is_empty() { "" } else { "/update" }}", sums_body(part, game, loaders, stable), job)?
+        let doc = std.json.Doc.parse_bytes(raw) catch { e => fail bad(e.format()) }
+        for sum in part { if doc.root().get(sum) is .Some(x) && edition(x) is .Some(e) { out.push((sum.clone(), e)) } }
+    }
+    out
+}
+
+priv fn sums_body(sums: Vec<str>, game: str, loaders: Vec<str>, stable: bool) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut o =>
+        o.field("hashes", sums)
+        o.field_str("algorithm", "sha512")
+        if !game.is_empty() { o.field<Vec<str>>("game_versions", [game.clone()]) }
+        if !loaders.is_empty() { o.field("loaders", loaders) }
+        if stable { o.field<Vec<str>>("version_types", ["release"]) }
+    }
+    w.finish()
+}
+
+priv fn found(e: Edition, f: File, p: Project) -> Found {
+    Found {
+        note: clot.content.Note {
+            kind: p.kind
+            file: f.name.clone()
+            name: p.title.clone()
+            side: p.side.clone()
+            url: f.url.clone()
+            sha512: f.sha512.clone()
+            size: f.size
+            site: .Modrinth
+            project: p.id.clone()
+            version_id: e.id.clone()
+            number: e.number.clone()
+            channel: e.channel.clone()
+            loaders: e.loaders.clone()
+            games: e.games.clone()
+        }
+        material: p.material
+    }
+}

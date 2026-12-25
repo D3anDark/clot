@@ -1,0 +1,253 @@
+namespace clot.jar
+
+// The files in which mods describe themselves, one function per format.
+
+/// Longest id and version kept.
+priv const WORD_MAX: u64 = 256
+priv const MODS_MAX: u64 = 100
+/// Entries of one `needs`, `breaks` or `provides`.
+pub const LIST_MAX: u64 = 4096
+
+priv fn malformed(file: str) -> clot.Fault { clot.Fault { kind: .BadData, detail: "$file is malformed" } }
+
+/// Loaders accept raw line breaks and tabs inside strings, which JSON forbids.
+priv fn tidy_json(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let i = if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { 3u64 } else { 0u64 }
+    let inside = false
+    while i < raw.len() {
+        let c = raw[i]
+        if inside && c == '\\' && i + 1 < raw.len() && raw[i + 1] >= 32 {
+            out.push(c)
+            i += 1
+            out.push(raw[i])
+        } else if inside && c < 32 {
+            if c == '\n' {
+                out.push('\\')
+                out.push('n')
+            } else { out.push(' ') }
+        } else {
+            if c == '"' { inside = !inside }
+            out.push(c)
+        }
+        i += 1
+    }
+    out
+}
+
+/// `tidy` comes from `tidy_json`.
+priv fn json(tidy: [u8], file: str) -> std.json.Doc from { tidy } fails { clot.Fault } {
+    std.json.Doc.parse_bytes(tidy) catch { std.json.Bad { .. } => fail malformed(file) }
+}
+
+priv fn text(n: std.json.DocNode, key: str) -> str {
+    let .Some(v) = n.get(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+/// An id or a version. Empty when it is absurdly long or a placeholder the build never filled in.
+priv fn word(raw: str) -> str { if raw.len() > WORD_MAX || raw.contains("$${") { "" } else { raw.trim() } }
+
+priv fn want(mut to: Vec<Wants>, id: str, move range: str) {
+    let short = word(id)
+    if !short.is_empty() && to.len() < LIST_MAX { to.push(Wants { id: short, range }) }
+}
+
+priv fn named(id: str, name: str, version: str, loaders: Vec<str>) -> About {
+    let title = name.trim()
+    About { id: id.clone(), name: if title.is_empty() { id.clone() } else { title }, version: word(version), loaders: loaders.clone(), needs: [], breaks: [], provides: [] }
+}
+
+/// A string, or the strings of an array with `sep` between them. Anything else stays JSON, which no range parser takes.
+priv fn ranges(n: std.json.DocNode, sep: str) -> str {
+    if n.as_str() is .Some(s) { return s }
+    if !n.is_array() { return n.encode() }
+    let all: Vec<str> = []
+    let it = n.elems()
+    while it.next(n) is .Some(e) { all.push(e.as_str() ?? e.encode()) }
+    std.text.join(all, sep)
+}
+
+pub fn fabric(raw: [u8]) -> Vec<About> fails { clot.Fault } {
+    let tidy = tidy_json(raw)
+    let doc = json(tidy, "fabric.mod.json")?
+    let root = doc.root()
+    let id = word(text(root, "id"))
+    if id.is_empty() { fail malformed("fabric.mod.json") }
+    let a = named(id, text(root, "name"), text(root, "version"), ["fabric"])
+    // The game does not load a mod for servers, so nothing it asks for matters.
+    if text(root, "environment") != "server" {
+        for key in ["depends", "breaks"] {
+            if root.get(key) is .Some(n) {
+                let it = n.fields()
+                while it.next(n) is .Some(f) {
+                    let range = ranges(f.value, " || ")
+                    if key == "depends" { want(mut a.needs, f.key_str(), range) } else { want(mut a.breaks, f.key_str(), range) }
+                }
+            }
+        }
+    }
+    if root.get("provides") is .Some(n) {
+        let it = n.elems()
+        while it.next(n) is .Some(e) { provide_id(mut a, e.as_str() ?? "") }
+    }
+    [a]
+}
+
+pub fn provide_id(mut a: About, id: str) {
+    let short = word(id)
+    if !short.is_empty() && a.provides.len() < LIST_MAX { a.provides.push(short) }
+}
+
+pub fn quilt(raw: [u8]) -> Vec<About> fails { clot.Fault } {
+    let tidy = tidy_json(raw)
+    let doc = json(tidy, "quilt.mod.json")?
+    let top = doc.root()
+    let .Some(root) = top.get("quilt_loader") else { fail malformed("quilt.mod.json") }
+    let id = word(text(root, "id"))
+    if id.is_empty() { fail malformed("quilt.mod.json") }
+    let name = if root.get("metadata") is .Some(m) { text(m, "name") } else { "" }
+    let a = named(id, name, text(root, "version"), ["quilt"])
+    let side = if top.get("minecraft") is .Some(m) { text(m, "environment") } else { "" }
+    if side != "dedicated_server" {
+        for key in ["depends", "breaks"] {
+            let .Some(n) = root.get(key) else { continue }
+            if !n.is_array() { continue }
+            let it = n.elems()
+            while it.next(n) is .Some(e) {
+                let .Some(w) = quilt_want(e) else { continue }
+                if key == "depends" { want(mut a.needs, w.id, w.range.clone()) } else { want(mut a.breaks, w.id, w.range.clone()) }
+            }
+        }
+    }
+    if root.get("provides") is .Some(n) {
+        let it = n.elems()
+        while it.next(n) is .Some(e) { provide_id(mut a, bare(e.as_str() ?? text(e, "id"))) }
+    }
+    [a]
+}
+
+/// Quilt allows `group:id`.
+priv fn bare(id: str) -> str {
+    let parts = id.split(":")
+    parts[parts.len() - 1].clone()
+}
+
+/// Nothing for what depends on something else: an optional one, one with `unless`, a choice of several.
+priv fn quilt_want(e: std.json.DocNode) -> Option<Wants> {
+    if e.as_str() is .Some(id) { return .Some(Wants { id: bare(id), range: "*" }) }
+    if !e.is_object() || e.get("unless").is_some() { return .None }
+    if e.get("optional") is .Some(o) && o.as_bool() != .Some(false) { return .None }
+    let id = bare(text(e, "id"))
+    let range = if e.get("versions") is .Some(v) {
+        if v.len() != 1 { ranges(v, " || ") }
+        else if v.get("any") is .Some(any) { ranges(any, " || ") }
+        else if v.get("all") is .Some(all) { ranges(all, " ") }
+        else { ranges(v, " || ") }
+    } else { "*" }
+    .Some(Wants { id, range })
+}
+
+// Forge and NeoForge
+
+priv fn member(v: toml.Value, key: str) -> Option<toml.Value> {
+    let .Table { entries } = v else { return .None }
+    for e in entries {
+        if e.key == key { return .Some(e.value.clone()) }
+    }
+    .None
+}
+
+priv fn members(v: toml.Value, key: str) -> Vec<toml.Value> {
+    if member(v, key) is .Some(.Array { items }) { items.clone() } else { [] }
+}
+
+priv fn string(v: toml.Value, key: str) -> str {
+    if member(v, key) is .Some(.Str { v: s }) { s.clone() } else { "" }
+}
+
+/// `file` is `mods.toml` or `neoforge.mods.toml`, `built` the version from the manifest.
+pub fn forge(raw: [u8], file: str, built: str) -> Vec<About> fails { clot.Fault } {
+    let doc = toml.parse_bytes(raw) catch { toml.Error { .. } => fail malformed(file) }
+    let neo = file == "neoforge.mods.toml"
+    let out: Vec<About> = []
+    let all = members(doc, "mods")
+    if all.is_empty() || all.len() > MODS_MAX { fail malformed(file) }
+    let deps = member(doc, "dependencies") ?? toml.Value.Table { entries: [] }
+    let asks_forge = false
+    let asks_neo = false
+    for m in all {
+        let id = word(string(m, "modId"))
+        if id.is_empty() { fail malformed(file) }
+        let a = named(id, string(m, "displayName"), string(m, "version").replace("$${file.jarVersion}", built), [])
+        for d in members(deps, id) {
+            let other = string(d, "modId")
+            asks_forge = asks_forge || other == "forge"
+            asks_neo = asks_neo || other == "neoforge"
+            if string(d, "side").upper() == "SERVER" { continue }
+            let kind = string(d, "type").lower()
+            let must = match member(d, "mandatory") {
+                .Some(.Bool { v }) => v && (kind.is_empty() || kind == "required")
+                _ => kind == "required" || (neo && kind.is_empty())
+            }
+            if must { want(mut a.needs, other, string(d, "versionRange")) }
+            // Forge itself does not know this word.
+            if neo && kind == "incompatible" { want(mut a.breaks, other, string(d, "versionRange")) }
+        }
+        out.push(a)
+    }
+    // NeoForge read `mods.toml` until 1.20.4, so the name of the file does not decide.
+    let loaders: Vec<str> = if neo || (asks_neo && !asks_forge) { ["neoforge"] } else if asks_forge && !asks_neo { ["forge"] } else { ["forge", "neoforge"] }
+    out.map(|a: About| About { loaders: loaders.clone(), ..a.clone() })
+}
+
+/// The version a build wrote into `META-INF/MANIFEST.MF`, where a line goes on after a line break and a space.
+pub fn built_version(raw: [u8]) -> str {
+    let whole = std.text.from_utf8_lossy(raw).replace("\r\n", "\n").replace("\n ", "")
+    let key = "implementation-version:"
+    for line in whole.lines() {
+        if line.lower().starts_with(key) {
+            let v = line[key.len()..].trim()
+            // What an unfinished build script leaves there.
+            return if v.contains("task ':jar' property") { "" } else { word(v) }
+        }
+    }
+    ""
+}
+
+/// Forge up to 1.12.
+pub fn old_forge(raw: [u8]) -> Vec<About> fails { clot.Fault } {
+    let tidy = tidy_json(raw)
+    let doc = json(tidy, "mcmod.info")?
+    let root = doc.root()
+    let list = if root.is_array() { root } else { root.get("modList") ?? root.get("modlist") ?? fail malformed("mcmod.info") }
+    let out: Vec<About> = []
+    let it = list.elems()
+    while out.len() < MODS_MAX && it.next(list) is .Some(m) {
+        let id = word(text(m, "modid"))
+        if id.is_empty() { continue }
+        let name = text(m, "name")
+        let a = named(id, if name == "Example Mod" { "" } else { name }, text(m, "version"), ["forge"])
+        // Without this Forge reads the requirements from the code, and the list is mere decoration.
+        let real = if m.get("useDependencyInformation") is .Some(u) { u.as_bool() == .Some(true) || u.as_str() == .Some("true") } else { false }
+        if real && m.get("requiredMods") is .Some(n) {
+            let needs = n.elems()
+            while needs.next(n) is .Some(e) {
+                let parts = (e.as_str() ?? "").split("@")
+                want(mut a.needs, parts[0], if parts.len() == 2 { parts[1].clone() } else { "" })
+            }
+        }
+        out.push(a)
+    }
+    out
+}
+
+pub fn litemod(raw: [u8]) -> Vec<About> fails { clot.Fault } {
+    let tidy = tidy_json(raw)
+    let doc = json(tidy, "litemod.json")?
+    let root = doc.root()
+    let id = word(text(root, "name"))
+    if id.is_empty() { fail malformed("litemod.json") }
+    let version = text(root, "version")
+    [named(id, id, if version.is_empty() { text(root, "revision") } else { version }, [])]
+}

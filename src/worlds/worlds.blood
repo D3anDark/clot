@@ -1,0 +1,314 @@
+namespace clot.worlds
+
+/// Worlds listed at most.
+priv const WORLDS: u64 = 1000
+
+/// Files and directories counted for the size of one world, and how deep.
+priv const SIZE_ENTRIES: u64 = 100_000
+
+priv const SIZE_DEPTH: u64 = 32
+
+priv const SHOTS: u64 = 5000
+
+/// Files looked at to find the newest screenshots.
+priv const SHOT_FILES: u64 = 100_000
+
+priv const SERVERS: u64 = 1000
+
+priv const NAME_CHARS: u64 = 128
+
+/// A host name of 253 bytes, a colon and a port.
+priv const ADDRESS_BYTES: u64 = 259
+
+priv fn refused(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }
+
+priv fn disk(e: std.sys.IoError, path: str) -> clot.Fault { clot.Fault { kind: .Disk, detail: "$path: ${e.kind}" } }
+
+/// The worlds of an instance, last played first. One that cannot be read shows its directory as the name.
+/// As in the game, a directory without a level.dat is no world. `size` is what `size_of` says.
+pub fn worlds(dirs: clot.Dirs, id: str) -> Vec<clot.World> needs { std.sys.Fs } fails { clot.Fault } {
+    let saves = "${clot.content.root(dirs, id)?}/saves"
+    let out: Vec<clot.World> = []
+    for e in entries(saves)? {
+        if out.len() == WORLDS { break }
+        let path = "$saves/${e.name}"
+        if e.kind == .Dir || e.kind == .Symlink { if world(path, e.name) is .Some(w) { out.push(w) } }
+    }
+    out.sort_by { a, b => b.last_played_ms.cmp(a.last_played_ms) }
+    out
+}
+
+/// An absent directory has no entries.
+priv fn entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { clot.Fault } {
+    // A name that is not UTF-8 has no `str` to show, and must not hide the others.
+    try { std.sys.Fs.list_lossless(dir)?.entries } catch { e => if e.kind == .NotFound { [] } else { fail disk(e, dir) } }
+}
+
+priv fn world(path: str, dir: str) -> Option<clot.World> needs { std.sys.Fs } {
+    let first = "$path/level.dat"
+    let old = "$path/level.dat_old"
+    let written = written_ms(first) ?? written_ms(old) ?? return .None
+    let w = level(first) ?? level(old) ?? clot.World { dir: "", name: "", version: "", mode: .Survival, last_played_ms: written, size: 0 }
+    w.dir = dir.clone()
+    if w.name.is_empty() { w.name = dir.clone() }
+    if w.last_played_ms == 0 { w.last_played_ms = written }
+    let left = SIZE_ENTRIES
+    w.size = size_of(path, 0, mut left)
+    .Some(w)
+}
+
+priv fn written_ms(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(ms_of(st))
+}
+
+priv fn ms_of(st: std.sys.Stat) -> u64 { if st.modified.ns < 0 { 0 } else { (st.modified.ns / 1_000_000).to_u64() } }
+
+/// Minecraft 26.1 moved `hardcore` into `difficulty_settings`; the other fields stayed. Any of them may be missing.
+priv fn level(path: str) -> Option<clot.World> needs { std.sys.Fs } {
+    try {
+        let raw = unpacked(clot.store.read(path, NBT_MAX)?)?
+        let .Some(data) = compound(raw, nbt_root(raw)?.body, "Data")? else { return .None }
+        let version = compound(raw, data.body, "Version")?
+        let rules = compound(raw, data.body, "difficulty_settings")? ?? data
+        let hard = (int_in(raw, rules.body, "hardcore")? ?? int_in(raw, data.body, "hardcore")? ?? 0) != 0
+        let played = int_in(raw, data.body, "LastPlayed")? ?? 0
+        .Some(clot.World {
+            dir: "",
+            name: shown(text_in(raw, data.body, "LevelName")? ?? ""),
+            version: if version is .Some(v) { shown(text_in(raw, v.body, "Name")? ?? "") } else { "" },
+            mode: if hard { .Hardcore } else { mode_of(int_in(raw, data.body, "GameType")? ?? 0) },
+            last_played_ms: if played < 0 { 0 } else { played.to_u64() },
+            size: 0,
+        })
+    } catch { clot.Fault { .. } => .None }
+}
+
+priv fn mode_of(n: i64) -> clot.Mode {
+    match n {
+        1 => .Creative
+        2 => .Adventure
+        3 => .Spectator
+        _ => .Survival
+    }
+}
+
+priv fn compound(raw: [u8], at: u64, name: str) -> Option<Tag> fails { clot.Fault } {
+    let t = find_tag(raw, at, name)? ?? return .None
+    if t.kind == 10 { .Some(t) } else { .None }
+}
+
+priv fn int_in(raw: [u8], at: u64, name: str) -> Option<i64> fails { clot.Fault } { tag_int(raw, find_tag(raw, at, name)? ?? return .None) }
+
+priv fn text_in(raw: [u8], at: u64, name: str) -> Option<str> fails { clot.Fault } { tag_text(raw, find_tag(raw, at, name)? ?? return .None) }
+
+/// Without color codes and control characters, at most `NAME_CHARS` long.
+priv fn shown(raw: str) -> str {
+    let out = ""
+    let n = 0u64
+    let code = false
+    for c: u32 in raw.chars() {
+        if n == NAME_CHARS { break }
+        if code {
+            code = false
+        } else if c == 0xa7 {
+            code = true
+        } else if c >= 0x20 && c != 0x7f {
+            std.text.push_scalar(mut out, c)
+            n += 1
+        }
+    }
+    out.trim().clone()
+}
+
+/// The bytes of the files below `dir`. Links are not followed, so a linked world has size 0. Past
+/// `SIZE_ENTRIES` or `SIZE_DEPTH`, or where a directory cannot be read, the rest is left out: the
+/// number then means "at least". Costs one lstat a file, and memory for the names of one path of directories.
+priv fn size_of(dir: str, depth: u64, mut left: u64) -> u64 needs { std.sys.Fs } {
+    if depth == SIZE_DEPTH { return 0 }
+    let own = std.sys.Fs.lstat(dir) catch { std.sys.IoError { .. } => return 0 }
+    if own.kind != .Dir { return 0 }
+    let sum = 0u64
+    for e in entries(dir) catch { clot.Fault { .. } => return 0 } {
+        if left == 0 { break }
+        left -= 1
+        let path = "$dir/${e.name}"
+        if e.kind == .Dir {
+            sum += size_of(path, depth + 1, mut left)
+        } else if e.kind == .File {
+            sum += if (try std.sys.Fs.lstat(path)) is .Ok(st) { st.len } else { 0 }
+        }
+    }
+    sum
+}
+
+/// The servers in the order of the game, without those it hides from its own list.
+pub fn servers(dirs: clot.Dirs, id: str) -> Vec<clot.Server> needs { std.sys.Fs } fails { clot.Fault } {
+    let path = "${clot.content.root(dirs, id)?}/servers.dat"
+    let raw = clot.store.read(path, NBT_MAX) catch { f => if f.kind == .Missing { return [] } else { fail f } }
+    known_servers(raw, path)?.filter { k => !k.hidden }.map { k => k.server.clone() }
+}
+
+/// An entry of servers.dat: a compound without a header at `body..end`.
+priv struct Known {
+    server: clot.Server
+    hidden: bool
+    body: u64
+    end: u64
+}
+
+priv fn known_servers(raw: [u8], path: str) -> Vec<Known> fails { clot.Fault } {
+    try { entries_of(raw)? } catch { f => fail clot.Fault { kind: f.kind, detail: "$path: ${f.detail}" } }
+}
+
+priv fn entries_of(raw: [u8]) -> Vec<Known> fails { clot.Fault } {
+    let out: Vec<Known> = []
+    let list = find_tag(raw, nbt_root(raw)?.body, "servers")? ?? return out
+    let .Some((n, first)) = compounds(raw, list) else { fail clot.Fault { kind: .BadData, detail: "servers is not a list of compounds" } }
+    if n > SERVERS { fail clot.Fault { kind: .BadData, detail: "more than $SERVERS servers" } }
+    let at = first
+    for _ in 0..n {
+        let end = compound_end(raw, at)?
+        out.push(Known {
+            server: clot.Server { name: text_in(raw, at, "name")? ?? "", address: text_in(raw, at, "ip")? ?? "" },
+            hidden: (int_in(raw, at, "hidden")? ?? 0) != 0,
+            body: at,
+            end: end,
+        })
+        at = end
+    }
+    out
+}
+
+/// Writes the list in this order. What the game keeps about a server, its picture included, stays. Holds the instance.
+/// An entry is found by its address, then by its name. Entries the game hides stay behind the list.
+/// Fails without a change when the file on disk is not understood or is a link.
+pub fn save_servers(dirs: clot.Dirs, id: str, list: Vec<clot.Server>) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let root = clot.content.root(dirs, id)?
+    let lock = clot.library.hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    clot.content.own_dir(root)?
+    let path = "$root/servers.dat"
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) { if st.kind == .Symlink { fail refused("$path is a link, so it was not changed") } }
+    // An unnamed empty compound is what the game starts from.
+    let raw: Vec<u8> = clot.store.read(path, NBT_MAX) catch { f => if f.kind == .Missing { [10, 0, 0, 0] } else { fail f } }
+    let old = known_servers(raw, path)?
+    let top = nbt_root(raw)?
+    if top.end != raw.len() { fail clot.Fault { kind: .BadData, detail: "$path: more data after the list" } }
+    let out = with_servers(raw, top, old, list)?
+    if out.len() > NBT_MAX { fail refused("the server list is larger than $NBT_MAX bytes") }
+    clot.store.write(path, out)?
+}
+
+priv fn with_servers(raw: [u8], top: Tag, old: Vec<Known>, list: Vec<clot.Server>) -> std.bytes.Bytes fails { clot.Fault } {
+    let hidden = old.filter { k => k.hidden }
+    if list.len() + hidden.len() > SERVERS { fail refused("more than $SERVERS servers") }
+    let from = matched(old, list)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1024)
+    out.push_bytes(raw[0..top.body])
+    let at = top.body
+    while next_tag(raw, at, 0)? is .Some(t) {
+        if !tag_is(raw, t, "servers") { out.push_bytes(raw[t.from..t.end]) }
+        at = t.end
+    }
+    put_head(mut out, 9, "servers")
+    out.push_byte(10)
+    out.push_u32_be((list.len() + hidden.len()).to_u32())
+    for i in 0..list.len() { put_server(mut out, raw, if from[i] is .Some(k) { .Some(old[k].body) } else { .None }, list[i])? }
+    for k in hidden { out.push_bytes(raw[k.body..k.end]) }
+    out.push_byte(0)
+    out
+}
+
+/// Which old entry each server continues. An exact match goes first, so two entries with one
+/// address do not swap their pictures.
+priv fn matched(old: Vec<Known>, list: Vec<clot.Server>) -> Vec<Option<u64>> {
+    let from: Vec<Option<u64>> = list.map { _ => .None }
+    let free = old.map { k => !k.hidden }
+    for pass in 0..3 {
+        for i in 0..list.len() {
+            for k in 0..old.len() {
+                if from[i].is_some() { break }
+                let name = old[k].server.name == list[i].name
+                let address = old[k].server.address == list[i].address
+                if free[k] && (if pass == 0 { name && address } else if pass == 1 { address } else { name }) {
+                    from[i] = .Some(k)
+                    free[k] = false
+                }
+            }
+        }
+    }
+    from
+}
+
+/// Copies every tag of the old entry at `old`, but a name or an address that differs. What did not
+/// change is not checked: the game accepted it.
+priv fn put_server(mut out: std.bytes.Bytes, raw: [u8], old: Option<u64>, s: clot.Server) fails { clot.Fault } {
+    let name = true
+    let address = true
+    if old is .Some(body) {
+        name = (text_in(raw, body, "name")? ?? "") != s.name
+        address = (text_in(raw, body, "ip")? ?? "") != s.address
+        let at = body
+        while next_tag(raw, at, 0)? is .Some(t) {
+            if !(name && tag_is(raw, t, "name") || address && tag_is(raw, t, "ip")) { out.push_bytes(raw[t.from..t.end]) }
+            at = t.end
+        }
+    }
+    if name {
+        if std.text.char_count(s.name) > NAME_CHARS || !printable(s.name) { fail refused("a server name has at most $NAME_CHARS characters and no control characters") }
+        put_text(mut out, "name", s.name)
+    }
+    if address {
+        if s.address.is_empty() || s.address.len() > ADDRESS_BYTES || !printable(s.address) || spaced(s.address) { fail refused("not a server address: ${s.address}") }
+        put_text(mut out, "ip", s.address)
+    }
+    out.push_byte(0)
+}
+
+priv fn printable(s: str) -> bool {
+    for c: u32 in s.chars() { if c < 0x20 || (c >= 0x7f && c < 0xa0) { return false } }
+    true
+}
+
+priv fn spaced(s: str) -> bool {
+    for c in s.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+/// Newest first, at most `SHOTS` of the first `SHOT_FILES` files. Costs one lstat a picture.
+pub fn shots(dirs: clot.Dirs, id: str) -> Vec<clot.Shot> needs { std.sys.Fs } fails { clot.Fault } {
+    let dir = "${clot.content.root(dirs, id)?}/screenshots"
+    let out: Vec<clot.Shot> = []
+    let seen = 0u64
+    for e in entries(dir)? {
+        if seen == SHOT_FILES { break }
+        seen += 1
+        let name = e.name.lower()
+        if e.kind != .File || !(name.ends_with(".png") || name.ends_with(".jpg")) { continue }
+        // Gone since the directory was read.
+        let .Ok(st) = (try std.sys.Fs.lstat("$dir/${e.name}")) else { continue }
+        out.push(clot.Shot { file: e.name.clone(), taken_ms: ms_of(st), size: st.len })
+    }
+    out.sort_by { a, b => b.taken_ms.cmp(a.taken_ms) }
+    out.truncate(SHOTS)
+    out
+}
+
+/// Moves a world or a screenshot to the trash. Both hold the instance.
+pub fn drop_world(dirs: clot.Dirs, id: str, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { clot.Fault } { drop_item(dirs, id, "saves", dir, .None)? }
+
+pub fn drop_shot(dirs: clot.Dirs, id: str, file: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { clot.Fault } { drop_item(dirs, id, "screenshots", file, .None)? }
+
+/// `can` is the trash of a test; the player's own is used without it. One rename moves the item, so
+/// a failure leaves it where it was. Of a link only the link moves.
+priv fn drop_item(dirs: clot.Dirs, id: str, folder: str, name: str, can: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { clot.Fault } {
+    let root = clot.content.root(dirs, id)?
+    let path = "$root/$folder/${clot.content.plain(name)?}"
+    let lock = clot.library.hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    clot.content.own_dir(root)?
+    clot.content.own_dir("$root/$folder")?
+    let _ = std.sys.Fs.lstat(path) catch { e => fail if e.kind == .NotFound { clot.Fault { kind: .Missing, detail: path.clone() } } else { disk(e, path) } }
+    if can is .Some(c) { clot.library.to_trash(path, c)? } else { clot.library.trash_path(path)? }
+}

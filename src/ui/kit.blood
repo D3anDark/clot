@@ -1,0 +1,363 @@
+namespace clot.screens
+
+// Building blocks: colors, buttons, fields and text.
+
+const ONEST: u8 = 17
+const ONEST_BOLD: u8 = 18
+const CJK: u8 = 19
+const CJK_BOLD: u8 = 20
+
+/// Longer than any page.
+const LONG: f32 = 8000.0
+
+struct Paint {
+    bg: ui.Color
+    /// The menu on the left.
+    side: ui.Color
+    /// A part that stands out from the page: a card, a field, a list row under the pointer.
+    panel: ui.Color
+    /// A button, the open page of the menu.
+    up: ui.Color
+    /// The same under the pointer.
+    hi: ui.Color
+    edge: ui.Color
+    ink: ui.Color
+    dim: ui.Color
+    /// Text on `ink`.
+    onink: ui.Color
+    /// The track of a switch.
+    off: ui.Color
+    on: ui.Color
+    alarm: ui.Color
+    warn: ui.Color
+    night: bool
+    /// The control with the keyboard frame.
+    focus: ui.Id = ui.Id.none()
+}
+
+fn rgb(v: u32) -> ui.Color { ui.Color.from_rgb(v, 1.0) }
+
+/// The Play button. Nothing else is red.
+const ACCENT: u32 = 0xdc1f3a
+const ACCENT_HOVER: u32 = 0xec3049
+
+fn paint(night: bool) -> Paint {
+    if night {
+        Paint {
+            bg: rgb(0x121212), side: rgb(0x121212), panel: rgb(0x1b1b1b), up: rgb(0x282828), hi: rgb(0x343434), edge: rgb(0x2a2a2a)
+            ink: rgb(0xf4f4f4), dim: rgb(0xa6a6a6), onink: rgb(0x141414), off: rgb(0x3c3c3c), on: rgb(0x4c9a62)
+            alarm: rgb(0xf0716b), warn: rgb(0xe0ae57), night
+        }
+    } else {
+        Paint {
+            bg: rgb(0xffffff), side: rgb(0xf7f7f7), panel: rgb(0xf4f4f4), up: rgb(0xe7e7e7), hi: rgb(0xd9d9d9), edge: rgb(0xe8e8e8)
+            ink: rgb(0x1a1a1a), dim: rgb(0x616161), onink: rgb(0xffffff), off: rgb(0xb4b4b4), on: rgb(0x2f7d47)
+            alarm: rgb(0xb0242a), warn: rgb(0x7e4f04), night
+        }
+    }
+}
+
+fn pads(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom, specified: true } }
+
+fn mark(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, c: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: c })
+}
+
+const ROUND: f32 = 12.0
+
+/// `focus` is the control whose keyboard focus shows as a frame around the block.
+fn block(mut v: ui.View<Msg>, p: Paint, focus: ui.Id, bg: ui.Color, hover: ui.Color) -> ui.StyleId { shape(mut v, p, focus, bg, hover, .Rounded) }
+
+fn shape(mut v: ui.View<Msg>, p: Paint, focus: ui.Id, bg: ui.Color, hover: ui.Color, corners: ui.CornerShape) -> ui.StyleId {
+    let on = !focus.is_none() && focus == p.focus
+    v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(hover), border: .Some(if on { p.ink } else { ui.Color.clear() }), border_w: 2.0, corners, radius: ROUND
+        focus_for: focus, transition: .Snap
+    })
+}
+
+/// Goes after a block with `on_click`: the toolkit draws its keyboard ring only around buttons and
+/// input handlers. The wheel stops at the first handler under the pointer, passed on or not, so it
+/// scrolls the one thing that scrolls on the screen from here too.
+fn ring(mut v: ui.View<Msg>) { v.on_input(|move e| match e.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass }) }
+
+fn plain(mut v: ui.View<Msg>, bg: ui.Color) -> ui.StyleId { v.style(ui.Style { bg: .Some(bg), clip_children: true, transition: .Snap }) }
+
+fn ink(mut v: ui.View<Msg>, face: u8, size: f32, c: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(c), transition: .Snap })
+}
+
+fn text(mut v: ui.View<Msg>, key: str, t: str, size: f32, c: ui.Color) {
+    let st = ink(mut v, ONEST, size, c)
+    v.text(key, t, st)
+}
+
+/// Headings and labels.
+fn bold(mut v: ui.View<Msg>, key: str, t: str, size: f32, c: ui.Color) {
+    let st = ink(mut v, ONEST_BOLD, size, c)
+    v.text(key, t, st)
+}
+
+/// The toolkit completes a face with one system font, which has no Chinese, Japanese or Korean.
+/// A text with any of these is drawn whole in a system font that has them.
+fn text_face(t: str, face: u8) -> u8 {
+    for c in std.text.chars(t) { if is_cjk(c) { return CJK } }
+    face
+}
+
+fn is_cjk(c: u32) -> bool { c >= 0x2e80 || (c >= 0x1100 && c < 0x1200) }
+
+struct Run { face: u8, text: str }
+
+/// A name in pieces of one face each. Chinese, Japanese and Korean letters stand beside bold ones
+/// of the text font; any other name is one piece in `face`.
+priv fn runs(name: str, face: u8) -> Vec<Run> {
+    let whole = text_face(name, face)
+    if whole != CJK { return [Run { face: whole, text: name.clone() }] }
+    let out: Vec<Run> = []
+    for c in std.text.chars(name) {
+        let one = if is_cjk(c) { CJK_BOLD } else { ONEST_BOLD }
+        let last = out.len()
+        if last > 0 && (out[last - 1].face == one || c == 32) { out[last - 1].text.push_scalar(c) } else { out.push(Run { face: one, text: std.text.from_scalar(c) }) }
+    }
+    out
+}
+
+/// Width of a name drawn by `name_box`.
+fn name_width(mut v: ui.View<Msg>, name: str, face: u8, size: f32) -> f32 {
+    let w: f32 = 2.0
+    for r in runs(name, face) { w += v.measure_text(r.text, ui.Font.sized(size, r.face)) + 0.5 }
+    w
+}
+
+/// Widths of the pieces of a name in a room; there may be fewer than pieces. The last one of a cut
+/// name ends with the ellipsis and always has the room for it and one letter.
+fn cut_runs(mut list: Vec<Run>, long: Vec<f32>, room: f32, size: f32) -> Vec<f32> {
+    let whole: f32 = 0.0
+    for l in long { whole += l }
+    if whole <= room { return long.clone() }
+    let out: Vec<f32> = []
+    let left = room
+    for i in 0..list.len() {
+        if i + 1 == list.len() || long[i] + size * 2.0 > left {
+            if i + 1 < list.len() { list[i].text.push("…") }
+            out.push(left)
+            break
+        }
+        out.push(long[i])
+        left -= long[i]
+    }
+    out
+}
+
+/// A name on one line, cut with an ellipsis at `w`.
+fn name_box(mut v: ui.View<Msg>, key: str, name: str, face: u8, size: f32, w: f32, h: f32, c: ui.Color) {
+    let list = runs(name, face)
+    if list.len() == 1 {
+        let st = ink(mut v, list[0].face, size, c)
+        v.text_box(key, name, .Fixed(w), .Fixed(h), st)
+        return
+    }
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let long: Vec<f32> = []
+        for r in list { long.push(v.measure_text(r.text, ui.Font.sized(size, r.face)) + 0.5) }
+        let cut = cut_runs(mut list, long, w, size)
+        for i in 0..cut.len() {
+            let st = ink(mut v, list[i].face, size, c)
+            v.text_box("r$i", list[i].text, .Fixed(cut[i]), .Fixed(h), st)
+        }
+    }
+}
+
+/// `Play` starts a game, `Main` is the one thing a page is for, `Raised` is any other button.
+/// `Off` cannot be pressed.
+@derive(Copy, Eq) enum Look { Play, Main, Raised, Bare, Off }
+
+struct Tone { bg: ui.Color, hover: ui.Color, ink: ui.Color }
+
+fn tone(p: Paint, look: Look) -> Tone {
+    match look {
+        .Play => Tone { bg: rgb(ACCENT), hover: rgb(ACCENT_HOVER), ink: rgb(0xffffff) },
+        .Main => Tone { bg: p.ink, hover: if p.night { rgb(0xffffff) } else { rgb(0) }, ink: p.onink },
+        .Raised => Tone { bg: p.up, hover: p.hi, ink: p.ink },
+        .Bare => Tone { bg: ui.Color.clear(), hover: p.up, ink: p.dim },
+        .Off => Tone { bg: p.panel, hover: p.panel, ink: p.dim },
+    }
+}
+
+/// A round button with a drawn sign; `label` is its name.
+fn sign(mut v: ui.View<Msg>, p: Paint, key: str, label: str, size: f32, look: Look, g: Glyph, move msg: Msg) {
+    let t = tone(p, look)
+    let st = shape(mut v, p, v.scope_id().child(key), t.bg, t.hover, .Circle)
+    v.col(key, ui.Box { style: st, w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+        if look != .Off { v.on_click(msg) }
+        v.describe(if look == .Off { ui.DISABLED } else { 0 }, label)
+        glyph(mut v, "g", g, if size >= 44.0 { 20.0 } else { 17.0 }, t.ink)
+    }
+    if look != .Off { ring(mut v) }
+}
+
+fn button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, h: f32, look: Look, move msg: Msg) {
+    push_button(mut v, p, key, label, h, look, .None, msg)
+}
+
+/// A button with a sign before its label.
+fn push_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, h: f32, look: Look, g: Glyph, move msg: Msg) {
+    let t = tone(p, look)
+    let st = shape(mut v, p, v.scope_id().child(key), t.bg, t.hover, .Capsule)
+    let tall = h >= 44.0
+    let side = if tall { 23.0 } else { BUTTON_SIDE }
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed(h), align: .Center, gap: 8.0, pad: pads(side, 0.0, side, 0.0) }) { mut v =>
+        if look == .Off { v.describe(ui.DISABLED, "") } else { v.on_click(msg) }
+        if g != .None { glyph(mut v, "g", g, if tall { 18.0 } else { 16.0 }, t.ink) }
+        bold(mut v, "l", label, if tall { 16.0 } else { 14.0 }, t.ink)
+    }
+    if look != .Off { ring(mut v) }
+}
+
+const BUTTON_SIDE: f32 = 15.0
+
+/// Width of a `button` 36 points high.
+fn button_w(mut v: ui.View<Msg>, label: str) -> f32 { v.measure_text(label, ui.Font.sized(14.0, ONEST_BOLD)) + BUTTON_SIDE * 2.0 + 1.0 }
+
+/// A button that may be cut at `max_w`.
+fn small_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, h: f32, max_w: f32, move msg: Msg) {
+    let st = shape(mut v, p, v.scope_id().child(key), p.up, p.hi, .Capsule)
+    v.row(key, ui.Box { style: st, w: .Hug, max_w, h: .Fixed(h), align: .Center, pad: pads(BUTTON_SIDE, 0.0, BUTTON_SIDE, 0.0) }) { mut v =>
+        v.on_click(msg)
+        bold(mut v, "l", label, if h < 34.0 { 13.0 } else { 14.0 }, p.ink)
+    }
+    ring(mut v)
+}
+
+/// Splits text into lines no wider than `w`. A word that is too wide breaks inside; the last
+/// allowed line keeps the rest and gets cut with an ellipsis when drawn.
+fn wrap(mut v: ui.View<Msg>, t: str, face: u8, size: f32, w: f32, most: u64) -> Vec<str> {
+    let font = ui.Font.sized(size, face)
+    let out: Vec<str> = []
+    let line = ""
+    for word in t.split(" ") {
+        let next = if line.is_empty() { word.clone() } else { "$line $word" }
+        if out.len() + 1 >= most || v.measure_text(next, font) <= w {
+            line = next
+            continue
+        }
+        if !line.is_empty() {
+            out.push(line)
+            line = ""
+        }
+        if out.len() + 1 >= most || v.measure_text(word, font) <= w {
+            line = word.clone()
+            continue
+        }
+        for c in std.text.chars(word) {
+            let one = std.text.from_scalar(c)
+            if out.len() + 1 < most && !line.is_empty() && v.measure_text("$line$one", font) > w {
+                out.push(line)
+                line = ""
+            }
+            line.push(one)
+        }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+/// A paragraph no wider than `w`, at most four lines.
+fn para(mut v: ui.View<Msg>, key: str, t: str, size: f32, c: ui.Color, w: f32) {
+    let lines = wrap(mut v, t, ONEST, size, w, 4)
+    v.col(key, ui.Box { w: .Fixed(w), gap: 1.0 }) { mut v =>
+        for i in 0..lines.len() { text(mut v, "l$i", lines[i], size, c) }
+    }
+}
+
+/// A text field. `label` shows while it is empty, `enter` is what the Enter key does.
+fn entry(mut v: ui.View<Msg>, p: Paint, key: str, label: str, value: str, h: f32, move enter: Msg, send: |move str| -> Msg) {
+    let id = v.scope_id().child(key).child("in").child("f")
+    let on = id == p.focus
+    let st = v.style(ui.Style { bg: .Some(p.panel), border: .Some(if on { p.ink } else { p.edge }), border_w: if on { 2.0 } else { 1.0 }, corners: .Capsule, focus_for: id, transition: .Snap })
+    v.stack(key, ui.Box { style: st, h: .Fixed(h) }) { mut v =>
+        v.col("in", ui.Box { h: .Fill, justify: .Center, pad: pads(15.0, 0.0, 15.0, 0.0) }) { mut v =>
+            let font = ui.Font.sized(14.0, text_face(value, ONEST))
+            let field = v.style(ui.Style { font, color: .Some(if value.is_empty() { p.dim } else { p.ink }), caret_ink: .Some(p.ink), bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()) })
+            v.field("f", label, value, ui.FieldSpec { h: .Fixed(h - 6.0), font: .Some(font), style: field }, send)
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, enter)
+        }
+    }
+}
+
+/// A switch. One that does not work cannot be moved and still shows its place. The caller puts the
+/// words beside it; `label` is read aloud.
+fn lever(mut v: ui.View<Msg>, p: Paint, key: str, label: str, on: bool, works: bool, move msg: Msg) {
+    let bg = if !works { p.up } else if on { p.on } else { p.off }
+    let st = shape(mut v, p, v.scope_id().child(key), bg, bg, .Capsule)
+    let knob = v.style(ui.Style { bg: .Some(if works { rgb(0xffffff) } else { p.dim }), corners: .Circle, transition: .Snap })
+    v.row(key, ui.Box { style: st, w: .Fixed(LEVER_W), h: .Fixed(LEVER_H), align: .Center, justify: if on { .End } else { .Start }, pad: pads(3.0, 0.0, 3.0, 0.0) }) { mut v =>
+        if works { v.on_click(msg) }
+        v.describe(if works { 0 } else { ui.DISABLED }, label)
+        v.col("knob", ui.Box { style: knob, w: .Fixed(18.0), h: .Fixed(18.0) }) { mut _v => }
+    }
+    if works {
+        v.describe_switch(on)
+        ring(mut v)
+    }
+}
+
+const LEVER_W: f32 = 40.0
+const LEVER_H: f32 = 24.0
+
+/// One of the tabs in a row: the open one is underlined.
+fn tab(mut v: ui.View<Msg>, p: Paint, key: str, label: str, open: bool, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style { corners: .Rounded, radius: 6.0, border: .Some(if id == p.focus { p.ink } else { ui.Color.clear() }), border_w: 2.0, focus_for: id, transition: .Snap })
+    v.col(key, ui.Box { style: st, w: .Hug, h: .Fixed(TAB_H), justify: .Center, pad: pads(2.0, 0.0, 2.0, 0.0) }) { mut v =>
+        v.on_click(msg)
+        if open {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: v.measure_text(label, ui.Font.sized(14.0, ONEST_BOLD)), h: 2.0 }, fill: p.ink, pin_y: .End })
+            bold(mut v, "l", label, 14.0, p.ink)
+        } else {
+            text(mut v, "l", label, 14.0, p.dim)
+        }
+        v.describe(if open { ui.SELECTED } else { 0 }, label)
+    }
+    ring(mut v)
+}
+
+const TAB_H: f32 = 44.0
+
+/// A page taller than its place. It scrolls by the wheel, by the arrows while it has the focus, and
+/// `follow_focus` brings the control with the focus into view. The thumb grows when the page itself
+/// has the focus. The inside is `h` high at least.
+fn page_box(s: State, p: Paint, h: f32, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let id = v.scope_id().child("view")
+    let long = s.page_end > 0.0
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Sharp, clip_children: true, focus_for: id, transition: .Snap })
+    let held = id == p.focus
+    v.stack("view", ui.Box { style: st, h: .Fixed(h) }) { mut v =>
+        if long {
+            let thumb = std.num.max(24.0, h * h / (h + s.page_end))
+            let y = (h - thumb - 12.0) * s.page / s.page_end
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: if held { -4.0 } else { -6.0 }, y: y + 6.0, w: if held { 12.0 } else { 6.0 }, h: thumb }, fill: if held { p.ink } else { p.dim }, pin_x: .End })
+        }
+        v.row("clip", ui.Box { h: .Fill, align: .End }) { mut v =>
+            v.col("all", ui.Box { h: .Fixed(h + s.page) }) { mut v =>
+                v.col("body", ui.Box { h: .Hug, pad: pads(0.0, 8.0, PAGE_BAR, 16.0) }) { mut v => body(mut v) }
+            }
+        }
+    }
+    if s.tab_on is .Some(to) { v.key(ui.KeyIn.Tab, ui.Mods {}, .Hop(to)) }
+    if s.tab_back is .Some(to) { v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, .Hop(to)) }
+    v.on_input(|move e| match e.kind {
+        .Wheel { dy, .. } => .Send(.Wheel(dy)),
+        .Key { key, .. } if long => match key {
+            .Up => .Send(.Wheel(-48.0)), .Down => .Send(.Wheel(48.0)),
+            .PageUp => .Send(.Wheel(-h)), .PageDown => .Send(.Wheel(h)),
+            .Home => .Send(.Wheel(-LONG)), .End => .Send(.Wheel(LONG)),
+            _ => .Pass,
+        },
+        _ => .Pass,
+    })
+}
+
+/// Room at the right of a page for the thumb.
+const PAGE_BAR: f32 = 24.0

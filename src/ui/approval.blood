@@ -1,0 +1,83 @@
+namespace clot.screens
+
+// Commands that came with an instance wait here until the player has read them.
+
+/// More than this cannot be read, or laid out in one frame. Nothing of it gets approved here.
+const ASKS_MAX: u64 = 16384
+
+/// The commands of the open instance hold its game back and are on the screen.
+fn State.asking(s: State) -> bool {
+    if s.screen != .Instance || s.tab != .Log || s.held.is_empty() || s.held != s.selected || s.sheet_of != s.held { return false }
+    s.preparing() is .None && !s.is_live(s.held) && (s.sheet_state != .Ready || !s.sheet.asks.is_empty())
+}
+
+fn State.asks_fit(s: State) -> bool {
+    let n: u64 = 0
+    for a in s.sheet.asks { n += a.text.len() + 64 }
+    n <= ASKS_MAX
+}
+
+/// The text with every character that hides or reorders others written out as its number.
+fn unhidden(t: str) -> str {
+    let out = ""
+    for c in std.text.chars(t) {
+        let hides = c < 32 || (c >= 127 && c < 161) || c == 173 || c == 847 || c == 1564 || (c >= 4447 && c <= 4448) || (c >= 6068 && c <= 6069) || (c >= 6155 && c <= 6159) || (c >= 8192 && c <= 8207) || (c >= 8232 && c <= 8239) || (c >= 8287 && c <= 8303) || c == 10240 || c == 12288 || c == 12644 || (c >= 65024 && c <= 65039) || c == 65279 || c == 65440 || (c >= 65520 && c <= 65531) || (c >= 917504 && c <= 921599)
+        if hides { out.push("\\{${c.to_u64()}}") } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn ask_name(lang: clot.Lang, key: str) -> str {
+    match key {
+        "PreLaunchCommand" => both(lang, "Before the game", "Przed grą"),
+        "WrapperCommand" => both(lang, "Wrapper around the game", "Otoczka gry"),
+        "PostExitCommand" => both(lang, "After the game", "Po grze"),
+        _ => both(lang, "Variable", "Zmienna"),
+    }
+}
+
+fn approval_page(s: State, p: Paint, w: f32, h: f32, mut v: ui.View<Msg>) {
+    page_box(s, p, h, mut v) { mut v => if !loading(s, p, w, mut v) { asks_page(s, p, w, mut v) } }
+}
+
+priv fn asks_page(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let fit = s.asks_fit()
+    let lang = s.lang
+    bold(mut v, "h", both(lang, "This instance wants to run commands", "Ta instancja chce uruchomić polecenia"), 18.0, p.ink)
+    v.spacer("a", .Fill, .Fixed(6.0))
+    if fit {
+        para(mut v, "why", both(lang, "They run on your computer with your rights, outside the game. Approve them only if you know what they do.", "Działają na twoim komputerze z twoimi uprawnieniami, poza grą. Zatwierdź je tylko wtedy, gdy wiesz, co robią."), 15.0, p.ink, std.num.min(w - PAGE_BAR, 760.0))
+        if s.sheet.asks.any(|a| a.text.contains("$$INST_")) {
+            v.spacer("n", .Fill, .Fixed(6.0))
+            para(mut v, "names", both(lang, "Words that start with $$INST_ are replaced with values of this instance, such as its name.", "Słowa od $$INST_ zostaną zastąpione wartościami tej instancji, na przykład jej nazwą."), 15.0, p.ink, std.num.min(w - PAGE_BAR, 760.0))
+        }
+        v.spacer("b", .Fill, .Fixed(16.0))
+        for i in 0..s.sheet.asks.len() { ask_row(s.sheet.asks[i], lang, p, w - PAGE_BAR, "ask-$i", mut v) }
+    } else {
+        para(mut v, "long", both(lang, "The commands are too long to be read here, so they cannot be approved here. You can shorten them in the settings or play without them.", "Polecenia są zbyt długie, by je tu przeczytać, więc nie można ich tu zatwierdzić. Możesz je skrócić w ustawieniach albo zagrać bez nich."), 15.0, p.ink, std.num.min(w - PAGE_BAR, 760.0))
+    }
+    v.spacer("c", .Fill, .Fixed(12.0))
+    let why = s.play_problem(s.held)
+    let free = s.approved.is_empty() && s.sheets_due == 0 && why is .None
+    v.row("do", ui.Box { h: .Fixed(44.0), gap: 12.0 }) { mut v =>
+        if fit { button(mut v, p, "approve", both(lang, "Approve and play", "Zatwierdź i graj"), 40.0, if free { .Main } else { .Off }, if free { .Approve } else { .Ignore }) }
+        button(mut v, p, "without", both(lang, "Play without them", "Graj bez nich"), 40.0, if free { .Raised } else { .Off }, if free { .PlayWithout(s.held.clone()) } else { .Ignore })
+    }
+    if s.approved.is_empty() && why is .Some(t) { para(mut v, "busy", word(lang, t), 14.0, p.ink, w - PAGE_BAR) }
+}
+
+priv fn ask_row(a: clot.Ask, lang: clot.Lang, p: Paint, w: f32, key: str, mut v: ui.View<Msg>) {
+    let name = ask_name(lang, a.key)
+    let room = w - LABEL_W
+    v.row(key, ui.Box { w: .Fixed(w), h: .Hug, pad: pads(0.0, 0.0, 0.0, 8.0) }) { mut v =>
+        v.col("about", ui.Box { w: .Fixed(LABEL_W), h: .Hug, pad: pads(0.0, 9.0, 0.0, 0.0) }) { mut v => text(mut v, "l", name, 15.0, p.ink) }
+        let id = v.scope_id().child("text")
+        let st = block(mut v, p, id, p.panel, p.panel)
+        v.col("text", ui.Box { style: st, w: .Fixed(room), h: .Hug, gap: 2.0, pad: pads(14.0, 9.0, 14.0, 9.0) }) { mut v =>
+            let shown = unhidden(a.text)
+            let lines = wrap(mut v, shown, text_face(shown, ONEST), 15.0, room - 32.0, ASKS_MAX)
+            for i in 0..lines.len() { text(mut v, "l$i", lines[i], 15.0, p.ink) }
+            v.describe(0, "$name: $shown")
+        }
+    }
+}

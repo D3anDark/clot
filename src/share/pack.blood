@@ -1,0 +1,207 @@
+namespace clot.share
+
+/// Largest pack a code can stand for. The server takes no larger one either.
+pub const PACK_MAX: u64 = 1u64 << 20
+
+/// Most entries of an archive, and most bytes they may unpack to. 1 MB could unpack to about 1 GB.
+priv const ENTRIES: u64 = 5_000
+priv const UNPACKED: u64 = 32u64 << 20
+
+/// Most files somebody has to fetch by hand, and the longest text about one.
+priv const MANUAL: u64 = 1_000
+priv const TEXT: u64 = 1_000
+
+/// Largest archive looked into to name what makes it too big. `clot.mrpack` writes no larger one.
+priv const ANY_SIZE: u64 = 512u64 << 20
+
+priv const EXTRA: str = "clot.share.json"
+
+/// Names of what a computer or a game runs, compared without `.disabled`.
+priv const RUNS: [str; 30] = [".jar", ".litemod", ".class", ".jnilib", ".zip", ".exe", ".dll", ".com", ".scr", ".msi", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".jse", ".wsf", ".hta", ".lnk", ".reg", ".cpl", ".so", ".dylib", ".sh", ".bash", ".command", ".appimage", ".desktop", ".run"]
+
+/// Text that a mod runs as a program. It may go into a pack, but nobody should take it for a setting.
+priv const SCRIPTS: [str; 12] = [".js", ".mjs", ".cjs", ".ts", ".zs", ".groovy", ".gvy", ".kts", ".lua", ".py", ".rb", ".mcfunction"]
+
+/// A file the other player has to get on their own. `page` is empty when nobody knows one.
+@derive(Eq, Show, std.Json)
+pub struct Manual { pub name: str, pub sha512: str, pub page: str }
+
+/// What `clot.share.json` adds to a modpack.
+@derive(Eq, std.Json)
+priv struct Extra { biome: str, seed: u64, manual: Vec<Manual> }
+
+/// A pack that is ready, but not sent. `path` is empty when it is too big to send.
+@derive(Eq, Show)
+pub struct Bundle {
+    pub path: str
+    pub sha512: str
+    pub name: str
+    pub size: u64
+    pub files: Vec<clot.mrpack.Held>
+    pub manual: Vec<Manual>
+    /// Paths of `files` that a mod runs as programs.
+    pub scripts: Vec<str>
+    /// When it is too big: the files that take most of it, with the size they have in the archive.
+    pub largest: Vec<clot.mrpack.Held>
+}
+
+priv fn refused(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }
+
+priv fn bad(detail: str) -> clot.Fault { clot.Fault { kind: .BadData, detail: detail.clone() } }
+
+priv fn disk(e: std.sys.IoError, path: str) -> clot.Fault { clot.Fault { kind: .Disk, detail: "$path: ${e.kind}" } }
+
+priv fn hash(raw: [u8]) -> str { std.enc.hex_str(std.crypto.sha512(raw)) }
+
+/// The name in lower case, without `.disabled` and what Windows ignores at the end.
+priv fn bare(path: str) -> str {
+    let low = path.lower()
+    loop {
+        if low.ends_with(".disabled") { low = low[0..low.len() - 9].clone() } else if low.ends_with(".") || low.ends_with(" ") { low = low[0..low.len() - 1].clone() } else { return low }
+    }
+}
+
+priv fn ends_in(path: str, kinds: [str]) -> bool {
+    let low = bare(path)
+    for k in kinds { if low.ends_with(k) { return true } }
+    false
+}
+
+/// Whether a file starts like an archive of code or like a program of any system.
+priv fn runs(raw: [u8]) -> bool {
+    if raw.len() >= 2 && ((raw[0] == '#' && raw[1] == '!') || (raw[0] == 'M' && raw[1] == 'Z')) { return true }
+    if raw.len() < 4 { return false }
+    let n = (raw[0].to_u64() << 24) | (raw[1].to_u64() << 16) | (raw[2].to_u64() << 8) | raw[3].to_u64()
+    // Zip three times, ELF, a Java class or a Mach-O for several processors, Mach-O.
+    n == 0x504B0304 || n == 0x504B0506 || n == 0x504B0708 || n == 0x7F454C46 || n == 0xCAFEBABE || n == 0xFEEDFACE || n == 0xFEEDFACF || n == 0xCEFAEDFE || n == 0xCFFAEDFE
+}
+
+priv fn head(path: str) -> Vec<u8> needs { std.sys.Fs } fails { clot.Fault } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let buf = std.bytes.Bytes.with_capacity(64)
+        while buf.len() < 4 { if std.sys.Fs.read_some(fd, mut buf)? == 0 { break } }
+        buf.into_vec()
+    } catch { e => fail disk(e, path) }
+}
+
+/// A directory of its own that `clot.content.tidy` removes should a crash leave it behind.
+priv fn stage(dirs: clot.Dirs) -> str needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let salt = std.sys.Random.bytes(8) catch { e => fail clot.Fault { kind: .Disk, detail: "no random name: ${e.code}" } }
+    let at = "${dirs.data}/instances/.clot-${std.enc.hex_str(salt)}"
+    std.sys.Fs.make_dir_all(at) catch { e => fail disk(e, at) }
+    at
+}
+
+priv fn opened(raw: [u8], entries: u64, archive: u64, inside: u64) -> zip.Archive fails { clot.Fault } {
+    zip.Archive.from_bytes_with(raw, zip.Options { max_entries: entries, max_archive_bytes: archive, max_entry_bytes: inside, max_inflated_bytes: inside, max_inflate_bytes: inside }) catch { e => fail bad("not a pack, or too much in it: $e") }
+}
+
+/// The rules for every pack that is sent or received, beside those of `clot.mrpack`: small, only the parts Clot
+/// writes, and no entry that is a program by its name or its first bytes.
+priv fn inspect(raw: [u8], job: clot.Job) -> Extra fails { clot.Fault } {
+    if raw.len() > PACK_MAX { fail refused("the pack is larger than 1 MB") }
+    let opts = zip.Options { max_entries: ENTRIES, max_archive_bytes: PACK_MAX, max_entry_bytes: UNPACKED, max_inflated_bytes: UNPACKED, max_inflate_bytes: UNPACKED }
+    let archive = opened(raw, ENTRIES, PACK_MAX, UNPACKED)?
+    let scratch = zip.DecodeScratch.new()
+    let out: Vec<u8> = []
+    let total: u64 = 0
+    let extra = Extra { biome: "", seed: 0, manual: [] }
+    let all = archive.entries()
+    for i in 0..all.len() {
+        job.check()?
+        let path = all[i].path
+        if path != EXTRA && path != "modrinth.index.json" && !path.starts_with("overrides/") && !path.starts_with("client-overrides/") { fail refused("a pack behind a code may not hold $path") }
+        out.clear()
+        zip.Archive.bytes_at_into(archive, i, opts, mut scratch, mut out) catch { e => fail bad("$path: $e") }
+        // The archive may say less than an entry holds.
+        total += out.len()
+        if total > UNPACKED { fail refused("the pack unpacks to more than 32 MB") }
+        if ends_in(path, RUNS) || runs(out) { fail refused("the pack holds a program: $path") }
+        if path == EXTRA { extra = extra_of(out)? }
+    }
+    extra
+}
+
+priv fn extra_of(raw: [u8]) -> Extra fails { clot.Fault } {
+    let text = std.text.from_utf8_slice(raw) catch { _ => fail bad("$EXTRA is not text") }
+    let x = std.json.decode<Extra>(text) catch { _ => fail bad("$EXTRA cannot be read") }
+    if x.manual.len() > MANUAL { fail refused("$EXTRA names more than $MANUAL files") }
+    for m in x.manual {
+        if m.name.is_empty() || m.name.len() > TEXT || m.page.len() > TEXT || m.sha512.len() != 128 || !std.enc.is_lower_hex(m.sha512) { fail bad("$EXTRA names a file in a wrong way") }
+        for t in [m.name.clone(), m.page.clone()] { for b in std.bytes.of_str(t) { if b < 32 || b == 127 { fail bad("$EXTRA has a control character") } } }
+        // The player is going to open it.
+        if !m.page.is_empty() && !["https://modrinth.com/", "https://www.curseforge.com/"].any(|s: str| m.page.starts_with(s)) { fail refused("$EXTRA leads to ${m.page}") }
+    }
+    x
+}
+
+/// The rules for the paths a pack writes to, as `clot.mrpack` reads them. Nobody has looked into a
+/// linked file, so it may only be what an export of Clot links: a mod or a pack in the directory for such.
+priv fn paths_ok(files: Vec<clot.mrpack.Held>) fails { clot.Fault } {
+    for f in files {
+        if clot.mrpack.private(f.path) { fail refused("a pack behind a code may not bring ${f.path}") }
+        let linked = !f.url.is_empty() && clot.mrpack.linkable(bare(f.path))
+        if ends_in(f.path, RUNS) && !linked { fail refused("the pack holds a program: ${f.path}") }
+        if !f.url.is_empty() && !linked { fail refused("a pack behind a code may not link ${f.path}") }
+    }
+}
+
+priv fn scripts_of(files: Vec<clot.mrpack.Held>) -> Vec<str> { files.filter(|f| ends_in(f.path, SCRIPTS)).map(|f| f.path.clone()) }
+
+/// Where the player finds a file the pack cannot bring.
+priv fn page_of(n: clot.content.Note) -> str {
+    let plain = !n.project.is_empty() && n.project.len() < 64
+    for b in std.bytes.of_str(n.project.lower()) { if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') { plain = false } }
+    if !plain { return "" }
+    match n.site {
+        .Modrinth => "https://modrinth.com/project/${n.project}"
+        .CurseForge => "https://www.curseforge.com/projects/${n.project}"
+        .None | .Ftb | .AtLauncher | .Technic => ""
+    }
+}
+
+/// Packs `files` from `clot.mrpack.pack_files` for `send`. Sends nothing but the sums of the mods to Modrinth, which
+/// tells the known ones. An unknown mod and every other program goes into the list of files to fetch by hand.
+///
+/// There is one such file at a time, and the next call that works replaces it.
+pub fn prepare(dirs: clot.Dirs, id: str, files: Vec<str>, job: clot.Job) -> Bundle needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let i = clot.store.instance(dirs, id)?
+    let notes = clot.content.notes(dirs, id)?
+    let work = stage(dirs)?
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    let manual: Vec<Manual> = []
+    clot.mrpack.save_some(dirs, id, files, "$work/pack.mrpack", job) { at, path =>
+        try {
+            if ends_in(path, RUNS) || runs(head(at)?) {
+                if manual.len() == MANUAL { fail refused("more than $MANUAL files that Modrinth does not know") }
+                let sha512 = clot.mrpack.sum_at(at) catch { e => fail disk(e, at) }
+                let one = Manual { name: path.split("/")[path.split("/").len() - 1].clone(), sha512, page: "" }
+                for n in notes { if bare(path) == "${clot.content.folder(n.kind)?}/${n.file}".lower() { one = Manual { name: if n.name.is_empty() || n.name.len() > TEXT { one.name.clone() } else { n.name.clone() }, sha512: one.sha512.clone(), page: page_of(n) } } }
+                manual.push(one)
+                false
+            } else { true }
+        }
+    }?
+    let archive = opened(clot.store.read("$work/pack.mrpack", ANY_SIZE)?, 100_000, ANY_SIZE, ANY_SIZE)?
+    let extra = std.json.encode(Extra { biome: clot.store.biome_name(i.biome), seed: i.seed, manual: manual.clone() })
+    archive.put(EXTRA, std.bytes.of_str(extra), .Deflated) catch { e => fail bad("$EXTRA: $e") }
+    let raw = archive.to_bytes()
+    let path = "${dirs.data}/share/out.mrpack"
+    clot.store.write("$work/pack.mrpack", raw)?
+    let c = clot.mrpack.contents(dirs, "$work/pack.mrpack", job)?
+    paths_ok(c.files)?
+    let largest: Vec<clot.mrpack.Held> = []
+    if raw.len() > PACK_MAX {
+        for e in archive.entries() { if e.path.starts_with("overrides/") { largest.push(clot.mrpack.Held { path: e.path[10..].clone(), size: e.raw_compressed.len(), url: "" }) } }
+        largest.sort_by { a, b => b.size.cmp(a.size).then(a.path.cmp(b.path)) }
+        if largest.len() > 10 { largest = largest.slice(0, 10) }
+        std.sys.Fs.remove(path) catch { e => if e.kind != .NotFound { fail disk(e, path) } }
+        path = ""
+    } else {
+        let _ = inspect(raw, job)?
+        clot.store.write(path, raw)?
+    }
+    Bundle { path, sha512: hash(raw), name: c.name.clone(), size: raw.len(), files: c.files.clone(), manual, scripts: scripts_of(c.files), largest }
+}

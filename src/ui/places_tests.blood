@@ -1,0 +1,378 @@
+namespace clot.screens
+
+fn a_world(move dir: str, move version: str, last_played_ms: u64) -> clot.World {
+    clot.World { name: "World $dir", dir, version, mode: .Survival, last_played_ms, size: 5000000 }
+}
+
+fn a_server(move name: str, move address: str) -> clot.Server { clot.Server { name, address } }
+
+fn worlds_of(move id: str, move list: Vec<clot.World>) -> clot.Event { .Did(.Worlds { id, list }) }
+
+fn servers_of(move id: str, move list: Vec<clot.Server>) -> clot.Event { .Did(.Servers { id, list }) }
+
+/// The questions about worlds and servers that were sent. Empties the outbox.
+fn places_sent(mut s: State) -> str {
+    let out: Vec<str> = []
+    for e in s.effects {
+        let .Send(.Do(what)) = e else { continue }
+        match what {
+            .Worlds(id) => out.push("worlds:$id")
+            .DropWorld { id, dir } => out.push("drop:$id:$dir")
+            .Servers(id) => out.push("servers:$id")
+            .SaveServers { id, list } => out.push("save:$id:${std.text.join([x.name.clone() for x in list], ",")}")
+            _ => {}
+        }
+    }
+    s.effects.clear()
+    std.text.join(out, " ")
+}
+
+fn asks_at(mut s: State, at: u64) -> str {
+    s.tick(at, 1000000)
+    places_sent(mut s)
+}
+
+/// Beta open on its worlds, all of them read.
+fn at_worlds(move list: Vec<clot.World>) -> State {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Worlds))
+    assert asks_at(mut s, 1) == "worlds:b"
+    s.apply(worlds_of("b", list))
+    s
+}
+
+fn at_servers(move list: Vec<clot.Server>) -> State {
+    let s = loaded()
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Servers))
+    assert asks_at(mut s, 1) == "servers:b"
+    s.apply(servers_of("b", list))
+    s
+}
+
+fn three_servers() -> Vec<clot.Server> { [a_server("One", "one.example"), a_server("Two", "two.example"), a_server("Three", "three.example")] }
+
+fn server_names(s: State) -> str { std.text.join([x.name.clone() for x in s.places.servers], ",") }
+
+test "a version says whether a world comes from a newer game" {
+    let rows: [(str, str, Age); 28] = [
+        ("1.21", "1.21", .Fits), ("1.20.4", "1.21", .Fits), ("1.21.1", "1.21", .Newer), ("1.9", "1.10", .Fits), ("1.10", "1.9", .Newer)
+        ("26.1", "1.21.11", .Newer), ("1.21.11", "26.1", .Fits), ("26.2", "26.1.2", .Newer)
+        ("1.21 Release Candidate 1", "1.21-rc1", .Fits), ("1.14 Pre-Release 1", "1.14-pre1", .Fits), ("26.1 Snapshot 1", "26.1-snapshot-1", .Fits)
+        ("1.21", "1.21-rc1", .Newer), ("1.21-pre3", "1.21-rc1", .Fits), ("26.1-snapshot-2", "26.1-snapshot-1", .Newer), ("26.1-pre-1", "26.1-snapshot-9", .Newer)
+        ("23w14a", "23w13b", .Newer), ("23w13b", "23w14a", .Fits), ("23w14b", "23w14a", .Newer)
+        ("23w14a", "26.1", .Fits), ("26.1", "25w46a", .Newer), ("23w14a", "1.21", .Unsure), ("1.21", "23w14a", .Unsure)
+        ("", "1.21", .Fits), ("Combat Test 8c", "1.21", .Unsure), ("23w13a_or_b", "23w13a_or_b", .Fits), ("1.x", "1.21", .Unsure)
+        ("1.99999999999999999999", "1.21", .Unsure), ("żółw26", "1.21", .Unsure)
+    ]
+    let wrong = ["${r.0} in ${r.1}" for r in rows if age_of(r.0, r.1) != r.2]
+    assert wrong == Vec<str>.new()
+}
+
+test "only the games that open a world by themselves are asked to" {
+    assert [v.clone() for v in ["1.20", "1.20.1", "1.21-rc1", "1.20-pre1", "23w14a", "24w01a", "26.1", "26.1-snapshot-1", "26.4.1"] if !(joins_worlds(v))] == Vec<str>.new()
+    assert [v.clone() for v in ["1.19.4", "1.7.10", "23w13a", "22w50a", "b1.7.3", "", "1.x", "23w13a_or_b"] if !(!joins_worlds(v))] == Vec<str>.new()
+}
+
+test "an address is checked as the game reads it" {
+    assert [t.clone() for t in ["play.example.com", "play.example.com:25565", "localhost", "192.168.0.2:1", "a:65535", "[::1]", "[2001:db8::1]:25565", "[::ffff:1.2.3.4]", "[1:2:3:4:5:6:7:8]", "example.com.", "żółw.pl", "my_server"] if !(address_bad(.En, t) is .None)] == Vec<str>.new()
+    let long = "a"
+    for _i in 0..64u64 { long.push("a") }
+    assert [t.clone() for t in ["", "a b", "a\tb", ":25565", "a:", "a:0", "a:65536", "a:+1", "a:12a", "https://a.pl", "a/b", "::1", "2001:db8::1", "[::1", "[]", "[::1]x", "[::1]:", "[::1]:0", "[1:2:3]", "[1:2:3:4:5:6:7:8:9]", "[1::2::3]", "[g::1]", "[::1.2.3.256]", "[:::]", "a..b", ".a", ".", long] if !(address_bad(.En, t) is .Some(_))] == Vec<str>.new()
+    let huge = ""
+    for _i in 0..150u64 { huge.push("a.") }
+    assert address_bad(.En, huge) is .Some(_)
+}
+
+test "sizes and names from a file are fit to draw" {
+    assert size_text(.En, 0) == "" && size_text(.En, 1) == "1 kB" && size_text(.En, 999999) == "1000 kB" && size_text(.En, 5400000) == "5 MB"
+    assert size_text(.En, 1250000000) == "1.3 GB" && size_text(.Pl, 1000000000) == "1,0 GB"
+    assert place_name("§cRed\nworld", "x") == "Red world" && place_name("  ", "x") == "x" && place_name("§", "x") == "x"
+    let long = ""
+    for _i in 0..500u64 { long.push("世") }
+    assert std.text.char_count(place_name(long, "x")) == PLACE_LETTERS + 1
+}
+
+test "the Worlds tab asks for the worlds of its instance once, one question at a time" {
+    let s = loaded()
+    s.update(.Show("b"))
+    s.update(.Tab(.Worlds))
+    assert asks_at(mut s, 1) == "worlds:b"
+    assert asks_at(mut s, 2) == ""
+    // Quick choices wait for the first answer, and that one is not theirs.
+    s.update(.Show("a"))
+    assert asks_at(mut s, 3) == ""
+    s.apply(worlds_of("b", [a_world("old", "26.4.1", 5)]))
+    assert s.places.of == "a" && s.places.worlds.is_empty() && s.places.worlds_state == .Loading
+    assert asks_at(mut s, 4) == "worlds:a"
+    s.apply(worlds_of("a", [a_world("mine", "26.4.1", 5)]))
+    assert s.places.worlds.len() == 1 && asks_at(mut s, 5) == "" && !s.places_wait()
+    // A failure is not repeated by itself.
+    s.update(.Show("b"))
+    assert asks_at(mut s, 6) == "worlds:b"
+    s.apply(fault(.Do(.Worlds("b")), .Disk))
+    assert s.places.worlds_state == .Failed && s.trouble is .None && asks_at(mut s, 7) == ""
+}
+
+test "the lists are read again when a game ends" {
+    let s = loaded()
+    s.update(.Show("b"))
+    s.update(.Tab(.Worlds))
+    assert asks_at(mut s, 1) == "worlds:b"
+    s.apply(worlds_of("b", [a_world("w", "26.4.1", 5)]))
+    s.apply(.Runs([a_run("r1", "b", .Running)]))
+    assert asks_at(mut s, 2) == "" && s.places.worlds_state == .Ready
+    s.apply(.Runs([]))
+    assert asks_at(mut s, 3) == "worlds:b" && s.places.worlds_state == .Loading
+}
+
+test "a world opens, and one from a newer game asks first" {
+    let s = at_worlds([a_world("new", "99.1", 9), a_world("w", "26.4.1", 5)])
+    s.update(.Join { id: "b", to: .World("w") })
+    assert s.want_play == .Some("b") && s.join == .World("w")
+    assert age_of(s.places.worlds[0].version, "26.4.1") == .Newer
+    s.update(.Places(.Sure(.Open("new"))))
+    assert s.places.sure == .Open("new")
+    s.update(.Tab(.Mods))
+    s.update(.Tab(.Worlds))
+    assert s.places.sure == .Nothing
+}
+
+test "a world goes to the trash after one question" {
+    let s = at_worlds([a_world("w", "26.4.1", 5), a_world("x", "26.4.1", 4)])
+    s.update(.Places(.Drop("w")))
+    assert places_sent(mut s) == ""
+    s.update(.Places(.Sure(.Drop("w"))))
+    s.update(.Places(.Drop("x")))
+    assert places_sent(mut s) == ""
+    s.update(.Places(.Drop("w")))
+    assert places_sent(mut s) == "drop:b:w" && s.places.dropping == "w" && s.places_wait()
+    s.update(.Places(.Sure(.Drop("x"))))
+    s.update(.Places(.Drop("x")))
+    assert places_sent(mut s) == ""
+    s.apply(worlds_of("b", [a_world("x", "26.4.1", 4)]))
+    assert s.places.dropping.is_empty() && s.places.worlds.len() == 1 && !s.places_wait() && s.places.sure == .Drop("x")
+    // A failure is told by the strip, and the list comes from the disk.
+    s.update(.Places(.Drop("x")))
+    assert places_sent(mut s) == "drop:b:x"
+    s.apply(fault(.Do(.DropWorld { id: "b", dir: "x" }), .Refused))
+    assert s.places.dropping.is_empty() && s.trouble is .Some(_) && asks_at(mut s, 3) == "worlds:b"
+}
+
+test "a world on its way to the trash is not asked about again by a later list" {
+    let s = at_worlds([a_world("w", "26.4.1", 5)])
+    // The tab is left and opened: a new list is on its way when the world is dropped.
+    s.update(.Tab(.Mods))
+    s.update(.Tab(.Worlds))
+    assert asks_at(mut s, 2) == "worlds:b"
+    s.update(.Places(.Sure(.Drop("w"))))
+    s.update(.Places(.Drop("w")))
+    assert places_sent(mut s) == "drop:b:w"
+    s.apply(worlds_of("b", [a_world("w", "26.4.1", 5)]))
+    assert s.places.dropping == "w"
+    s.apply(worlds_of("b", []))
+    assert s.places.dropping.is_empty() && s.places.worlds.is_empty()
+}
+
+test "no world or server changes while the game runs" {
+    let s = at_worlds([a_world("w", "26.4.1", 5)])
+    s.update(.Places(.Sure(.Drop("w"))))
+    s.apply(.Runs([a_run("r1", "b", .Running)]))
+    s.update(.Places(.Drop("w")))
+    assert places_sent(mut s) == ""
+    let s = at_servers(three_servers())
+    s.apply(.Runs([a_run("r1", "b", .Running)]))
+    s.update(.Places(.Add))
+    s.update(.Places(.Edit(0)))
+    s.update(.Places(.Move { at: 0, down: true }))
+    s.update(.Places(.Sure(.Remove { at: 0, was: a_server("One", "one.example") })))
+    s.update(.Places(.Remove))
+    assert places_sent(mut s) == "" && s.places.form is .None && server_names(s) == "One,Two,Three" && asks_at(mut s, 2) == ""
+    // The game wrote its own list. Nothing is saved over it before it is read.
+    s.apply(.Runs([]))
+    assert asks_at(mut s, 3) == "servers:b"
+    s.update(.Places(.Move { at: 0, down: true }))
+    assert places_sent(mut s) == ""
+    s.apply(servers_of("b", [a_server("Four", "four.example")]))
+    assert server_names(s) == "Four"
+}
+
+test "servers move and leave in the order of the game" {
+    let s = at_servers(three_servers())
+    s.update(.Places(.Move { at: 0, down: false }))
+    s.update(.Places(.Move { at: 2, down: true }))
+    s.update(.Places(.Move { at: 9, down: false }))
+    assert places_sent(mut s) == ""
+    s.update(.Places(.Move { at: 0, down: true }))
+    assert places_sent(mut s) == "save:b:Two,One,Three"
+    s.update(.Places(.Move { at: 1, down: true }))
+    assert places_sent(mut s) == "save:b:Two,Three,One"
+    // The answer to the first save is older than the page.
+    s.apply(servers_of("b", [a_server("Two", "two.example"), a_server("One", "one.example"), a_server("Three", "three.example")]))
+    assert server_names(s) == "Two,Three,One" && s.places_wait()
+    s.apply(servers_of("b", [a_server("Two", "two.example"), a_server("Three", "three.example"), a_server("One", "one.example")]))
+    assert server_names(s) == "Two,Three,One" && !s.places_wait()
+    // The question belongs to one server, not to a place.
+    s.update(.Places(.Sure(.Remove { at: 0, was: a_server("One", "one.example") })))
+    s.update(.Places(.Remove))
+    assert places_sent(mut s) == ""
+    s.update(.Places(.Sure(.Remove { at: 0, was: a_server("Two", "two.example") })))
+    s.update(.Places(.Remove))
+    assert places_sent(mut s) == "save:b:Three,One"
+    s.apply(fault(.Do(.SaveServers { id: "b", list: [] }), .Busy))
+    assert s.trouble is .Some(_) && s.places.servers_state == .Loading && asks_at(mut s, 3) == "servers:b"
+}
+
+test "a server is typed, checked and saved" {
+    let s = at_servers(three_servers())
+    s.update(.Places(.Add))
+    s.update(.Places(.Address(" bad host ")))
+    s.update(.Places(.Save))
+    assert places_sent(mut s) == "" && s.places.form is .Some(f) && f.tried && f.address == " bad host "
+    s.update(.Places(.Address(" new.example:25565 ")))
+    s.update(.Places(.Save))
+    assert places_sent(mut s) == "save:b:One,Two,Three,Minecraft Server" && s.places.servers[3].address == "new.example:25565"
+    // Nothing is typed or sent twice while it is on its way.
+    s.update(.Places(.Save))
+    s.update(.Places(.Address("x")))
+    s.update(.Places(.Leave))
+    assert places_sent(mut s) == "" && s.places.form is .Some(g) && g.address == " new.example:25565 "
+    s.apply(fault(.Do(.SaveServers { id: "b", list: [] }), .Disk))
+    assert s.trouble is .None && s.places.form is .Some(h) && h.why is .Some(_) && !h.sent && h.address == " new.example:25565 "
+    assert asks_at(mut s, 2) == "servers:b"
+    s.update(.Places(.Save))
+    assert places_sent(mut s) == ""
+    s.apply(servers_of("b", three_servers()))
+    s.update(.Places(.Save))
+    assert places_sent(mut s) == "save:b:One,Two,Three,Minecraft Server"
+    let list = three_servers()
+    list.push(a_server("Minecraft Server", "new.example:25565"))
+    s.apply(servers_of("b", list))
+    assert s.places.form is .None && s.places.servers.len() == 4 && !s.places_wait()
+}
+
+test "an edited server keeps an address the game wrote, and is found again after it moved" {
+    let list = three_servers()
+    list.push(a_server("Odd", "https://odd"))
+    let s = at_servers(list)
+    s.update(.Places(.Edit(3)))
+    s.update(.Places(.Save))
+    assert places_sent(mut s) == "" && s.places.form is .None
+    s.update(.Places(.Edit(3)))
+    s.update(.Places(.Name("Even")))
+    s.update(.Tab(.Mods))
+    s.update(.Tab(.Servers))
+    assert asks_at(mut s, 2) == "servers:b"
+    s.apply(servers_of("b", [a_server("Odd", "https://odd"), a_server("One", "one.example")]))
+    assert s.places.form is .Some(f) && f.name == "Even"
+    s.update(.Places(.Save))
+    assert places_sent(mut s) == "save:b:Even,One" && s.places.servers[0].address == "https://odd"
+    s.apply(servers_of("b", [a_server("Even", "https://odd"), a_server("One", "one.example")]))
+    assert s.places.form is .None
+}
+
+test "a save of an instance that was left does not touch the next one" {
+    let s = at_servers(three_servers())
+    s.update(.Places(.Edit(0)))
+    s.update(.Places(.Name("Uno")))
+    s.update(.Places(.Save))
+    assert places_sent(mut s) == "save:b:Uno,Two,Three"
+    s.update(.Go(.Home))
+    s.update(.Show("a"))
+    s.update(.Go(.Instance))
+    s.update(.Tab(.Servers))
+    assert asks_at(mut s, 2) == "" && s.places.of == "a" && s.places.form is .None
+    s.apply(fault(.Do(.SaveServers { id: "b", list: [] }), .Disk))
+    assert s.trouble is .Some(_) && s.places.servers_state == .Loading
+    assert asks_at(mut s, 3) == "servers:a"
+    s.apply(fault(.Do(.Servers("a")), .Disk))
+    assert s.places.servers_state == .Failed && s.places.servers_why is .Some(_) && !s.places_wait()
+    s.update(.Places(.Again))
+    assert asks_at(mut s, 4) == "servers:a"
+}
+
+/// The games that were sent to start, with what each opens. Empties the outbox.
+fn plays_at(mut s: State, at: u64) -> str {
+    s.effects.clear()
+    s.tick(at, 1000000)
+    let out: Vec<str> = []
+    for e in s.effects { if e is .Send(.Play { id, without, join }) { out.push("$id:$without:${match join { .Settings => "menu", .World(w) => "world $w", .Server(a) => "server $a" }}") } }
+    s.effects.clear()
+    std.text.join(out, " ")
+}
+
+test "the world or server that was chosen opens after the name, the approval and a retry" {
+    let s = loaded()
+    s.names = []
+    s.update(.Join { id: "b", to: .World("w") })
+    assert s.screen == .Account && plays_at(mut s, 1) == ""
+    s.naming = .Some("Steve")
+    s.apply(.Names(["Steve"]))
+    assert plays_at(mut s, 2) == "b:false:world w"
+    s.apply(fault(.Play { id: "b", without: false, join: .World("w") }, .Offline))
+    s.update(.Retry)
+    assert plays_at(mut s, 3) == "b:false:world w"
+    // Play itself opens the game as the settings say.
+    s.apply(fault(.Play { id: "b", without: false, join: .World("w") }, .Offline))
+    s.update(.Play("b"))
+    assert plays_at(mut s, 4) == "b:false:menu"
+
+    let s = loaded()
+    s.update(.Join { id: "b", to: .Server("one.example") })
+    assert plays_at(mut s, 1) == "b:false:server one.example"
+    s.apply(.Held("b"))
+    s.apply(a_sheet_of("b", asked("one")))
+    s.update(.PlayWithout("b"))
+    assert plays_at(mut s, 2) == "b:true:server one.example"
+    s.apply(.Held("b"))
+    s.apply(a_sheet_of("b", asked("one")))
+    s.update(.Approve)
+    s.apply(a_sheet_of("b", []))
+    assert plays_at(mut s, 3) == "b:false:server one.example"
+}
+
+test "a game waits until the servers are saved and the world is gone" {
+    let s = at_servers(three_servers())
+    s.update(.Places(.Move { at: 0, down: true }))
+    s.apply(a_sheet_of("b", []))
+    s.update(.Join { id: "b", to: .Server("one.example") })
+    assert plays_at(mut s, 2) == ""
+    s.apply(servers_of("b", three_servers()))
+    assert plays_at(mut s, 3) == "b:false:server one.example"
+    // A failure ends the waiting too, and another instance never waits.
+    let s = at_worlds([a_world("w", "26.4.1", 5)])
+    s.update(.Places(.Sure(.Drop("w"))))
+    s.update(.Places(.Drop("w")))
+    s.apply(a_sheet_of("b", []))
+    s.update(.Play("b"))
+    assert plays_at(mut s, 2) == ""
+    s.apply(fault(.Do(.DropWorld { id: "b", dir: "w" }), .Disk))
+    assert plays_at(mut s, 3) == "b:false:menu"
+    let s = at_servers(three_servers())
+    s.update(.Places(.Move { at: 0, down: true }))
+    s.apply(a_sheet_of("b", []))
+    s.update(.Play("a"))
+    assert plays_at(mut s, 2) == "a:false:menu"
+}
+
+test "a failed save is told where the player looks" {
+    let s = at_servers(three_servers())
+    s.update(.Places(.Edit(0)))
+    s.update(.Places(.Name("Uno")))
+    s.update(.Places(.Save))
+    s.update(.Tab(.Worlds))
+    s.apply(fault(.Do(.SaveServers { id: "b", list: [] }), .Disk))
+    assert s.trouble is .Some(_) && s.places.form is .Some(f) && f.name == "Uno" && !f.sent
+}
+
+test "an edited server keeps a name the game wrote" {
+    let long = std.text.repeat("x", SERVER_NAME_MOST + 1)
+    for name in [long, " padded ", ""] {
+        let s = at_servers([a_server(name.clone(), "one.example")])
+        s.update(.Places(.Edit(0)))
+        s.update(.Places(.Address("two.example")))
+        s.update(.Places(.Save))
+        assert s.places.servers == [a_server(name.clone(), "two.example")]
+    }
+}

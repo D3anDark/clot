@@ -1,0 +1,1088 @@
+namespace clot.launch
+
+const VERSION: str = "0.1"
+/// How often the supervisor looks for a stop request.
+const TICK: u64 = 250_000_000
+const STOP_GRACE: u64 = 10_000_000_000
+/// How long a descendant may keep the log open once the game itself is gone.
+const DRAIN: u64 = 2_000_000_000
+/// How long `start` waits for its supervisor.
+const START_WAIT: u64 = 60_000_000_000
+const SPEC_MAX: u64 = 4u64 << 20
+const LOG_MAX: u64 = 16u64 << 20
+const LOG_FILES: u64 = 5
+const LINE_MAX: u64 = 64u64 << 10
+/// How much of an old log a window that opens it sees.
+const BACKLOG: u64 = 8u64 << 20
+/// Shorter tokens are the offline placeholder, which would match ordinary text.
+const TOKEN_MIN: u64 = 8
+/// How long one Java may take to name its version, and all of them together.
+const JAVA_WAIT: u64 = 5_000_000_000
+const JAVA_TOTAL: u64 = 30_000_000_000
+/// How long the command after the game may take.
+const AFTER_MAX: u64 = 600_000_000_000
+
+/// Everything the supervisor needs. It travels over a pipe because it holds the token.
+@derive(std.Json)
+priv struct Spec {
+    instance: str
+    name: str
+    started_ms: u64
+    java: str
+    player: str
+    uuid: str
+    token: str
+    version: str
+    kind: str
+    main_class: str
+    classpath: Vec<str>
+    natives: Vec<str>
+    jvm_args: Vec<str>
+    game_args: Vec<str>
+    asset_index: str
+    traits: Vec<str>
+    /// Where the game goes at once, instead of what the settings say.
+    server: str
+    world: str
+}
+
+/// `runs/<run>/state.json`. `pid` and `ticks` name the supervisor; the start time tells it from
+/// a later process with the same number.
+@derive(std.Json)
+priv struct State {
+    instance: str
+    started_ms: u64
+    pid: u64
+    ticks: u64
+    /// `starting`, `running` or `exited`.
+    phase: str
+    code: i64
+    /// The game itself, which outlives a killed supervisor. Zero until it runs.
+    game_pid: u64 = 0
+    game_ticks: u64 = 0
+}
+
+/// The absolute places one start uses.
+priv struct Places {
+    data: str
+    jar: str
+    natives: str
+    game: str
+}
+
+priv struct Log {
+    dir: str
+    secret: str
+    gen: u64
+    size: u64
+    pending: std.bytes.Bytes
+    /// Bytes the disk refused.
+    lost: u64
+}
+
+/// Refuses places the game could not start from, before anything is downloaded.
+pub fn ready(dirs: clot.Dirs) needs { std.sys.Fs } fails { clot.Fault } {
+    // Java separates the entries of its class path with colons and has no way to escape one.
+    for path in [dirs.data.clone(), dirs.share.clone()] { if path.contains(":") { fail refused("a colon in $path") } }
+    let jar = "${dirs.share}/NewLaunch.jar"
+    let there = std.sys.Fs.exists(jar) catch { e => fail io(e, jar) }
+    if !there { fail clot.Fault { kind: .Missing, detail: jar } }
+}
+
+/// An installed Java with one of these major versions. Looks in `JAVA_HOME`, `PATH` and the usual
+/// directories, then among those Clot downloaded, and asks each candidate for its version.
+pub fn find_java(dirs: clot.Dirs, majors: Vec<u64>, job: clot.Job) -> clot.Java needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { clot.Fault } {
+    let env = environ()?
+    let paths = java_paths(env)
+    let own: Vec<str> = []
+    inside("${dirs.data}/java", [""], mut own)
+    for h in own { paths.push("$h/bin/java") }
+    first_java(paths, env, majors, JAVA_WAIT, JAVA_TOTAL, job)?
+}
+
+priv fn first_java(paths: Vec<str>, env: Vec<str>, majors: Vec<u64>, each: u64, total: u64, job: clot.Job) -> clot.Java needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { clot.Fault } {
+    let until = std.sys.Clock.now() + total
+    let seen: Vec<str> = []
+    for path in paths {
+        // Distributions link one Java under many names. The link itself is what runs, because some
+        // installations find their files through it.
+        let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => continue }
+        if seen.any(|s| s == real) { continue }
+        if seen.len() == 64 { break }
+        seen.push(real)
+        let left = until.saturating_sub(std.sys.Clock.now())
+        if left == 0 { break }
+        if java_major(path, env, std.num.min(each, left), job)? is .Some(major) && (majors.is_empty() || majors.any(|m| m == major)) {
+            return clot.Java { path: path.clone(), major }
+        }
+    }
+    let want: Vec<str> = majors.map(|m| "$m")
+    fail clot.Fault { kind: .NoJava, detail: std.text.join(want, ", ") }
+}
+
+/// The Java the player chose: a path, or the name of a program in `PATH`. `any` takes it without a
+/// fitting version, then with major 0 when it does not tell a usable one.
+pub fn chosen_java(path: str, any: bool, majors: Vec<u64>, job: clot.Job) -> clot.Java needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { clot.Fault } {
+    let env = environ()?
+    let full = if path.contains("/") { path.clone() } else { installed(env, path) ?? "" }
+    if !full.starts_with("/") || !(std.sys.Fs.exists(full) ?? false) { fail clot.Fault { kind: .Missing, detail: "Java $path" } }
+    let found = java_major(full, env, JAVA_WAIT, job)?
+    if !any {
+        let want = std.text.join(majors.map(|m| "$m"), ", ")
+        let .Some(major) = found else { fail clot.Fault { kind: .NoJava, detail: "$want: $full is not a working 64-bit Java" } }
+        if !majors.is_empty() && !majors.any(|m| m == major) { fail clot.Fault { kind: .NoJava, detail: "$want: $full is version $major" } }
+    }
+    clot.Java { path: full, major: found ?? 0 }
+}
+
+/// Starts the game under its own supervisor process and returns at once. `exe` is this program.
+/// Closing the launcher does not touch the game. A second start of a running instance is `.Busy`.
+pub fn start(dirs: clot.Dirs, exe: str, inst: clot.Instance, game: clot.Game, who: clot.Account, java: clot.Java, join: clot.Join) -> clot.Run needs { std.sys.Clock, std.sys.Process } fails { clot.Fault } {
+    let started_ms = std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64()
+    let run = run_name(started_ms, inst.id)
+    let spec = Spec {
+        instance: inst.id.clone(), name: inst.name.clone(), started_ms, java: java.path.clone()
+        player: who.name.clone(), uuid: who.uuid.clone(), token: who.token.clone()
+        version: game.version.clone(), kind: game.kind.clone(), main_class: game.main_class.clone()
+        classpath: game.classpath.clone(), natives: game.natives.clone(), jvm_args: game.jvm_args.clone()
+        game_args: game.game_args.clone(), asset_index: game.asset_index.clone(), traits: game.traits.clone()
+        server: if join is .Server(at) { at.clone() } else { "" }
+        world: if join is .World(dir) { dir.clone() } else { "" }
+    }
+    // The shell puts the supervisor in the background and ends, so init adopts it and it never
+    // stays behind as a zombie of the launcher. `<&3` keeps the pipe: a background command would
+    // read /dev/null. The directory keeps an AppImage mount from being held.
+    let cmd = std.sys.Command {
+        args: ["-c", "exec 3<&0; \"$$@\" <&3 3<&- &", "clot", exe.clone(), "supervise", run.clone()]
+        cwd: dirs.data.clone()
+        ..std.sys.command("sh")
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { detached: true, stderr: .Null, ..std.sys.SpawnOptions.piped() }) catch { e => fail io(e, "sh") }
+    // A supervisor that did not answer finds the pipe closed and gives up on its own.
+    defer let_go(move child)
+    hand_over(mut child, std.json.encode(spec))?
+    clot.Run { run, instance: inst.id.clone(), phase: .Running, started_ms }
+}
+
+/// The hidden `supervise` command: owns one game, its log, its state file and its play time.
+/// Returns the exit status of the supervisor itself.
+pub fn supervise(dirs: clot.Dirs, run: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    // The launcher may be gone when this process writes to it.
+    std.sys.Process.ignore_sigpipe()
+    try { own(dirs, run)? } catch {
+        clot.Fault { kind, detail } => {
+            // Nobody reads this when the launcher is gone.
+            std.sys.Stdio.write_out("$kind ${detail.replace("\n", " ")}\n") ?? ()
+            1
+        }
+    }
+}
+
+/// The newest run of each instance, running or ended. One whose supervisor died before it could
+/// tell how the game ended shows as `.Lost`.
+pub fn runs(dirs: clot.Dirs) -> Vec<clot.Run> needs { std.sys.Fs } fails { clot.Fault } {
+    let found: Vec<clot.Run> = []
+    for run in run_names(dirs)? {
+        let s = read_state("${dirs.data}/runs/$run") catch { clot.Fault { .. } => continue }
+        let phase = phase_of(dirs, run, s)
+        let r = clot.Run { run: run.clone(), instance: s.instance.clone(), phase, started_ms: s.started_ms }
+        match found.find_index(|f| f.instance == r.instance) {
+            .Some(i) => { if found[i].started_ms < r.started_ms { found[i] = move r } }
+            .None => found.push(move r)
+        }
+    }
+    found
+}
+
+/// Asks the game to end; the supervisor kills it after 10 seconds. Without a supervisor the game is
+/// asked from here, and a second stop at least 10 seconds after the first kills it.
+pub fn stop(dirs: clot.Dirs, run: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { clot.Fault } {
+    if !is_run(run) { fail clot.Fault { kind: .Refused, detail: "$run is not a running game: see clot runs" } }
+    let dir = "${dirs.data}/runs/$run"
+    let s = read_state(dir)?
+    match phase_of(dirs, run, s) {
+        .Exited { .. } => {}
+        .Lost => fail clot.Fault { kind: .Missing, detail: "game of $run" }
+        .Starting | .Running => {
+            let mark = "$dir/stop"
+            let asked: Option<i64> = try { .Some(std.sys.Fs.stat(mark)?.modified.ns) } catch { std.sys.IoError { .. } => .None }
+            if asked is .None {
+                let fd = std.sys.Fs.open(mark, .Truncate) catch { e => fail io(e, mark) }
+                std.sys.Fs.close_quiet(move fd)
+            }
+            if ticks_of(s.pid) == .Some(s.ticks) { return }
+            let late = asked is .Some(at) && std.sys.Clock.wall().ns - at >= STOP_GRACE.to_i64()
+            // It may have been starting when `s` was read.
+            let now = read_state(dir)?
+            if game_lives(now) && !signal_group(if late { "KILL" } else { "TERM" }, now.game_pid.to_u32()) && game_lives(now) {
+                fail clot.Fault { kind: .Disk, detail: "cannot signal process ${now.game_pid}" }
+            }
+        }
+    }
+}
+
+/// At most `max` bytes of whole new log lines after `from`. A rotated log gives `reset`.
+pub fn tail(dirs: clot.Dirs, instance: str, from: u64, max: u64) -> clot.LogChunk needs { std.sys.Fs } fails { clot.Fault } {
+    let .Some(newest) = runs(dirs)?.find(|r| r.instance == instance) else { return clot.LogChunk { lines: [], next: 0, reset: from != 0 } }
+    let dir = "${dirs.data}/runs/${newest.run}"
+    // Listed before anything is read: when a later file exists, this one is complete.
+    let gens = log_files(dir) catch { e => fail io(e, dir) }
+    if gens.is_empty() { return clot.LogChunk { lines: [], next: 0, reset: from != 0 } }
+    let tag = newest.started_ms & 0xfffff
+    let i = gens.find_index(|g| g.gen == ((from >> 25) & 0x7ffff)) ?? gens.len()
+    let at = from & 0x1ffffff
+    let reset = from >> 44 != tag || i == gens.len() || at > gens[i].size
+    let aligned = true
+    if reset {
+        let back = BACKLOG
+        i = gens.len() - 1
+        while i > 0 && gens[i].size < back { back -= gens[i].size; i -= 1 }
+        at = if gens[i].size > back { gens[i].size - back } else { 0 }
+        aligned = at == 0
+    }
+    let raw = std.bytes.Bytes.new()
+    while true {
+        raw.clear()
+        read_log("$dir/${gens[i].gen}.log", at, max, mut raw) catch { e => {
+            // Rotated away between the list and the read.
+            if e.kind == .NotFound { return clot.LogChunk { lines: [], next: 0, reset: true } }
+            fail io(e, dir)
+        } }
+        if !raw.is_empty() || i + 1 == gens.len() { break }
+        i += 1
+        at = 0
+    }
+    let first = if aligned { 0 } else { std.num.min(std.bytes.find_byte(raw, 0, raw.len(), '\n') + 1, raw.len()) }
+    let end = match std.bytes.rfind_byte(raw, '\n') {
+        .Some(n) => n + 1
+        // A line longer than the window goes out in pieces, or the reader would never pass it.
+        .None => if raw.len() == max { max } else { 0 }
+    }
+    clot.LogChunk { lines: if first < end { lines_of(raw.view_range(first, end)) } else { [] }, next: (tag << 44) | (gens[i].gen << 25) | (at + end), reset }
+}
+
+/// A failed write names no file by itself, so `path` says what it was about.
+priv fn io(e: std.sys.IoError, path: str) -> clot.Fault {
+    clot.Fault { kind: if e.kind == .NotFound { .Missing } else { .Disk }, detail: "${e.with_path(path).path}: ${e.kind}" }
+}
+
+priv fn refused(why: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: why.clone() } }
+
+/// `<start>-<instance>`, so names sort by time and never hold what a player typed.
+priv fn run_name(started_ms: u64, instance: str) -> str {
+    "$started_ms-${std.enc.hex_str(std.crypto.md5(instance))[0..16]}"
+}
+
+priv fn is_run(run: str) -> bool {
+    let parts = run.split("-")
+    parts.len() == 2 && parts[1].len() == 16 && std.enc.is_lower_hex(parts[1]) && parts[0].len() < 16 && number(parts[0]).is_some()
+}
+
+// Java
+
+/// This process's variables as it got them.
+priv fn environ() -> Vec<str> needs { std.sys.Fs } fails { clot.Fault } {
+    let raw = std.sys.Fs.read("/proc/self/environ") catch { e => fail io(e, "/proc/self/environ") }
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), 0)
+        // A value that is not text cannot be passed on.
+        if (try std.bytes.to_str(raw[at..end])) is .Ok(entry) && (entry.find("=") ?? 0) > 0 { out.push(entry) }
+        at = end + 1
+    }
+    out
+}
+
+/// Without the variables that change how Java starts, the same list as Prism's. Like there, the
+/// game does not get the IBus input method, with which it loses keys.
+priv fn java_env(env: Vec<str>) -> Vec<str> {
+    let kept = env.filter(|e| match e[0..e.find("=") ?? 0] {
+        "JAVA_ARGS" | "CLASSPATH" | "CONFIGPATH" | "JAVA_HOME" | "JRE_HOME" | "_JAVA_OPTIONS" | "JAVA_OPTIONS" | "JAVA_TOOL_OPTIONS" => false
+        _ => true
+    })
+    kept.map(|e| if e.starts_with("XMODIFIERS=") { e.replace("@im=ibus", "") } else { e.clone() })
+}
+
+/// Makes a program use this library before the system's. The Forge installer compares checksums of
+/// jars it packs itself. Most Javas pack with the system's zlib, which in Fedora and Homebrew is
+/// zlib-ng: it packs to other bytes, and the installer stops at "Processor failed, invalid outputs".
+/// ponytail: the loader splits the list at spaces too, so a bundle in such a path is not used.
+priv fn preload(mut env: Vec<str>, lib: str) {
+    let before = env_var(env, "LD_PRELOAD")
+    put(mut env, "LD_PRELOAD", if before.is_empty() { lib } else { "$lib:$before" })
+}
+
+/// Sets a variable. No program can be given a NUL, which a name from an imported file may hold.
+priv fn put(mut env: Vec<str>, name: str, value: str) {
+    let kept = env.filter(|e| !e.starts_with("$name="))
+    kept.push("$name=${value.replace("\0", "")}")
+    env = kept
+}
+
+/// What the game gets on top of `env`, as in Prism's `createLaunchEnvironment`. The player's own
+/// variables come last.
+priv fn game_env(env: Vec<str>, set: clot.Settings) -> Vec<str> {
+    let out = env.clone()
+    if set.discrete_gpu {
+        for (k, v) in [("DRI_PRIME", "1"), ("__NV_PRIME_RENDER_OFFLOAD", "1"), ("__VK_LAYER_NV_optimus", "NVIDIA_only"), ("__GLX_VENDOR_LIBRARY_NAME", "nvidia")] { put(mut out, k, v) }
+    }
+    if set.zink {
+        for (k, v) in [("__GLX_VENDOR_LIBRARY_NAME", "mesa"), ("MESA_LOADER_DRIVER_OVERRIDE", "zink"), ("GALLIUM_DRIVER", "zink"), ("LIBGL_KOPPER_DRI2", "1")] { put(mut out, k, v) }
+    }
+    for e in set.env { put(mut out, e.name, e.value) }
+    out
+}
+
+/// The words of a command, with `$$NAME` and `$${NAME}` replaced where the variable has a value.
+priv fn words(command: str, env: Vec<str>) -> Vec<str> { clot.config.split(command).map(|w| expand(w, env)) }
+
+priv fn expand(word: str, env: Vec<str>) -> str {
+    let b: [u8] = word
+    let out = ""
+    let done = 0u64
+    let i = 0u64
+    while i < b.len() {
+        let at = i
+        i += 1
+        if b[at] != '$' { continue }
+        let braced = i < b.len() && b[i] == '{'
+        if braced { i += 1 }
+        let from = i
+        while i < b.len() && (std.text.is_ascii_alnum(b[i]) || b[i] == '_') { i += 1 }
+        let name = word[from..i].clone()
+        if braced {
+            if i == b.len() || b[i] != '}' { continue }
+            i += 1
+        }
+        let value = if name.is_empty() { "" } else { env_var(env, name) }
+        if value.is_empty() { continue }
+        out.push(word[done..at])
+        out.push(value)
+        done = i
+    }
+    out.push(word[done..word.len()])
+    out
+}
+
+priv fn env_var(env: Vec<str>, key: str) -> str {
+    let start = "$key="
+    for e in env { if e.starts_with(start) { return e[start.len()..e.len()].clone() } }
+    ""
+}
+
+priv fn number(s: str) -> Option<u64> {
+    let n = std.num.parse_u64(s) catch { std.Malformed | std.Overflow => return .None }
+    .Some(n)
+}
+
+/// Where a Java may be, in the order they are tried. Not all of them exist.
+priv fn java_paths(env: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let java_home = env_var(env, "JAVA_HOME")
+    if java_home.starts_with("/") { out.push("$java_home/bin/java") }
+    for d in env_var(env, "PATH").split(":") { if d.starts_with("/") { out.push("$d/java") } }
+    let homes: Vec<str> = []
+    for d in ["/usr/java", "/usr/lib/jvm", "/usr/lib64/jvm", "/usr/lib32/jvm", "/opt/jdk", "/opt/jdks", "/opt/ibm", "/app/jdk"] { inside(d, [""], mut homes) }
+    for d in ["/usr/lib64", "/usr/lib", "/opt"] { inside(d, ["openjdk-", "openj9-", "java"], mut homes) }
+    let home = env_var(env, "HOME")
+    if home.starts_with("/") {
+        for d in [".jdks", ".sdkman/candidates/java", ".asdf/installs/java", ".gradle/jdks"] { inside("$home/$d", [""], mut homes) }
+        let bundled: Vec<str> = []
+        inside("$home/.minecraft/runtime", [""], mut bundled)
+        for b in bundled { homes.push("$b/linux/${std.path.file_name(b) ?? ""}") }
+    }
+    for h in homes { out.push("$h/jre/bin/java"); out.push("$h/bin/java") }
+    out
+}
+
+/// Adds the entries of `dir` whose name starts with one of `starts`, by name.
+priv fn inside(dir: str, starts: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
+    let names = (std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }).map(|e| e.name.clone())
+    names.sort()
+    for n in names { if starts.any(|s| n.starts_with(s)) { out.push("$dir/$n") } }
+}
+
+/// The major version of a working 64-bit Java that answers within `limit`.
+priv fn java_major(path: str, env: Vec<str>, limit: u64, job: clot.Job) -> Option<u64> needs { std.sys.Clock, std.sys.Process } fails { clot.Fault } {
+    let cmd = std.sys.Command { args: ["-XshowSettings:properties", "-version"], env: .Some(java_env(env)), ..std.sys.command(path) }
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group: true, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.IoChild.abort(move c)
+    let until = std.sys.Clock.now() + limit
+    let said = std.bytes.Bytes.new()
+    let open = true
+    while true {
+        job.check()?
+        let left = until.saturating_sub(std.sys.Clock.now())
+        if left == 0 || said.len() > 64u64 << 10 { return .None }
+        let slice = std.num.min(left, 100_000_000)
+        if open {
+            try { open = c.read_stdout_within(mut said, slice)? > 0 } catch { e => if e.kind != .TimedOut { return .None } }
+        } else if (c.wait_within(slice) catch { std.sys.IoError { .. } => return .None }) is .Some(exit) {
+            return if exit is .Code { code: 0 } { parse_java(std.text.from_utf8_lossy(said)) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn parse_java(settings: str) -> Option<u64> {
+    let major: Option<u64> = .None
+    let wide = false
+    for line in settings.lines() {
+        let at = line.find(" = ") catch { std.NotFound => continue }
+        let value = line[at + 3..line.len()].trim()
+        match line[0..at].trim() {
+            // Java 8 calls itself 1.8.
+            "java.specification.version" => major = number(value[if value.starts_with("1.") { 2u64 } else { 0u64 }..value.len()])
+            "os.arch" => wide = value == "amd64" || value == "x86_64"
+            _ => {}
+        }
+    }
+    if wide { major } else { .None }
+}
+
+// The command line and the script
+
+/// The value of a placeholder. Unknown ones become empty, as in Prism. `secret` allows those of
+/// the account, which must stay off the command line.
+priv fn value(s: Spec, p: Places, key: str, secret: bool) -> str {
+    match key {
+        "profile_name" => s.name.clone()
+        "version_name" => s.version.clone()
+        "version_type" => s.kind.clone()
+        "game_directory" => p.game.clone()
+        "assets_root" | "game_assets" => "${p.data}/assets"
+        "assets_index_name" => s.asset_index.clone()
+        "library_directory" => "${p.data}/libraries"
+        "classpath_separator" => ":"
+        "auth_player_name" if secret => s.player.clone()
+        "auth_uuid" if secret => s.uuid.clone()
+        "auth_access_token" if secret => s.token.clone()
+        "auth_session" if secret => session(s)
+        "user_type" if secret => "offline"
+        "user_properties" if secret => "{}"
+        _ => ""
+    }
+}
+
+priv fn session(s: Spec) -> str { "token:${s.token}:${s.uuid}" }
+
+priv fn fill(text: str, s: Spec, p: Places, secret: bool) -> str {
+    let out = ""
+    let at = 0u64
+    while true {
+        let open = text.find_from("$${", at) catch { std.NotFound => break }
+        let close = text.find_from("}", open) catch { std.NotFound => break }
+        out.push(text[at..open])
+        out.push(value(s, p, text[open + 2..close], secret))
+        at = close + 1
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// Java's arguments. `xrandr` tells whether that program is installed: LWJGL 2 crashes without it.
+priv fn java_args(s: Spec, set: clot.Settings, p: Places, ram_mib: u64, xrandr: bool) -> Vec<str> fails { clot.Fault } {
+    let classpath = p.jar.clone()
+    for c in s.classpath { classpath.push(":${p.data}/$c") }
+    for path in [p.data.clone(), p.jar.clone()] {
+        if path.contains(":") { fail refused("a colon in $path") }
+    }
+    if s.classpath.any(|c| c.contains(":")) { fail refused("a colon in the class path") }
+    // As in Prism: old versions break under some languages, such as Turkish.
+    let args: Vec<str> = ["-Duser.language=en"]
+    // Java takes the last of two: the version wins over the player and ours over both, as in Prism.
+    for a in set.jvm_args { args.push(a.clone()) }
+    for a in s.jvm_args { args.push(fill(a, s, p, false)) }
+    let (low, high) = memory(set, ram_mib)
+    args.push("-Xms${low}m")
+    args.push("-Xmx${high}m")
+    for (name, path) in [("openal", set.openal.clone()), ("glfw", set.glfw.clone()), ("sdl", set.sdl.clone())] {
+        if !path.is_empty() { args.push("-Dorg.lwjgl.$name.libname=$path") }
+    }
+    if !xrandr && s.classpath.any(|c| c.contains("org/lwjgl/lwjgl/lwjgl/")) { args.push("-DLWJGL_DISABLE_XRANDR=true") }
+    args.push("-Djava.library.path=${p.natives}")
+    args.push("-cp")
+    args.push(classpath)
+    args.push("org.prismlauncher.EntryPoint")
+    args
+}
+
+/// The smallest and the largest heap in MiB. Prism swaps two that are the wrong way round.
+priv fn memory(set: clot.Settings, ram_mib: u64) -> (u64, u64) {
+    let high = if set.max_mib > 0 { set.max_mib } else if ram_mib < 6144 { ram_mib * 2 / 3 } else { 4096 }
+    let low = if set.min_mib > 0 { set.min_mib } else { std.num.min(512, high) }
+    (std.num.min(low, high), std.num.max(low, high))
+}
+
+/// Host and port the way the game reads an address.
+priv fn target(address: str) -> (str, u64) {
+    let parts = address.split(":").map(|x| x.clone())
+    if address.starts_with("[") && (address.find("]") ?? 0) > 1 {
+        let end = address.find("]") ?? 0
+        let rest = address[end + 1..address.len()].trim()
+        parts = [address[1..end].clone()]
+        if rest.starts_with(":") { parts.push(rest[1..rest.len()].clone()) }
+    } else if parts.len() > 2 { return (address.clone(), 25565) }
+    let port = if parts.len() == 2 { number(parts[1]) ?? 25565 } else { 25565 }
+    (parts[0].clone(), if port > 65535 { 25565 } else { port })
+}
+
+/// What the wrapper reads from its standard input: one instruction per line, so a line break
+/// inside a value would forge another one.
+priv fn script(s: Spec, set: clot.Settings, p: Places) -> str fails { clot.Fault } {
+    // These start as an applet, which needs a launcher class of its own.
+    if s.traits.any(|t| t == "legacyLaunch" || t == "alphaLaunch") { fail refused("version ${s.version} starts as an applet") }
+    let out = ""
+    line(mut out, "mainClass", s.main_class)?
+    for a in s.game_args { line(mut out, "param", fill(a, s, p, true))? }
+    line(mut out, "windowTitle", "Clot: ${s.name}")?
+    line(mut out, "windowParams", "${set.width}x${set.height}")?
+    line(mut out, "launcherBrand", "Clot")?
+    line(mut out, "launcherVersion", VERSION)?
+    line(mut out, "instanceName", s.name)?
+    line(mut out, "instanceIconKey", s.name)?
+    line(mut out, "instanceIconPath", "icon.png")?
+    line(mut out, "userName", s.player)?
+    line(mut out, "sessionId", session(s))?
+    for t in s.traits { line(mut out, "traits", t)? }
+    if !set.server.is_empty() {
+        let (host, port) = target(set.server)
+        line(mut out, "serverAddress", host)?
+        line(mut out, "serverPort", "$port")?
+    } else if !set.world.is_empty() { line(mut out, "worldName", set.world)? }
+    line(mut out, "launcher", "standard")?
+    out.push("launch\n")
+    out
+}
+
+priv fn line(mut out: str, key: str, value: str) fails { clot.Fault } {
+    if value.contains("\n") || value.contains("\r") { fail refused("a line break in $key") }
+    out.push("$key $value\n")
+}
+
+// The launcher's side of the pipe
+
+priv fn let_go(move c: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move c) {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) }
+    }
+}
+
+/// Sends the spec and waits until the game exists, or for the reason it does not.
+priv fn hand_over(mut c: std.sys.IoChild, spec: str) needs { std.sys.Clock, std.sys.Process } fails { clot.Fault } {
+    // A supervisor that ended early closed the pipe; its answer says more than the write.
+    c.write_all(spec) ?? ()
+    c.close_stdin()
+    let until = std.sys.Clock.now() + START_WAIT
+    let got = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(got, '\n').is_none() && got.len() < 4096 {
+        let left = until.saturating_sub(std.sys.Clock.now())
+        let n = c.read_stdout_within(mut got, left) catch { e => fail clot.Fault { kind: .Disk, detail: "supervisor: ${e.kind}" } }
+        if n == 0 { break }
+    }
+    // The shell ended when it put the supervisor in the background. This reaps it.
+    let _ = c.wait_within(1_000_000_000) ?? .None
+    answer(std.text.from_utf8_lossy(got).trim())?
+}
+
+/// Reads `ok` or `<kind> <detail>`.
+priv fn answer(text: str) fails { clot.Fault } {
+    if text == "ok" { return }
+    let kinds: Vec<clot.FaultKind> = [.Offline, .BadData, .Disk, .Missing, .Refused, .NoJava, .Canceled, .Busy]
+    for kind in kinds {
+        let start = "$kind "
+        if text.starts_with(start) { fail clot.Fault { kind, detail: text[start.len()..text.len()].clone() } }
+    }
+    fail clot.Fault { kind: .Disk, detail: "the supervisor ended without an answer" }
+}
+
+// State
+
+priv fn read_state(dir: str) -> State needs { std.sys.Fs } fails { clot.Fault } {
+    let path = "$dir/state.json"
+    let raw = std.sys.Fs.read_regular_bounded(path, 64u64 << 10) catch { e => fail io(e, path) }
+    std.json.decode_bytes<State>(raw) catch { _ => fail clot.Fault { kind: .BadData, detail: path } }
+}
+
+priv fn write_state(dir: str, s: State) needs { std.sys.Fs } fails { clot.Fault } {
+    let path = "$dir/state.json"
+    std.sys.Fs.write_atomic(path, std.json.encode(s)) catch { e => fail io(e, path) }
+}
+
+/// Saves how the run ended. A full disk has no room for a second file, so then the old one is
+/// written over in place; spaces cover what is left of it.
+priv fn write_last(dir: str, s: State) needs { std.sys.Fs } fails { clot.Fault } {
+    try { write_state(dir, s)? } catch {
+        f => {
+            let saved = try {
+                let fd = std.sys.Fs.open("$dir/state.json", .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let text = std.json.encode(s)
+                while text.len() < std.sys.Fs.size(fd)? { text.push(" ") }
+                std.sys.Fs.write_at(fd, 0, std.bytes.of_str(text))? == text.len()
+            } catch { std.sys.IoError { .. } => false }
+            if !saved { fail f }
+        }
+    }
+}
+
+priv fn run_names(dirs: clot.Dirs) -> Vec<str> needs { std.sys.Fs } fails { clot.Fault } {
+    let path = "${dirs.data}/runs"
+    let all = std.sys.Fs.list(path) catch { e => {
+        if e.kind == .NotFound { return [] }
+        fail io(e, path)
+    } }
+    let names = all.map(|e| e.name.clone())
+    names.filter(|n| is_run(n))
+}
+
+priv fn phase_of(dirs: clot.Dirs, run: str, s: State) -> clot.Phase needs { std.sys.Fs } {
+    if s.phase == "exited" { return .Exited { code: s.code } }
+    if ticks_of(s.pid) == .Some(s.ticks) { return if s.phase == "running" { .Running } else { .Starting } }
+    // It may have written another state and ended after `s` was read.
+    let again = read_state("${dirs.data}/runs/$run") catch { clot.Fault { .. } => return .Lost }
+    if again.phase == "exited" { return .Exited { code: again.code } }
+    if game_lives(again) { .Running } else { .Lost }
+}
+
+/// Whether the game of this state is still the process with its number.
+priv fn game_lives(s: State) -> bool needs { std.sys.Fs } {
+    // Group 1 would be every process there is.
+    s.game_pid > 1 && ticks_of(s.game_pid) == .Some(s.game_ticks)
+}
+
+/// The start time of a process in clock ticks since boot, none when it is gone.
+priv fn ticks_of(pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$pid/stat") catch { std.sys.IoError { .. } | std.Malformed => return .None }
+    parse_ticks(text)
+}
+
+/// Field 22 of `/proc/<pid>/stat`. The name in field 2 may hold spaces and parentheses.
+priv fn parse_ticks(stat: str) -> Option<u64> {
+    let .Some(at) = std.bytes.rfind_byte(stat, ')') else { return .None }
+    let f = stat[at + 1..stat.len()].trim().split(" ")
+    if f.len() < 20 || f[0] == "Z" || f[0] == "X" { return .None }
+    number(f[19])
+}
+
+// The supervisor
+
+priv fn own(dirs: clot.Dirs, run: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } fails { clot.Fault } {
+    let raw = std.sys.Stdio.read_all_bytes(SPEC_MAX) catch { e => fail io(e, "start request") }
+    let spec = std.json.decode_bytes<Spec>(raw) catch { _ => fail clot.Fault { kind: .BadData, detail: "start request" } }
+    let id = spec.instance.clone()
+    if id.is_empty() || id == "." || id == ".." || id.contains("/") || run != run_name(spec.started_ms, id) { fail refused("instance $id") }
+    let signals = std.sys.Signals.open([.Hup, .Int, .Term]) catch { e => fail io(e, "signals") }
+    defer std.sys.Signals.close(move signals) ?? ()
+
+    // The kernel drops this lock with the process, however it ends. Java does not inherit it.
+    let home = "${dirs.data}/instances/$id"
+    let lock = std.sys.Fs.open(home, .Read) catch { e => fail io(e, home) }
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { e => fail if e.kind == .WouldBlock { clot.Fault { kind: .Busy, detail: id } } else { io(e, home) } }
+    // It does not cover a game whose supervisor was killed.
+    if playing(dirs, id)? { fail clot.Fault { kind: .Busy, detail: id } }
+
+    let dir = "${dirs.data}/runs/$run"
+    let hidden = (std.sys.Fs.exists("$home/.minecraft") ?? false) && !(std.sys.Fs.exists("$home/minecraft") ?? false)
+    let p = Places { data: dirs.data.clone(), jar: "${dirs.share}/NewLaunch.jar", natives: "$dir/natives", game: if hidden { "$home/.minecraft" } else { "$home/minecraft" } }
+    let set = clot.config.settings(dirs, id)?
+    if !spec.server.is_empty() || !spec.world.is_empty() {
+        set.server = spec.server.clone()
+        set.world = spec.world.clone()
+    }
+    // A line break in an imported command must not write log lines of its own.
+    let notes = clot.config.left_out(dirs, id)?.map(|c| "not run, because you have not approved it: ${c.replace("\n", " ").replace("\r", " ")}")
+    if set.online_fixes && spec.traits.any(|t| t == "legacyServices") { notes.push("online fixes are not available") }
+    set.openal = present(set.openal, mut notes)
+    set.glfw = present(set.glfw, mut notes)
+    set.sdl = present(set.sdl, mut notes)
+    // The wrapper takes only a size.
+    if set.maximized && screen("/sys/class/drm") is .Some((w, h)) {
+        set.width = w
+        set.height = h
+    }
+    let env = environ()?
+    let args = java_args(spec, set, p, ram_mib()?, installed(env, "xrandr").is_some())?
+    let input = script(spec, set, p)?
+    let base = java_env(env)
+    // The last four are the library path, the class path and the main class.
+    for (k, v) in [
+        ("INST_NAME", spec.name.clone()), ("INST_ID", id.clone()), ("INST_DIR", home.clone()), ("INST_MC_DIR", p.game.clone())
+        ("INST_JAVA", spec.java.clone()), ("INST_JAVA_ARGS", std.text.join(args[0..args.len() - 4].to_vec(), " ")), ("NO_COLOR", "1")
+    ] { put(mut base, k, v) }
+    let vars = game_env(base, set)
+    for e in set.env { put(mut base, e.name, e.value) }
+    if spec.main_class.starts_with("io.github.zekerzhayard.forgewrapper.") { preload(mut vars, "${dirs.share}/libz.so.1") }
+    let argv = words(set.wrapper, base)
+    for (wanted, name) in [(set.gamemode, "gamemoderun"), (set.mangohud, "mangohud")] {
+        if !wanted { continue }
+        if installed(env, name) is .Some(path) { argv.push(path) } else { notes.push("$name is not installed") }
+    }
+    argv.push(spec.java.clone())
+    for a in args { argv.push(a.clone()) }
+    let java = std.sys.Command { args: argv[1..].to_vec(), cwd: p.game.clone(), env: .Some(move vars), ..std.sys.command(argv[0]) }
+    // The wrapper as written: a word of it may be the value of a variable, which no error may show.
+    let written = clot.config.split(set.wrapper)
+    let shown = if written.is_empty() { argv[0].clone() } else { written[0].clone() }
+    let before = words(set.before, base)
+
+    let pid = std.sys.Process.pid().to_u64()
+    let .Some(ticks) = ticks_of(pid) else { fail clot.Fault { kind: .Disk, detail: "/proc/$pid/stat" } }
+    let state = State { instance: id.clone(), started_ms: spec.started_ms, pid, ticks, phase: "starting", code: 0 }
+    try {
+        std.sys.Fs.make_dir_all("${dirs.data}/runs")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    } catch { e => fail io(e, dir) }
+    let log = Log { dir: dir.clone(), secret: spec.token.clone(), gen: 1, size: 0, pending: std.bytes.Bytes.new(), lost: 0 }
+    try {
+        prepare(dir, p, spec, state)?
+
+        // A command may take longer than the launcher waits, so its answer cannot wait for the game.
+        if !before.is_empty() { announce(dirs, run, state)? }
+    } catch { f => {
+        std.sys.Fs.remove_tree(dir) ?? ()
+        fail f
+    } }
+    for n in notes { note(mut log, n) }
+    // Settings that do not follow the player are no reason to keep them from playing.
+    // The game's own jar is the last one.
+    if !spec.classpath.is_empty() {
+        clot.options.before(dirs, id, "${dirs.data}/${spec.classpath[spec.classpath.len() - 1]}") catch { f => note(mut log, "shared game options not applied: ${f.detail}") }
+    }
+
+    let code = 0i64
+    if !before.is_empty() {
+        let (ended, stopped) = play(dirs, run, gated(before, p.game, base), false, "\n", 0, signals, mut state, mut log) catch { f => {
+            note(mut log, "pre-launch command: ${f.detail}")
+            (-1i64, false)
+        } }
+        code = if stopped && ended == 0 { 143 } else { ended }
+        if code != 0 { note(mut log, "the game did not start, because the pre-launch command ${if stopped { "was stopped" } else { "ended with $code" }}") }
+    }
+    let ran = code == 0
+    let began = std.sys.Clock.now()
+    if ran {
+        state.phase = "running"
+        let (ended, _) = play(dirs, run, java, before.is_empty(), input, 0, signals, mut state, mut log) catch { f => {
+            let detail = f.detail.replace(argv[0], shown)
+            if before.is_empty() {
+                std.sys.Fs.remove_tree(dir) ?? ()
+                fail clot.Fault { kind: f.kind, detail }
+            }
+            note(mut log, detail)
+            ran = false
+            (-1i64, false)
+        } }
+        code = ended
+    }
+    let seconds = (std.sys.Clock.now() - began) / 1_000_000_000
+
+    // First, because it gives a full disk some room back.
+    std.sys.Fs.remove_tree(p.natives) catch { e => note(mut log, io(e, p.natives).detail) }
+    if ran {
+        clot.options.after(dirs, id) catch { f => note(mut log, "changed game options not shared: ${f.detail}") }
+    }
+    if ran && set.count_time {
+        clot.store.record_play(dirs, id, spec.started_ms, seconds) catch { f => note(mut log, "play time not saved: ${f.detail}") }
+    }
+    // There is one only after a stop, which was meant for the game and not for what comes next.
+    std.sys.Fs.remove("$dir/stop") ?? ()
+    let after = words(set.after, base)
+    if ran && !after.is_empty() {
+        let (ended, stopped) = play(dirs, run, gated(after, p.game, base), false, "\n", AFTER_MAX, signals, mut state, mut log) catch { f => {
+            note(mut log, "post-exit command: ${f.detail}")
+            (0i64, false)
+        } }
+        if stopped || ended != 0 { note(mut log, "the post-exit command ${if stopped { "was stopped" } else { "ended with $ended" }}") }
+        std.sys.Fs.remove("$dir/stop") ?? ()
+    }
+    state.phase = "exited"
+    state.code = code
+    write_last(dir, state) catch { f => {
+        note(mut log, "state not saved: ${f.detail}")
+        return 1
+    } }
+    0
+}
+
+/// The library's path while there is such a file.
+priv fn present(path: str, mut notes: Vec<str>) -> str needs { std.sys.Fs } {
+    if path.is_empty() || (std.sys.Fs.exists(path) ?? false) { return path.clone() }
+    notes.push("not used, because it does not exist: $path")
+    ""
+}
+
+/// The size of the smallest screen in use, which the kernel lists under `drm`.
+/// ponytail: the size in pixels without the desktop's scale and panels; ask the compositor if that matters.
+priv fn screen(drm: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let best: Option<(u64, u64)> = .None
+    for e in std.sys.Fs.list(drm) catch { std.sys.IoError { .. } => return .None } {
+        let on = std.sys.Fs.read_text("$drm/${e.name}/enabled") ?? ""
+        if on.trim() != "enabled" { continue }
+        let modes = std.sys.Fs.read_text("$drm/${e.name}/modes") ?? ""
+        let size = (modes.lines().get(0) ?? "").trim().replace("i", "").split("x")
+        if size.len() == 2 && number(size[0]) is .Some(w) && number(size[1]) is .Some(h) && w > 0 && h > 0 && w <= 65536 && h <= 65536 {
+            if best is .Some((bw, bh)) && bw * bh <= w * h { continue }
+            best = .Some((w, h))
+        }
+    }
+    best
+}
+
+/// Writes the first state and unpacks the natives.
+priv fn prepare(dir: str, p: Places, spec: Spec, state: State) needs { std.sys.Fs } fails { clot.Fault } {
+    write_state(dir, state)?
+    try {
+        std.sys.Fs.make_dir_all(p.natives)?
+        std.sys.Fs.make_dir_all(p.game)?
+    } catch { e => fail io(e, dir) }
+    for n in spec.natives { clot.store.unzip("${p.data}/$n", p.natives, ["META-INF/"])? }
+}
+
+/// A command that waits for a line before it runs, as Java waits for its script. The shell would
+/// name a program it cannot find, and that name may be the value of a variable.
+priv fn gated(argv: Vec<str>, dir: str, env: Vec<str>) -> std.sys.Command {
+    let args: Vec<str> = ["-c", "read -r _ || exit 1; command -v -- \"$$1\" > /dev/null || { echo 'clot: no such program'; exit 127; }; exec \"$$@\"", "sh"]
+    for a in argv { args.push(a.clone()) }
+    std.sys.Command { args, cwd: dir.clone(), env: .Some(env.clone()), ..std.sys.command("sh") }
+}
+
+/// Runs the game or one of the player's commands to its end, which `input` lets begin. Answers its
+/// exit code and whether it was stopped, by request or after `limit`. Fails only before it began.
+priv fn play(dirs: clot.Dirs, run: str, cmd: std.sys.Command, tell: bool, input: str, limit: u64, signals: std.sys.SignalWatcher, mut state: State, mut log: Log) -> (i64, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { clot.Fault } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group: true, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }) catch { e => fail io(e, cmd.program) }
+    // Nothing may come between these lines and the state file: until it is written, only this
+    // process knows the child. If it is killed here, the child reads the end of its input and quits.
+    state.game_pid = child.pid().to_u64()
+    state.game_ticks = ticks_of(state.game_pid) ?? 0
+    try { if tell { announce(dirs, run, state)? } else { write_state(log.dir, state)? } } catch { f => {
+        std.sys.IoChild.abort(move child)
+        fail f
+    } }
+    let ended = watch(mut child, input, limit, signals, mut log)
+    let_go(move child)
+    ended
+}
+
+/// Tells the launcher that the run is there. Nothing may fail after it, because nobody would hear.
+priv fn announce(dirs: clot.Dirs, run: str, state: State) needs { std.sys.Fs, std.sys.Stdio } fails { clot.Fault } {
+    write_state("${dirs.data}/runs/$run", state)?
+    std.sys.Stdio.write_out("ok\n") catch { e => fail io(e, "launcher") }
+    forget_older(dirs, run, state.instance)
+}
+
+priv fn runs_of(dirs: clot.Dirs, instance: str) -> Vec<str> needs { std.sys.Fs } fails { clot.Fault } {
+    let mine = run_name(0, instance)
+    run_names(dirs)?.filter(|r| r.ends_with(mine[1..mine.len()]))
+}
+
+priv fn run_lives(dirs: clot.Dirs, run: str) -> bool needs { std.sys.Fs } {
+    let s = read_state("${dirs.data}/runs/$run") catch { clot.Fault { .. } => return false }
+    s.phase != "exited" && game_lives(s)
+}
+
+/// Whether a game of this instance runs, with or without a supervisor.
+priv fn playing(dirs: clot.Dirs, instance: str) -> bool needs { std.sys.Fs } fails { clot.Fault } {
+    runs_of(dirs, instance)?.any(|r| run_lives(dirs, r))
+}
+
+/// The logs of earlier runs of this instance end when a new one starts.
+priv fn forget_older(dirs: clot.Dirs, run: str, instance: str) needs { std.sys.Fs } {
+    for old in runs_of(dirs, instance) ?? [] {
+        if old != run && !run_lives(dirs, old) { std.sys.Fs.remove_tree("${dirs.data}/runs/$old") ?? () }
+    }
+}
+
+priv fn installed(env: Vec<str>, program: str) -> Option<str> needs { std.sys.Fs } {
+    for d in env_var(env, "PATH").split(":") { if d.starts_with("/") && (std.sys.Fs.exists("$d/$program") ?? false) { return .Some("$d/$program") } }
+    .None
+}
+
+priv fn ram_mib() -> u64 needs { std.sys.Fs } fails { clot.Fault } {
+    let text = std.sys.Fs.read_text("/proc/meminfo") catch { _ => fail clot.Fault { kind: .Disk, detail: "/proc/meminfo" } }
+    for l in text.lines() {
+        if l.starts_with("MemTotal:") && number(l.replace("MemTotal:", "").replace("kB", "").trim()) is .Some(kib) { return kib / 1024 }
+    }
+    fail clot.Fault { kind: .BadData, detail: "/proc/meminfo" }
+}
+
+/// Feeds the script to the wrapper, keeps the log and carries out a stop, until the game is over.
+/// Running longer than `limit` is a stop too, 0 is no limit. Answers the exit code, 128 and up for
+/// a signal, and whether there was a stop.
+priv fn watch(mut c: std.sys.IoChild, input: str, limit: u64, signals: std.sys.SignalWatcher, mut log: Log) -> (i64, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    // Reads as 0 once the child is reaped, and group 0 is our own.
+    let group = c.pid()
+    // A wrapper that failed early closed the pipe. Its output and exit code tell why.
+    c.write_all(input) ?? ()
+    c.close_stdin()
+    let began = std.sys.Clock.now()
+    let buf = std.bytes.Bytes.new()
+    let open = true
+    let exit: Option<std.sys.Exit> = .None
+    let drain_until = 0u64
+    let kill_at: Option<u64> = .None
+    let killed = false
+    while true {
+        if open {
+            try {
+                open = c.read_stdout_within(mut buf, TICK)? > 0
+                feed(mut log, buf, false)
+                buf.clear()
+            } catch { e => if e.kind != .TimedOut { open = false } }
+        } else if exit is .None {
+            exit = c.wait_within(TICK) catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        } else {
+            std.sys.Clock.sleep(std.time.nanos(TICK))
+        }
+        let now = std.sys.Clock.now()
+        if exit is .None { exit = c.try_wait() catch { std.sys.IoError { .. } => .Some(.Unknown) } }
+        if exit is .Some(_) && drain_until == 0 { drain_until = now + DRAIN }
+        if kill_at is .None && exit is .None && ((limit > 0 && now - began >= limit) || stop_asked(log.dir, signals)) {
+            let _ = signal_group("TERM", group)
+            kill_at = .Some(now + STOP_GRACE)
+        }
+        match kill_at {
+            // What the game started and left behind, such as a browser, is the player's.
+            .None => if exit is .Some(_) && (!open || now >= drain_until) { break }
+            .Some(at) => {
+                if exit is .Some(_) && (killed || !signal_group("0", group)) { break }
+                if now >= at && !killed { let _ = signal_group("KILL", group); killed = true }
+            }
+        }
+    }
+    feed(mut log, "", true)
+    if log.lost > 0 {
+        let lost = log.lost
+        log.lost = 0
+        note(mut log, "$lost bytes of the log were not saved")
+    }
+    let code = match exit ?? .Unknown {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 128 + number.to_i64()
+        .Unknown => -1
+    }
+    (code, kill_at.is_some())
+}
+
+priv fn stop_asked(dir: str, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Signals } {
+    let term = (std.sys.Signals.try_recv(signals) ?? .None) == .Some(.Term)
+    term || (std.sys.Fs.exists("$dir/stop") ?? false)
+}
+
+/// Signals every process of the group; `0` only asks whether one is left. `Process.kill` cannot
+/// name a group.
+priv fn signal_group(signal: str, group: u32) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command { args: ["-c", "kill -s \"$$1\" -- \"-$$2\"", "sh", signal.clone(), "$group"], stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000, ..std.sys.command("sh") }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0 }
+}
+
+// The log
+
+@derive(Copy)
+priv struct LogFile {
+    gen: u64
+    size: u64
+}
+
+/// The files of a log, oldest first.
+priv fn log_files(dir: str) -> Vec<LogFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<LogFile> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".log") && number(e.name[0..e.name.len() - 4]) is .Some(gen) {
+            let st = std.sys.Fs.stat("$dir/${e.name}") catch { std.sys.IoError { .. } => continue }
+            out.push(LogFile { gen, size: st.len })
+        }
+    }
+    out.sort_by(|a, b| a.gen.cmp(b.gen))
+    out
+}
+
+priv fn read_log(path: str, at: u64, max: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if at < size { let _ = std.sys.Fs.read_at(fd, at, std.num.min(max, size - at), mut into)? }
+}
+
+priv fn lines_of(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), '\n')
+        let cut = if end > at && raw[end - 1] == '\r' { end - 1 } else { end }
+        out.push(std.text.from_utf8_lossy(raw[at..cut]))
+        at = end + 1
+    }
+    out
+}
+
+priv fn note(mut log: Log, text: str) needs { std.sys.Fs } {
+    feed(mut log, "clot: $text\n", true)
+}
+
+/// Takes output as it came and writes whole lines without the token. An unfinished line waits,
+/// so a token split between two reads is still found.
+priv fn feed(mut log: Log, data: [u8], done: bool) needs { std.sys.Fs } {
+    log.pending.push_bytes(data)
+    let text = censor(log.pending, log.secret)
+    let out = std.bytes.Bytes.new()
+    let used = whole_lines(text, log.secret.len(), done, mut out)
+    log.pending.clear()
+    log.pending.push_bytes(text.view_range(used, text.len()))
+    append(mut log, out)
+}
+
+priv fn censor(text: [u8], secret: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while true {
+        let hit = if secret.len() < TOKEN_MIN { text.len() } else { std.bytes.find(text, at, text.len(), secret) }
+        out.push_bytes(text[at..hit])
+        if hit == text.len() { break }
+        out.push_str("<token>")
+        at = hit + secret.len()
+    }
+    out
+}
+
+/// Moves whole lines to `out` and answers how much of `text` they took. A line over `LINE_MAX` is
+/// cut; the last `keep` bytes of an unfinished one stay, because a token may begin there.
+priv fn whole_lines(text: [u8], keep: u64, done: bool, mut out: std.bytes.Bytes) -> u64 {
+    let at = 0u64
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let whole = done || end < text.len()
+        if end - at > (if whole { LINE_MAX } else { LINE_MAX + keep }) {
+            end = std.bytes.utf8_rewind_incomplete(text, at + LINE_MAX)
+            out.push_bytes(text[at..end])
+            at = end
+        } else if whole {
+            out.push_bytes(text[at..end])
+            at = std.num.min(end + 1, text.len())
+        } else { break }
+        out.push_byte('\n')
+    }
+    at
+}
+
+/// A full disk must not stop the game, so what does not fit is counted and dropped.
+priv fn append(mut log: Log, data: [u8]) needs { std.sys.Fs } {
+    if data.is_empty() { return }
+    if log.size > 0 && log.size + data.len() > LOG_MAX {
+        log.gen += 1
+        log.size = 0
+        if log.gen > LOG_FILES { std.sys.Fs.remove("${log.dir}/${log.gen - LOG_FILES}.log") ?? () }
+    }
+    let fd = std.sys.Fs.open("${log.dir}/${log.gen}.log", .Append) catch { std.sys.IoError { .. } => { log.lost += data.len(); return } }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data) catch { std.sys.IoError { .. } => {
+        std.sys.Fs.truncate(fd, log.size) ?? ()
+        log.lost += data.len()
+        return
+    } }
+    log.size += data.len()
+}

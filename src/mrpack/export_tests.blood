@@ -1,0 +1,68 @@
+namespace clot.mrpack
+
+test "an exported pack installs as the same files, without what is private" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.with_prefix("clot-pack")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let file = "${t.path()}/a.mrpack"
+        pack_at(file, "3.1", "0.15.0", [("mods/a.jar", "P1", ""), ("mods/o.jar", "O1", ",'env':{'client':'optional'}")], [("overrides/config/a.txt", "one"), ("overrides/config/deep/b", ""), ("overrides/mods/own.jar", "J1"), ("overrides/kubejs/x.js", "js")])?
+        let id = build(dirs, file, "Mine", V1, job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+        let top = clot.content.root(dirs, id)?
+        let plain = tree(top)?
+        std.sys.Fs.write("${t.path()}/secret", std.bytes.of_str("secret"))?
+        for path in ["saves/w/level.dat", "logs/latest.log", "crash-reports/c.txt", "screenshots/s.png", "servers.dat", "options.txt", "options.txt.clot-backup", ".fabric/remapped/a.jar", ".mixin.out/x", "config/.cache/x", "config/half.tmp", "downloads/x"] {
+            std.sys.Fs.make_dir_all(std.path.parent("$top/$path")?)?
+            std.sys.Fs.write("$top/$path", std.bytes.of_str("private"))?
+        }
+        std.sys.Fs.symlink("${t.path()}/secret", "$top/config/link")?
+        std.sys.Fs.symlink(t.path(), "$top/resourcepacks")?
+
+        let files = pack_files(dirs, id)?
+        std.r#test.assert_msg(files == ["config/a.txt", "config/deep/b", "kubejs/x.js", "mods/a.jar", "mods/o.jar.disabled", "mods/own.jar"], std.text.join(files, " "))
+        let to = "${t.path()}/out.mrpack"
+        let locked = "$top/config/locked"
+        std.sys.Fs.make_dir_all(locked)?
+        // Open, because a closed directory cannot be opened to unlock it.
+        let key = std.sys.Fs.open(locked, .Read)?
+        defer std.sys.Fs.close_quiet(move key)
+        std.sys.set_file_mode(key, 0)?
+        let left = export(dirs, id, files, to, job) { sums => site(sums) }?
+        std.sys.set_file_mode(key, 0o755)?
+        std.r#test.assert_msg(left == ["config/link", "config/locked", "resourcepacks"], std.text.join(left, " "))
+        let out = "${t.path()}/open"
+        clot.store.unzip(to, out, [])?
+        let inside = tree(out)?
+        assert(inside.contains("overrides/mods/own.jar: J1") && !inside.contains("overrides/mods/a.jar") && !inside.contains("overrides/mods/o.jar") && !inside.contains("private") && !inside.contains("secret"))
+        let index = std.sys.Fs.read_text("$out/modrinth.index.json")?
+        for part in ["\"path\":\"mods/o.jar\"", "\"client\":\"optional\"", "\"sha1\":\"${std.enc.hex_str(std.crypto.sha1(std.bytes.of_str("P1")))}\"", "\"sha512\":\"${sum("P1")}\"", "\"fileSize\":2", "\"versionId\":\"1\"", "\"name\":\"Mine\"", "\"fabric-loader\":\"0.15.0\""] {
+            std.r#test.assert_msg(index.contains(part), "$part in $index")
+        }
+
+        http.ClientStubCtrl.on_get("/data/P/versions/P1/x.jar", 200, "P1")
+        http.ClientStubCtrl.on_get("/data/O/versions/O1/x.jar", 200, "O1")
+        let again = build(dirs, to, "", NOBODY, job, { sums => site(sums) }, { at, n, instead => put_in(dirs, at, n, instead) })?
+        std.r#test.assert_msg(tree(clot.content.root(dirs, again)?)? == plain, tree(clot.content.root(dirs, again)?)?)
+
+        // Nothing is written where it may not be, or when the site does not say what it knows.
+        let first = std.sys.Fs.read(to)?
+        for (what, list, target, up, want) in [("a directory", files.clone(), out.clone(), true, "Refused"), ("a private file", ["options.txt"], to.clone(), true, "Refused"), ("a path outside", ["../instance.cfg"], to.clone(), true, "Refused"), ("a link", ["config/link"], to.clone(), true, "Refused"), ("no site", files.clone(), to.clone(), false, "Offline")] {
+            let got = said(try { export(dirs, id, list, target, job, { sums => if up { site(sums) } else { offline(sums) } })?; "" })
+            std.r#test.assert_msg(got == want, "$what: $got")
+        }
+        // Too large is an error with the name, not a file less.
+        {
+            let fd = std.sys.Fs.open("$top/config/huge", .ReadWriteCreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, PACKED_BYTES + 1)?
+        }
+        let huge = try { let _ = export(dirs, id, pack_files(dirs, id)?, to, job) { sums => site(sums) }?; "" } catch { f => f.detail }
+        std.r#test.assert_msg(huge.starts_with("config/huge does not fit"), huge)
+        std.sys.Fs.remove("$top/config/huge")?
+        std.sys.Fs.write("$top/mods/a.jar.disabled", std.bytes.of_str("P2"))?
+        assert(said(try { export(dirs, id, pack_files(dirs, id)?, to, job) { sums => site(sums) }?; "" }) == "Refused")
+        assert(std.sys.Fs.read(to)? == first && std.sys.Fs.exists("$out/modrinth.index.json")?)
+    }
+}

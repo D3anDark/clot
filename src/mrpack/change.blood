@@ -1,0 +1,305 @@
+namespace clot.mrpack
+
+/// Most files Clot looks at in one of `mods`, `resourcepacks` and `shaderpacks`.
+priv const ADDONS: u64 = 10_000
+
+/// What the site says about some files, by their sums.
+priv fn known(sums: Vec<str>, find: Vec<str> -> Result<Vec<clot.modrinth.Found>, clot.Fault>) -> std.SecureMap<str, clot.modrinth.Found> needs { std.sys.Random } fails { clot.Fault } {
+    let out = table<clot.modrinth.Found>()?
+    let ask: Vec<str> = []
+    let seen = table<bool>()?
+    for s in sums {
+        if s.is_empty() || seen.contains_str(s) { continue }
+        seen.insert(s.clone(), true)
+        ask.push(s.clone())
+    }
+    if ask.is_empty() { return out }
+    let all = match find(ask) {
+        .Ok(all) => all
+        .Err(f) => fail f
+    }
+    for f in all { if seen.contains_str(f.note.sha512.lower()) { out.insert(f.note.sha512.lower(), f.clone()) } }
+    out
+}
+
+/// How a file gets into the index, `.None` for one that is only copied.
+priv fn tag_of(w: Want, at: std.SecureMap<str, clot.modrinth.Found>) -> Option<Tag> {
+    let .Some(kind) = kind_of(w.path) else { return .None }
+    if at.get_cloned_str(w.sha512) is .Some(f) && f.note.kind == kind {
+        let n = f.note
+        return .Some(Tag {
+            name: n.name.clone(), side: n.side.clone(), url: n.url.clone(), size: n.size, project: n.project.clone(), version_id: n.version_id.clone(),
+            number: n.number.clone(), channel: n.channel.clone(), loaders: n.loaders.clone(), games: n.games.clone(),
+        })
+    }
+    if w.urls.is_empty() { return .None }
+    .Some(Tag { name: std.path.file_name(w.path) ?? "", side: "both", url: w.urls[0].clone(), size: w.size, project: "", version_id: "", number: "", channel: "release", loaders: [], games: [] })
+}
+
+/// The settings that make an instance a managed pack, for Prism too.
+priv fn pack_lines(p: clot.Pack, site: str) -> Vec<Line> {
+    [
+        Line { key: "ManagedPack", value: "true" }
+        Line { key: "ManagedPackType", value: site.clone() }
+        Line { key: "ManagedPackID", value: line(p.project) }
+        Line { key: "ManagedPackName", value: line(p.name) }
+        Line { key: "ManagedPackVersionID", value: line(p.version_id) }
+        Line { key: "ManagedPackVersionName", value: line(p.version) }
+    ]
+}
+
+/// The value of `ClotMods`: one entry for each of these mods whose material is known.
+pub fn materials(projects: Vec<str>, all: Vec<clot.content.Known>) -> str needs { std.sys.Random } fails { clot.Fault } {
+    let of = table<str>()?
+    for k in all { of.insert(k.project.clone(), k.material.clone()) }
+    let there: Vec<str> = []
+    for p in projects { if of.get_cloned_str(p) is .Some(m) { there.push(m) } }
+    std.text.join(there, ",")
+}
+
+/// The record of a pack that is in place.
+priv fn own_of(p: clot.Pack, files: Vec<Want>, before: Vec<clot.content.Known>, at: std.SecureMap<str, clot.modrinth.Found>) -> clot.content.Own needs { std.sys.Random } fails { clot.Fault } {
+    let known = before.clone()
+    let have = table<bool>()?
+    for k in before { have.insert(k.project.clone(), true) }
+    for f in at.values() {
+        if f.material is .Some(m) && !f.note.project.is_empty() && !have.contains_str(f.note.project) {
+            have.insert(f.note.project.clone(), true)
+            known.push(clot.content.Known { project: f.note.project.clone(), material: clot.modrinth.material_name(m) })
+        }
+    }
+    clot.content.Own { name: p.name.clone(), version: p.version.clone(), project: p.project.clone(), version_id: p.version_id.clone(), files: files.map(|w| clot.content.Placed { path: w.path.clone(), sha512: w.sha512.clone() }), known }
+}
+
+/// `install_pack` with the two parts of other modules that need a site or an index.
+priv fn build(dirs: clot.Dirs, file: str, name: str, from: clot.Pack, job: clot.Job, find: Vec<str> -> Result<Vec<clot.modrinth.Found>, clot.Fault>, install: (str, clot.content.Note, str) -> Result<(), clot.Fault>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    let stage = "${dirs.data}/${stage_name()?}"
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+    make_from(dirs, stage, prepare(file, stage, job)?, name, from, "modrinth", job, find, install)?
+}
+
+/// Where a new instance gets ready, relative to `Dirs.data`. Without an instance.cfg nothing takes it for an instance,
+/// and `clot.content.tidy` removes one that was left.
+pub fn stage_name() -> str needs { std.sys.Random } fails { clot.Fault } {
+    let salt = std.sys.Random.bytes(8) catch { e => fail clot.Fault { kind: .Disk, detail: "no random name: ${e.code}" } }
+    "instances/.clot-${std.enc.hex_str(salt)}"
+}
+
+/// Makes an instance from a checked pack whose overrides lie in `stage/new`. `site` is what Prism calls its origin.
+/// A failure or cancel leaves no instance; the caller removes `stage`.
+pub fn make_from(dirs: clot.Dirs, stage: str, new: Loaded, name: str, from: clot.Pack, site: str, job: clot.Job, find: Vec<str> -> Result<Vec<clot.modrinth.Found>, clot.Fault>, install: (str, clot.content.Note, str) -> Result<(), clot.Fault>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    let x = new.index
+    // Without an answer the files go in all the same, without ids.
+    let at = known(new.files.filter(|w| kind_of(w.path).is_some()).map(|w| w.sha512.clone()), find) catch { f => if f.kind == .Canceled { fail f } else { table<clot.modrinth.Found>()? } }
+    gather(dirs, stage, new.files, false, job)?
+    write_lists(stage, new.lists)?
+
+    let pack = clot.Pack { name: if from.name.is_empty() { x.name.clone() } else { from.name.clone() }, version: if from.version.is_empty() { x.version.clone() } else { from.version.clone() }, project: from.project.clone(), version_id: from.version_id.clone() }
+    let title = if name.trim().is_empty() { short(pack.name) } else { name.clone() }
+    let more: Vec<clot.Part> = if x.loader is .Some(l) { [clot.Part { uid: l.uid(), version: x.loader_version.clone(), auto: false, on: true, patch: "" }] } else { [] }
+    job.check()?
+    let (id, cfg) = clot.store.draft(dirs, title, x.game, .Forest, more)?
+    let home = "${dirs.data}/instances/$id"
+    errdefer { std.sys.Fs.remove_tree(home) ?? () }
+    let top = clot.content.root(dirs, id)?
+    for w in new.files {
+        job.check()?
+        put_new(dirs, id, top, stage, Step { path: w.path.clone(), sha512: w.sha512.clone(), off: w.off, from: "", was: "", tag: tag_of(w, at) }, install)?
+    }
+    put_lists(home, stage)?
+    let own = own_of(pack, new.files, [], at)?
+    clot.content.save_own(dirs, id, own)?
+    let raw = std.bytes.of_str(cfg)
+    let mods = new.files.filter(|w| w.path.starts_with("mods/")).map(|w| if at.get_cloned_str(w.sha512) is .Some(f) { f.note.project } else { "" })
+    for l in pack_lines(pack, site) { raw = clot.ini.with_text(raw, l.key, l.value) }
+    raw = clot.ini.with_text(raw, "ClotMods", materials(mods, own.known)?)
+    job.check()?
+    clot.store.write("$home/instance.cfg", raw)?
+    id
+}
+
+/// A name of a pack as the name of an instance.
+priv fn short(name: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c: u32 in name.chars() {
+        if n == 64 { break }
+        std.text.push_char(mut out, std.text.Char(c))
+        n += 1
+    }
+    if out.trim().is_empty() { "Modpack" } else { out.trim().clone() }
+}
+
+/// What the installed version brought, as well as that can still be found out.
+priv struct Before {
+    /// `Want.urls` tells the project where the site does not answer.
+    files: Vec<Want>
+    index: Option<Index>
+}
+
+priv fn before(home: str, own: clot.content.Own, now: clot.Pack, old_file: str, work: str, job: clot.Job) -> Before needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    // Clot and Prism both keep the index of the version they installed.
+    let index: Option<Index> = try { .Some(index_of(clot.store.read("$home/mrpack/modrinth.index.json", clot.store.TEXT_MAX)?)?) } catch { clot.Fault { .. } => .None }
+    let named: Vec<Want> = if index is .Some(x) { x.files } else { [] }
+    if !own.version_id.is_empty() && own.version_id == now.version_id {
+        let url = table<Vec<str>>()?
+        for w in named { url.insert(w.path.clone(), w.urls.clone()) }
+        let files: Vec<Want> = []
+        for p in own.files {
+            // The file may come from someone else. A path nobody may write is not one Clot has placed.
+            let safe = try { inside(p.path)? == p.path } catch { clot.Fault { .. } => false }
+            if safe && is_sum(p.sha512) { files.push(Want { path: p.path.clone(), sha512: p.sha512.clone(), size: 0, off: false, urls: url.get_cloned_str(p.path) ?? [] }) }
+        }
+        return Before { files, index }
+    }
+    if !old_file.is_empty() {
+        let loaded: Option<Loaded> = try { .Some(prepare(old_file, "$work/was", job)?) } catch { f => { if f.kind == .Canceled { fail f }; .None } }
+        if loaded is .Some(l) { return Before { files: l.files, index: .Some(l.index) } }
+    }
+    Before { files: named, index }
+}
+
+/// Everything in a directory that is no directory itself, below `top`. `.None` when that cannot be told, or is too much.
+priv fn inside_of(top: str, dir: str, max: u64) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [dir.clone()]
+    let seen: u64 = 0
+    while !todo.is_empty() {
+        let at = todo.pop() ?? ""
+        let .Ok(list) = (try std.sys.Fs.list_lossless("$top/$at")) else { return .None }
+        seen += 1 + list.entries.len()
+        if seen > max || !list.invalid.is_empty() { return .None }
+        for e in list.entries { if e.kind == .Dir { todo.push("$at/${e.name}") } else { out.push("$at/${e.name}") } }
+    }
+    .Some(out)
+}
+
+/// What lies at every path the two versions name, above it or below it, and every addon.
+priv fn survey(top: str, paths: Vec<str>, job: clot.Job) -> Vec<There> needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let all = paths.clone()
+    for dir in ["mods", "resourcepacks", "shaderpacks"] {
+        let list = std.sys.Fs.list_lossless("$top/$dir") catch { e => if e.kind == .NotFound || e.kind == .NotDir { continue } else { fail disk(e, "$top/$dir") } }
+        if list.entries.len() > ADDONS { fail refused("$top/$dir has more than $ADDONS files") }
+        for e in list.entries {
+            let (path, _) = switched("$dir/${e.name}")
+            if kind_of(path).is_some() { all.push(path) }
+        }
+    }
+    let dirs = table<bool>()?
+    for path in paths {
+        for up in above(path) {
+            if dirs.contains_str(up) { continue }
+            dirs.insert(up.clone(), true)
+            // A link there is refused by `own_ways`.
+            let kind = try { std.sys.Fs.lstat("$top/$up")?.kind } catch { e => if e.kind == .NotFound || e.kind == .NotDir { continue } else { fail disk(e, "$top/$up") } }
+            if kind == .File { all.push(up.clone()) }
+        }
+    }
+    let seen = table<bool>()?
+    let out: Vec<There> = []
+    let room = ADDONS
+    let i: u64 = 0
+    while i < all.len() {
+        let path = all[i].clone()
+        i += 1
+        if seen.contains_str(path) { continue }
+        seen.insert(path.clone(), true)
+        job.check()?
+        let .Some(at) = spot(top, path)? else { continue }
+        // A directory in the way counts as the files in it, so it is free when all of them leave.
+        let off = at != path
+        let kind = try { std.sys.Fs.lstat("$top/$at")?.kind } catch { e => fail disk(e, "$top/$at") }
+        if kind == .Dir && !off && inside_of(top, at, room) is .Some(inner) {
+            room -= inner.len()
+            for p in inner { all.push(switched(p).0.clone()) }
+            continue
+        }
+        let both = !off && kind_of(path).is_some() && is_there("$top/$path.disabled")?
+        out.push(There { path: path.clone(), off, sha512: if both { "" } else { sum_of("$top/$at") }, project: "" })
+    }
+    out
+}
+
+/// `update_pack` once both versions are on the disk. The caller holds the instance.
+priv fn change(dirs: clot.Dirs, id: str, file: str, old_file: str, now: clot.Pack, to: clot.Pack, notes: Vec<clot.content.Note>, job: clot.Job, find: Vec<str> -> Result<Vec<clot.modrinth.Found>, clot.Fault>, install: (str, clot.content.Note, str) -> Result<(), clot.Fault>) -> clot.PackReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    let report = plan(dirs, id, file, old_file, now, to, notes, job, find)?
+    finish(dirs, id, true, install)?
+    report
+}
+
+/// Gets everything ready and writes the journal. A failure or cancel before that leaves the instance as it was.
+priv fn plan(dirs: clot.Dirs, id: str, file: str, old_file: str, now: clot.Pack, to: clot.Pack, notes: Vec<clot.content.Note>, job: clot.Job, find: Vec<str> -> Result<Vec<clot.modrinth.Found>, clot.Fault>) -> clot.PackReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    let home = clot.store.home(dirs, id)?
+    let top = clot.content.root(dirs, id)?
+    let work = "$home/$WORK"
+    clot.content.own_dir(home)?
+    clot.content.own_dir(work)?
+    drop_tree(work)?
+    errdefer { std.sys.Fs.remove_tree(work) ?? () }
+    let new = prepare(file, work, job)?
+    let own = clot.content.own(dirs, id)?
+    let old = before(home, own, now, old_file, work, job)?
+    let paths = old.files.map(|w| w.path.clone())
+    for w in new.files { paths.push(w.path.clone()) }
+    let disk = survey(top, paths, job)?
+
+    // The project of a file by its sum: from the index of the instance, the address, and best the site.
+    let project = table<str>()?
+    for n in notes { if n.site == .Modrinth && is_sum(n.sha512) { project.insert(n.sha512.clone(), n.project.clone()) } }
+    let sums: Vec<str> = []
+    for w in old.files { if kind_of(w.path).is_some() { sums.push(w.sha512.clone()) } }
+    for w in new.files { if kind_of(w.path).is_some() { sums.push(w.sha512.clone()) } }
+    for d in disk { if kind_of(d.path).is_some() { sums.push(d.sha512.clone()) } }
+    for w in old.files { if !w.urls.is_empty() && !project_in(w.urls[0]).is_empty() { project.insert(w.sha512.clone(), project_in(w.urls[0])) } }
+    for w in new.files { if !w.urls.is_empty() && !project_in(w.urls[0]).is_empty() { project.insert(w.sha512.clone(), project_in(w.urls[0])) } }
+    // Here no answer ends it: a mod the player replaced by hand could not be told from an added one.
+    let at = known(sums, find)?
+    for f in at.values() { project.insert(f.note.sha512.lower(), f.note.project.clone()) }
+
+    let there = disk.map(|d| There { path: d.path.clone(), off: d.off, sha512: d.sha512.clone(), project: whose(project, d.path, d.sha512) })
+    let m = moves(
+        old.files.map(|w| Was { path: w.path.clone(), sha512: w.sha512.clone(), project: whose(project, w.path, w.sha512) }),
+        there,
+        new.files.map(|w| Next { path: w.path.clone(), sha512: w.sha512.clone(), off: w.off, project: whose(project, w.path, w.sha512) }),
+    )?
+    let want = table<Want>()?
+    for w in new.files { want.insert(w.path.clone(), w.clone()) }
+    let gone = table<bool>()?
+    let mods: Vec<str> = []
+    let need: Vec<Want> = []
+    let steps: Vec<Step> = []
+    for s in m.steps {
+        if !s.from.is_empty() { gone.insert(s.from.clone(), true) }
+        let tag: Option<Tag> = .None
+        if want.get_cloned_str(s.path) is .Some(w) {
+            tag = tag_of(w, at)
+            if s.path.starts_with("mods/") { mods.push(whose(project, s.path, s.sha512)) }
+            need.push(w)
+        }
+        steps.push(Step { path: s.path.clone(), sha512: s.sha512.clone(), off: s.off, from: s.from.clone(), was: s.was.clone(), tag })
+    }
+    for d in there { if d.path.starts_with("mods/") && !gone.contains_str(d.path) { mods.push(d.project.clone()) } }
+    own_ways(home, top, steps)?
+    gather(dirs, work, need, true, job)?
+    write_lists(work, new.lists)?
+    settle_disk("$work/new", job)?
+
+    let x = new.index
+    let same = old.index is .Some(o) && o.game == x.game && o.loader == x.loader && o.loader_version == x.loader_version
+    let pack = clot.Pack { name: if to.name.is_empty() { x.name.clone() } else { to.name.clone() }, version: if to.version.is_empty() { x.version.clone() } else { to.version.clone() }, project: to.project.clone(), version_id: to.version_id.clone() }
+    let after = own_of(pack, new.files, own.known, at)?
+    let cfg = pack_lines(pack, "modrinth")
+    cfg.push(Line { key: "ClotMods", value: materials(mods, after.known)? })
+    let j = Journal { steps, own: after, rebase: !same, game: x.game.clone(), loader: if x.loader is .Some(l) { l.uid() } else { "" }, loader_version: x.loader_version.clone(), cfg }
+    // What would fail each time has to fail before the journal, or the instance could never start again.
+    let raw = clot.store.read("$home/instance.cfg", clot.store.TEXT_MAX)?
+    let _ = with_lines(raw, j.cfg)?
+    save_undo(home, work, j, there, old.files, at, own, raw)?
+    // The last moment to cancel.
+    job.check()?
+    clot.store.write("$work/journal.json", std.json.encode(j))?
+    clot.PackReport { added: m.added.clone(), removed: m.removed.clone(), kept: m.kept.clone(), optional: x.optional.clone() }
+}
+
+/// The project of an addon. Other files have none.
+priv fn whose(project: std.SecureMap<str, str>, path: str, sum: str) -> str { if kind_of(path).is_some() { project.get_cloned_str(sum) ?? "" } else { "" } }

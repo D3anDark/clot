@@ -1,0 +1,251 @@
+namespace clot.mrpack
+
+/// Most entries `pack_files` looks at, and the deepest directory.
+priv const EXPORTED: u64 = 50_000
+
+priv const DEPTH: u64 = 32
+
+/// Largest sum of the files that go into the archive. `clot.store.unzip` takes no larger one.
+// ponytail: pkg/zip gives the archive in one piece beside its entries, so 1 GB of memory allows this. Write it
+// entry by entry when larger packs matter.
+priv const PACKED_BYTES: u64 = 480u64 << 20
+
+/// What the game and the launchers write at the top of the game directory for themselves or for this player only.
+priv const PRIVATE: str = " saves screenshots logs crash-reports backups debug downloads server-resource-packs servers.dat servers.dat_old options.txt usercache.json usernamecache.json command_history.txt realms_persistence.json clot-content.json "
+
+/// What an export would hold, relative to the game directory, sorted.
+pub fn pack_files(dirs: clot.Dirs, id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    scan(dirs, id)?.0
+}
+
+/// The files a pack can hold, and what is left out of it although nobody would expect that: links, names no pack
+/// may have, and what cannot be read. A directory stands for all that is in it.
+priv fn scan(dirs: clot.Dirs, id: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    // Halfway through an update the files belong to no version.
+    recover(dirs, id)?
+    let top = clot.content.root(dirs, id)?
+    let out: Vec<str> = []
+    let left: Vec<str> = []
+    let todo: Vec<(str, u64)> = [("", 0)]
+    let seen: u64 = 0
+    while !todo.is_empty() {
+        let (at, depth) = todo.pop() ?? ("", 0)
+        let list = std.sys.Fs.list_lossless("$top/$at") catch {
+            // An instance that never ran, or a directory that went away.
+            e => {
+                if e.kind == .NotFound { continue }
+                if at.is_empty() { fail disk(e, top) }
+                left.push(at[0..at.len() - 1].clone())
+                continue
+            }
+        }
+        for name in list.invalid {
+            seen += 1
+            if seen > EXPORTED { fail refused("$top has more than $EXPORTED files") }
+            left.push("$at${std.text.from_utf8_lossy(name)}")
+        }
+        for e in list.entries {
+            seen += 1
+            if seen > EXPORTED { fail refused("$top has more than $EXPORTED files") }
+            let path = "$at${e.name}"
+            let low = e.name.lower()
+            if at.is_empty() && private(low) { continue }
+            let kind = try { std.sys.Fs.lstat("$top/$path")?.kind } catch {
+                e => {
+                    if e.kind != .NotFound { left.push(path) }
+                    continue
+                }
+            }
+            if kind == .Dir && (low.starts_with(".") || low == "cache" || low == "caches") { continue }
+            if kind == .File && (low.ends_with(".tmp") || low.ends_with(".part")) { continue }
+            // Names a pack may not hold, which also could not be installed again.
+            let safe = try { inside(path)? == path } catch { clot.Fault { .. } => false }
+            if safe && kind == .File { out.push(path) } else if safe && kind == .Dir && depth + 1 < DEPTH { todo.push(("$path/", depth + 1)) } else { left.push(path) }
+        }
+    }
+    out.sort()
+    left.sort()
+    (out, left)
+}
+
+/// Writes a `.mrpack` with `files` from `pack_files`. Those Modrinth knows become links, the rest goes in as
+/// overrides. Returns what the game directory holds and no pack can: links, unusable names, unreadable directories.
+pub fn save_pack(dirs: clot.Dirs, id: str, files: Vec<str>, to: str, job: clot.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    // A bare name has no directory to write the unfinished file into.
+    export(dirs, id, files, if to.contains("/") || to.is_empty() { to.clone() } else { "./$to" }, job) { sums => try clot.modrinth.by_sha512(dirs, sums, job) }?
+}
+
+/// Whether Prism would look a file up. Others are never asked for.
+pub fn linkable(path: str) -> bool {
+    let low = path.lower()
+    let kinds: Vec<str> = ["mods/", "coremods/", "resourcepacks/", "texturepacks/", "shaderpacks/"]
+    kinds.any(|k| low.starts_with(k)) && (low.ends_with(".jar") || low.ends_with(".zip") || low.ends_with(".litemod"))
+}
+
+/// Both sums and the size of a file, read in pieces.
+priv fn both_sums(path: str) -> (str, str, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(1u64 << 20)
+    let one = std.crypto.Sha1.new()
+    let two = std.crypto.Sha512.new()
+    let size: u64 = 0
+    while std.sys.Fs.read_some(fd, mut buf)? > 0 {
+        size += buf.len()
+        one.update(buf)
+        two.update(buf)
+        buf.clear()
+    }
+    (std.enc.hex_str(one.finish()), std.enc.hex_str(two.finish()), size)
+}
+
+/// `save_pack` for a pack that may not carry everything. Of a file that Modrinth does not know, `take` gets the
+/// place and the path in the game directory, and says whether it goes in.
+pub fn save_some(dirs: clot.Dirs, id: str, files: Vec<str>, to: str, job: clot.Job, take: (str, str) -> Result<bool, clot.Fault>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let _ = assemble(dirs, id, files, to, job, { sums => try clot.modrinth.by_sha512(dirs, sums, job) }, take)?
+}
+
+/// What belongs to one player or one computer, and so into no pack.
+pub fn private(path: str) -> bool {
+    let top = path.split("/")[0].lower()
+    // Copies of options.txt, Clot's own included, hold the last server too.
+    top.starts_with("options.txt") || PRIVATE.contains(" $top ")
+}
+
+/// `save_pack` with the question to the site as a parameter.
+priv fn export(dirs: clot.Dirs, id: str, files: Vec<str>, to: str, job: clot.Job, find: Vec<str> -> Result<Vec<clot.modrinth.Found>, clot.Fault>) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    assemble(dirs, id, files, to, job, find, { _, _ => .Ok(true) })?
+}
+
+/// Without an answer there is no export: a pack that carries the jars of others is not what the player asked for.
+priv fn assemble(dirs: clot.Dirs, id: str, files: Vec<str>, to: str, job: clot.Job, find: Vec<str> -> Result<Vec<clot.modrinth.Found>, clot.Fault>, take: (str, str) -> Result<bool, clot.Fault>) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let stat: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.stat(to)?.kind) } catch { e => if e.kind == .NotFound { .None } else { fail disk(e, to) } }
+    if to.is_empty() || stat is .Some(.Dir) { fail refused("$to is a directory") }
+    let top = clot.content.root(dirs, id)?
+    let may = table<bool>()?
+    let (all, left) = scan(dirs, id)?
+    for p in all { may.insert(p.clone(), true) }
+    let chosen = files.clone()
+    chosen.sort()
+    for p in chosen { if !may.contains_str(p) { fail refused("$p is not a file a pack can hold") } }
+    // One file named twice, a mod that is there on and off, and names that differ only in case.
+    no_clash(chosen.map(|p| switched(p).0.clone()))?
+
+    let sums: Vec<(str, str, u64)> = []
+    let ask: Vec<str> = []
+    for p in chosen {
+        job.check()?
+        let (bare, _) = switched(p)
+        if linkable(bare) {
+            let s = both_sums("$top/$p") catch { e => fail disk(e, "$top/$p") }
+            ask.push(s.1.clone())
+            sums.push(s)
+        } else { sums.push(("", "", 0)) }
+    }
+    let found = table<clot.modrinth.Found>()?
+    if !ask.is_empty() {
+        match find(ask) {
+            .Ok(all) => for f in all { found.insert(f.note.sha512.lower(), f.clone()) }
+            .Err(f) => fail f
+        }
+    }
+
+    let game = ""
+    let loaders: Vec<(str, str)> = []
+    for p in clot.store.parts(dirs, id)? {
+        match p.uid {
+            "net.minecraft" => game = p.version.clone()
+            "net.fabricmc.fabric-loader" => loaders.push(("fabric-loader", p.version.clone()))
+            "org.quiltmc.quilt-loader" => loaders.push(("quilt-loader", p.version.clone()))
+            "net.minecraftforge" => loaders.push(("forge", p.version.clone()))
+            "net.neoforged" => loaders.push(("neoforge", p.version.clone()))
+            _ => {}
+        }
+    }
+    let version = if pack_of(dirs, id)? is .Some(p) && !p.version.is_empty() { p.version } else { "1.0.0" }
+    let name = clot.store.instance(dirs, id)?.name
+
+    let archive = zip.Archive.new()
+    let rest: Vec<str> = []
+    let links: std.Set<u64> = std.Set.new()
+    for i in 0..chosen.len() {
+        let known = found.get_cloned_str(sums[i].1) is .Some(f) && f.note.sha512.lower() == sums[i].1 && usable(f.note.url)
+        if known { links.insert(i) } else { rest.push(chosen[i].clone()) }
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("formatVersion", 1)
+        w.field_str("game", "minecraft")
+        w.field_str("name", name)
+        w.field_str("versionId", version)
+        w.field_object("dependencies") { mut d =>
+            d.field_str("minecraft", game)
+            for (key, value) in loaders { d.field_str(key, value) }
+        }
+        w.field_array("files") { mut list =>
+            for i in 0..chosen.len() {
+                if !links.contains(i) { continue }
+                let .Some(f) = found.get_cloned_str(sums[i].1) else { continue }
+                let (bare, off) = switched(chosen[i])
+                list.object { mut one =>
+                    one.field_str("path", bare)
+                    one.field_object("hashes") { mut h =>
+                        h.field_str("sha1", sums[i].0)
+                        h.field_str("sha512", sums[i].1)
+                    }
+                    one.field_object("env") { mut e =>
+                        e.field_str("client", if off { "optional" } else { "required" })
+                        e.field_str("server", if f.note.side == "client" { "unsupported" } else if off { "optional" } else { "required" })
+                    }
+                    one.field_array("downloads") { mut d => d.str(f.note.url) }
+                    one.field_u64("fileSize", sums[i].2)
+                }
+            }
+        }
+    }
+    let index = w.finish()
+    if index.len() > clot.store.TEXT_MAX { fail refused("the list of the pack is too long") }
+    // What Clot would refuse to install is not worth handing out.
+    let _ = index_of(std.bytes.of_str(index))?
+    put(mut archive, "modrinth.index.json", std.bytes.of_str(index), true)?
+
+    let total: u64 = 0
+    for p in rest {
+        job.check()?
+        match take("$top/$p", p) {
+            .Ok(yes) => if !yes { continue }
+            .Err(f) => fail f
+        }
+        // Asked before reading, which is not free.
+        total += try { std.sys.Fs.lstat("$top/$p")?.len } catch { e => fail disk(e, "$top/$p") }
+        if total > PACKED_BYTES { fail refused("$p does not fit: the files Modrinth does not know may have $PACKED_BYTES bytes together") }
+        let raw = clot.store.read("$top/$p", PACKED_BYTES)?
+        let low = switched(p).0.lower()
+        put(mut archive, "overrides/$p", move raw, !low.ends_with(".jar") && !low.ends_with(".zip"))?
+    }
+    let raw = archive.to_bytes()
+    if raw.len() > PACKED_BYTES { fail refused("the pack is larger than $PACKED_BYTES bytes") }
+    job.check()?
+    clot.store.write(to, raw)?
+    left
+}
+
+priv fn usable(url: str) -> bool { try { !address("", url)?.is_empty() } catch { clot.Fault { .. } => false } }
+
+/// `zip.Archive.put` would hold a file twice, and three times while its packed form grows.
+priv fn put(mut archive: zip.Archive, path: str, move raw: Vec<u8>, pack: bool) fails { clot.Fault } {
+    let size = raw.len()
+    let crc32 = std.hash.crc32(raw)
+    let method: zip.Method = .Stored
+    if pack {
+        // Room for the few bytes a file that does not shrink gains.
+        let out: Vec<u8> = Vec.with_capacity<u8>(size + size / 1000 + 1024)
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let _ = std.compress.deflate.deflate_with_scratch_into(raw, mut scratch, mut out)
+        if out.len() < size {
+            raw = out
+            method = .Deflated
+        }
+    }
+    archive.put_entry(zip.Entry { path: path.clone(), method, crc32, uncompressed_size: size, raw_compressed: raw }) catch { _ => fail refused("$path does not fit into an archive") }
+}

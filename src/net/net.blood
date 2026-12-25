@@ -1,0 +1,386 @@
+namespace clot.net
+
+/// The only servers the launcher talks to. A redirect may not leave this list either.
+priv const HOSTS: [str; 32] = [
+    "meta.prismlauncher.org",
+    "piston-meta.mojang.com",
+    "piston-data.mojang.com",
+    "launcher.mojang.com",
+    "libraries.minecraft.net",
+    "resources.download.minecraft.net",
+    "files.prismlauncher.org",
+    "maven.fabricmc.net",
+    "maven.quiltmc.org",
+    "maven.minecraftforge.net",
+    "maven.neoforged.net",
+    "repo1.maven.org",
+    "build.lwjgl.org",
+    "api.modrinth.com",
+    "cdn.modrinth.com",
+    // Files of modpacks, and where GitHub sends the client for them.
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "gitlab.com",
+    "api.curseforge.com",
+    "edge.forgecdn.net",
+    "mediafilez.forgecdn.net",
+    "media.forgecdn.net",
+    // The packs of FTB, ATLauncher and Technic.
+    "api.feed-the-beast.com",
+    "cdn.feed-the-beast.com",
+    "files.feed-the-beast.com",
+    "download.nodecdn.net",
+    "api.technicpack.net",
+    "cdn.technicpack.net",
+    "solder.technicpack.net",
+    "mirror-mods.technicpack.net",
+]
+priv const REDIRECTS: u64 = 5
+priv const RETRIES: u64 = 3
+/// The longest pause a server may ask for with Retry-After.
+priv const MAX_PAUSE_MS: u64 = 20_000
+priv const CHUNK: u64 = 262_144
+/// Files over this size share the small pool, so a few of them do not hold 32 connections.
+priv const LARGE: u64 = 1u64 << 20
+priv const MAX_FILE: u64 = 2u64 << 30
+/// Most bytes of one `fetch`, by what the files really take. Many sites do not tell the sizes.
+priv const MAX_ALL: u64 = 16u64 << 30
+
+/// Why one attempt failed, and whether another one may help.
+priv struct Miss {
+    fault: clot.Fault
+    again: bool
+    pause_ms: u64 = 0
+}
+
+priv fn miss(kind: clot.FaultKind, detail: str, again: bool) -> Miss {
+    Miss { fault: clot.Fault { kind, detail: detail.clone() }, again }
+}
+
+priv fn disk(path: str) -> Miss { miss(.Disk, path, false) }
+
+/// One small answer in memory, at most `max` bytes, with 3 retries. For everything whose checksum
+/// is not known up front.
+pub fn get(url: str, max: u64, job: clot.Job) -> Vec<u8> needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    retry<Vec<u8>>(job) { try { Result.Ok(ask(Ask { url: url.clone(), max }, job)?) } catch { m => Result.Err(m) } }?
+}
+
+/// `get` from a server the maker of a pack chose, so from any with a public name.
+pub fn get_any(url: str, max: u64, job: clot.Job) -> Vec<u8> needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    retry<Vec<u8>>(job) { try { Result.Ok(ask(Ask { url: url.clone(), any: true, max }, job)?) } catch { m => Result.Err(m) } }?
+}
+
+/// `get` with the player's key for the API of CurseForge.
+pub fn get_as(url: str, key: str, max: u64, job: clot.Job) -> Vec<u8> needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    retry<Vec<u8>>(job) { try { Result.Ok(ask(Ask { url: url.clone(), key: key.clone(), max }, job)?) } catch { m => Result.Err(m) } }?
+}
+
+/// Sends `body` as JSON and reads the answer like `get`. Only for questions that may be asked twice.
+pub fn post(url: str, body: str, max: u64, job: clot.Job) -> Vec<u8> needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    post_as(url, body, "", max, job)?
+}
+
+/// `post` with the player's key for the API of CurseForge.
+pub fn post_as(url: str, body: str, key: str, max: u64, job: clot.Job) -> Vec<u8> needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    retry<Vec<u8>>(job) { try { Result.Ok(ask(Ask { url: url.clone(), body: .Some(body.clone()), key: key.clone(), max }, job)?) } catch { m => Result.Err(m) } }?
+}
+
+/// One question to the server for pack codes, whose address is a setting and not on the list. Asked once, because
+/// a second POST would make a second code. Follows no redirect and hands over every status.
+pub fn call(q: Ask, job: clot.Job) -> Answer needs { Web } fails { clot.Fault } {
+    let _ = origin(q.url)?
+    job.check()?
+    try { Web.ask(q, job)? } catch { m => fail m.fault }
+}
+
+/// The scheme, host and port of an address. HTTPS, or HTTP to this computer for tests.
+pub fn origin(url: str) -> str fails { clot.Fault } {
+    let secure = url.starts_with("https://")
+    let bare = url.replace("https://", "").replace("http://", "").split("/")[0].clone()
+    let at = bare.split(":")
+    let host = at[0]
+    let named = !host.is_empty()
+    for b in std.bytes.of_str(host.lower()) { if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '.' && b != '-' { named = false } }
+    let number = if at.len() == 2 { std.num.parse_u64(at[1]) ?? 0 } else { 0 }
+    let port = at.len() == 1 || (at.len() == 2 && number > 0 && number < 65536 && !at[1].starts_with("+"))
+    let found = "${if secure { "https" } else { "http" }}://$bare"
+    if !named || !port || (!secure && host != "127.0.0.1") || !url.starts_with(found) { fail clot.Fault { kind: .Refused, detail: "address not allowed: $url" } }
+    found
+}
+
+/// A small file that no checksum is known for, kept in memory only. Shares its connections with `fetch`, so many
+/// pictures do not start many programs.
+pub fn bytes(url: str, max: u64, job: clot.Job) -> Vec<u8> needs { http.Client } fails { clot.Fault } {
+    try {
+        let body = open(url, false, 30_000, job)?
+        defer http.Client.close_body_quiet(move body)
+        let out = std.bytes.Bytes.new()
+        loop {
+            let c = chunk(mut body, url, job)?
+            if c.data.len() > max - out.len() { fail miss(.Refused, "over $max bytes: $url", false) }
+            out.push_bytes(c.data)
+            if c.done { return out.into_vec() }
+        }
+    } catch { m => fail m.fault }
+}
+
+/// Makes every file present under `Dirs.data` and verified. Files already right cost no request.
+/// Up to 32 at a time for small files, 6 for files over 1 MB. Reports progress as `step`.
+pub fn fetch(dirs: clot.Dirs, items: Vec<clot.Download>, step: clot.Step, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    let _ = fetch_upto(dirs, items, MAX_ALL, step, job)?
+}
+
+/// `fetch` of at most `most` bytes, which returns how many the files have. Those under way when the limit is met
+/// still end, six of unknown size at most. The fault is `.Disk`, which no caller takes for one bad file.
+pub fn fetch_upto(dirs: clot.Dirs, items: Vec<clot.Download>, most: u64, step: clot.Step, job: clot.Job) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    let todo = plan(items)?
+    let total = todo.len()
+    let small: Vec<clot.Download> = []
+    let large: Vec<clot.Download> = []
+    for d in move todo {
+        if d.size == 0 || d.size > LARGE { large.push(d) } else { small.push(d) }
+    }
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let held: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    job.report(step, 0, total)
+    pool(dirs, large, 6, step, done, total, held, most, job)?
+    pool(dirs, small, 32, step, done, total, held, most, job)?
+    held.load(.Acquire)
+}
+
+/// The files to have, each path once and checked.
+priv fn plan(items: Vec<clot.Download>) -> Vec<clot.Download> fails { clot.Fault } {
+    let sorted: Vec<clot.Download> = []
+    for d in items { sorted.push(clot.Download { path: clot.store.safe_path(d.path)?, url: d.url.clone(), sum: lower(d.sum), size: d.size, any: d.any }) }
+    sorted.sort_by { (a: clot.Download, b: clot.Download) -> std.Ordering => a.path.cmp(b.path) }
+    let out: Vec<clot.Download> = []
+    for d in move sorted {
+        if !out.is_empty() && out[out.len() - 1].path == d.path {
+            if out[out.len() - 1].sum != d.sum { fail clot.Fault { kind: .BadData, detail: d.path.clone() } }
+            continue
+        }
+        out.push(d)
+    }
+    out
+}
+
+/// Hex digits are written in either case, and sums are compared as text.
+priv fn lower(s: clot.Sum) -> clot.Sum {
+    match s {
+        .Sha1(hex) => .Sha1(hex.lower())
+        .Sha256(hex) => .Sha256(hex.lower())
+        .Sha512(hex) => .Sha512(hex.lower())
+        .Md5(hex) => .Md5(hex.lower())
+        .None => .None
+    }
+}
+
+priv fn pool(dirs: clot.Dirs, items: Vec<clot.Download>, width: u64, step: clot.Step, done: std.sync.Atomic<u64>, total: u64, held: std.sync.Atomic<u64>, most: u64, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.tasks.Tasks } fails { clot.Fault } {
+    let got = std.tasks.all_n<(), clot.Fault>(items.len(), width) { i =>
+        try {
+            ensure(dirs, items[i], job)?
+            let size = std.sys.Fs.stat(std.path.join(dirs.data, items[i].path)) catch { _ => fail clot.Fault { kind: .Disk, detail: items[i].path.clone() } }
+            if held.fetch_add(size.len, .AcqRel) + size.len > most { fail clot.Fault { kind: .Disk, detail: "the files take more than $most bytes" } }
+            job.report(step, done.fetch_add(1, .AcqRel) + 1, total)
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+    }
+    // The first failure of many workers may be a side effect of the player's cancel.
+    job.check()?
+    if got is .Err(e) { fail e }
+}
+
+priv fn ensure(dirs: clot.Dirs, d: clot.Download, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } fails { clot.Fault } {
+    job.check()?
+    let target = std.path.join(dirs.data, d.path)
+    // Reused, it has to outlive a `clot.content.tidy` before it is placed. Without the file `matches` says no.
+    if d.path.starts_with("files/") { clot.content.renew(target, false) ?? () }
+    if clot.store.matches(target, d.sum, d.size) { return }
+    sweep(target)
+    retry<()>(job) { try { Result.Ok(save_once(target, d, job)?) } catch { m => Result.Err(m) } }?
+}
+
+/// Removes what a killed launcher left of this one file. Whoever still writes a part holds its lock.
+priv fn sweep(target: str) needs { std.sys.Fs } {
+    let dir = std.path.parent(target) ?? "."
+    let start = "${std.path.file_name(target) ?? ""}."
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.len() != start.len() + 21 || !e.name.starts_with(start) || !e.name.ends_with(".part") || !std.enc.is_lower_hex(e.name[start.len()..start.len() + 16]) { continue }
+        let fd = std.sys.Fs.open("$dir/${e.name}", .ReadNonBlock) catch { std.sys.IoError { .. } => continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { std.sys.IoError { .. } => continue }
+        std.sys.Fs.remove("$dir/${e.name}") ?? ()
+    }
+}
+
+/// Runs `f` until it works, at most 1 + RETRIES times.
+priv fn retry<T>(job: clot.Job, f: () -> Result<T, Miss>) -> T needs { std.sys.Clock } fails { clot.Fault } {
+    let tries = 0u64
+    loop {
+        match f() {
+            .Ok(v) => return v
+            .Err(m) => {
+                if !m.again || tries == RETRIES { fail m.fault }
+                pause(if m.pause_ms > 0 { m.pause_ms } else { 500u64 << tries }, job)?
+                tries += 1
+            }
+        }
+    }
+}
+
+/// Waits in short slices, so a cancel ends it.
+priv fn pause(ms: u64, job: clot.Job) needs { std.sys.Clock } fails { clot.Fault } {
+    let left = ms
+    while left > 0 {
+        alive(job)?
+        let slice = std.num.min<u64>(left, 100)
+        std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+        left -= slice
+    }
+    alive(job)?
+}
+
+/// Fails once the player canceled or a sibling download already failed.
+priv fn alive(job: clot.Job) fails { clot.Fault } {
+    job.check()?
+    if std.tasks.scope_cancelled() { fail clot.Fault { kind: .Canceled, detail: "" } }
+}
+
+/// Downloads beside the target and renames only a checked file. The temporary file never outlives a failure.
+priv fn save_once(target: str, d: clot.Download, job: clot.Job) needs { std.sys.Fs, std.sys.Random, http.Client } fails { Miss } {
+    let body = open(d.url, d.any, 1_800_000, job)?
+    defer http.Client.close_body_quiet(move body)
+    let dir = std.path.parent(target) catch { _ => fail disk(target) }
+    let salt = std.sys.Random.bytes(8) catch { _ => fail disk(target) }
+    let part = "$target.${std.enc.hex_str(salt)}.part"
+    let fd = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.open(part, .CreateNew)?
+    } catch { _ => fail disk(part) }
+    errdefer { std.sys.Fs.remove(part) ?? () }
+    // Not every file system has locks. `sweep` cannot take one there either.
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? ()
+    receive(mut body, fd, d, job) catch { m => { std.sys.Fs.close_quiet(move fd); fail m } }
+    std.sys.Fs.close(move fd) catch { _ => fail disk(part) }
+    // Another launcher may have swept the part away before it was locked.
+    std.sys.Fs.rename(part, target) catch { e => fail Miss { again: e.kind == .NotFound, ..disk(target) } }
+}
+
+priv fn receive(mut body: http.BodyHandle, fd: std.os.Fd, d: clot.Download, job: clot.Job) needs { std.sys.Fs, http.Client } fails { Miss } {
+    let sha1 = std.crypto.Sha1.new()
+    let sha256 = std.crypto.Sha256.new()
+    let sha512 = std.crypto.Sha512.new()
+    let md5 = clot.store.Md5.new()
+    let most = if d.size > 0 { d.size } else { MAX_FILE }
+    let len = 0u64
+    while true {
+        let c = chunk(mut body, d.url, job)?
+        len += c.data.len()
+        if len > most {
+            if d.size == 0 { fail miss(.Refused, "over $MAX_FILE bytes: ${d.url}", false) }
+            fail miss(.BadData, "wrong size: ${d.url}", true)
+        }
+        match d.sum {
+            .Sha1(_) => sha1.update(c.data)
+            .Sha256(_) => sha256.update(c.data)
+            .Sha512(_) => sha512.update(c.data)
+            .Md5(_) => md5.update(c.data)
+            .None => ()
+        }
+        std.sys.Fs.write_all(fd, c.data) catch { _ => fail disk(d.path) }
+        if c.done { break }
+    }
+    if d.size > 0 && len != d.size { fail miss(.BadData, "wrong size: ${d.url}", true) }
+    let right = match d.sum {
+        .Sha1(want) => std.enc.hex_str(sha1.finish()) == want
+        .Sha256(want) => std.enc.hex_str(sha256.finish()) == want
+        .Sha512(want) => std.enc.hex_str(sha512.finish()) == want
+        .Md5(want) => md5.finish() == want
+        .None => true
+    }
+    if !right { fail miss(.BadData, "wrong checksum: ${d.url}", true) }
+}
+
+priv fn chunk(mut body: http.BodyHandle, url: str, job: clot.Job) -> http.ClientBodyChunk needs { http.Client } fails { Miss } {
+    alive(job) catch { f => fail Miss { fault: f, again: false } }
+    http.Client.read_body(mut body, CHUNK) catch { e => fail refused(e, url) }
+}
+
+/// Follows redirects by hand, because every hop must stay on HTTPS and on the list.
+priv fn open(start: str, any: bool, total_ms: u64, job: clot.Job) -> http.BodyHandle needs { http.Client } fails { Miss } {
+    let url = start.clone()
+    for _ in 0..REDIRECTS + 1 {
+        alive(job) catch { f => fail Miss { fault: f, again: false } }
+        let at = if any { public(url)? } else { allowed(url)? }
+        let named = http.ClientRequest.get(url).with_header("User-Agent", "clot/0.1") catch { _ => fail miss(.Refused, url, false) }
+        let req = named
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, idle_ms: 20_000, total_ms })
+            .with_max_response_bytes(MAX_FILE)
+        let opened = http.Client.open(req) catch { e => fail refused(e, url) }
+        let status = opened.status
+        if status == 200 {
+            let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+            return body
+        }
+        let location = opened.header("Location")
+        let pause_ms = std.num.min<u64>(opened.retry_after_secs() ?? 0, MAX_PAUSE_MS / 1000) * 1000
+        opened.close_quiet()
+        match status {
+            301 | 302 | 303 | 307 | 308 => { url = next_hop(at, location, url)? }
+            s => fail turned_down(s, url, pause_ms)
+        }
+    }
+    fail miss(.Refused, "too many redirects: $start", false)
+}
+
+priv fn next_hop(at: http.Url, location: Option<str>, url: str) -> str fails { Miss } {
+    let .Some(to) = location else { fail miss(.Refused, "redirect to nowhere: $url", false) }
+    let next = http.resolve_location(at, to) catch { _ => fail miss(.Refused, "bad redirect: $url", false) }
+    http.url_text(next)
+}
+
+priv fn turned_down(status: u16, url: str, pause_ms: u64) -> Miss {
+    match status {
+        404 | 410 => miss(.Missing, url, false)
+        s if s == 408 || s == 429 || s >= 500 => Miss { pause_ms, ..miss(.Offline, "status $s: $url", true) }
+        s => miss(.Refused, "status $s: $url", false)
+    }
+}
+
+priv fn allowed(url: str) -> http.Url fails { Miss } {
+    let u = http.parse_url(url) catch { _ => fail miss(.Refused, "bad address: $url", false) }
+    let known = false
+    for h in HOSTS { if h == u.host { known = true } }
+    if !(u.scheme is .Https) || u.port != 443 || !known { fail miss(.Refused, "address not allowed: $url", false) }
+    u
+}
+
+/// A broken connection is `.Offline` and worth another try; a wrong certificate is neither.
+priv fn refused(e: http.ClientError, url: str) -> Miss {
+    let why = "${e.describe()}: $url"
+    match e {
+        .Request { kind, .. } => match kind {
+            .Tls { kind: .BadCert | .UnknownCa | .HostnameMismatch | .Expired, .. } => miss(.BadData, why, false)
+            .Connect { .. } | .Dns { .. } | .Tls { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. } => miss(.Offline, why, true)
+            .Cancelled => miss(.Canceled, "", false)
+            _ => miss(.Refused, why, false)
+        }
+        .Response { .. } => miss(.BadData, why, true)
+    }
+}
+
+/// HTTPS to a name that can belong to a server on the internet, so a pack cannot make the launcher ask something at
+/// the player's home. A public name that points there is not found out.
+priv fn public(url: str) -> http.Url fails { Miss } {
+    let u = http.parse_url(url) catch { _ => fail miss(.Refused, "bad address: $url", false) }
+    let host = u.host.lower()
+    while host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    let parts = host.split(".")
+    let last = parts[parts.len() - 1]
+    let named = parts.len() > 1 && !last.is_empty() && std.text.is_ascii_alpha(last.byte(0)) && !host.contains(":")
+    for own in ["local", "localhost", "internal", "lan", "home", "arpa", "localdomain"] { if last == own { named = false } }
+    if !(u.scheme is .Https) || u.port != 443 || !named { fail miss(.Refused, "address not allowed: $url", false) }
+    u
+}

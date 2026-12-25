@@ -1,0 +1,7 @@
+#!/bin/sh
+# Clot looks for its files beside $APPIMAGE, but they are inside the mounted package.
+here="$(dirname "$(readlink -f "$0")")"
+# $APPIMAGE alone may belong to the program that started Clot, such as a terminal.
+[ -z "${APPIMAGE:-}" ] || export CLOT_APPIMAGE="$APPIMAGE"
+export CLOT_SHARE="$here/usr/share/clot"
+exec "$here/usr/bin/clot" "$@"

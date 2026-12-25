@@ -1,0 +1,501 @@
+namespace clot.screens
+
+// Instances brought from Prism, and the game options the instances share.
+
+/// What to save. `source` is the instance the shared values come from, "" when they stay.
+@derive(Eq) struct Wish { what: clot.Sharing, source: str }
+
+struct Bring {
+    homes: Vec<str> = []
+    homes_state: Ready = .Loading
+    /// The folder of Prism whose instances show, "" while there is a choice.
+    home: str = ""
+    shelf: Vec<clot.Instance> = []
+    shelf_state: Ready = .Loading
+    picked: Vec<str> = []
+    /// How many instances the last import copies.
+    count: u64 = 0
+    /// Why the folders, the list or the import failed.
+    fault: Option<clot.Fault> = .None
+
+    /// What the disk has.
+    saved: Option<clot.Sharing> = .None
+    /// What it should have. Changes made while one is being saved gather here.
+    wish: Option<Wish> = .None
+    sent: Option<Wish> = .None
+    /// What was not saved.
+    lost: Option<Wish> = .None
+    why: Option<clot.Fault> = .None
+    /// One question at a time is under way, because a read and a save get the same answer.
+    asked: bool = false
+    /// The player turned sharing on and has yet to choose the source.
+    choosing: bool = false
+}
+
+enum BringMsg {
+    /// Opens a folder of Prism, or the choice of one with "".
+    Home(str)
+    /// Asks again for what could not be read.
+    Reread
+    Pick(str)
+    PickAll
+    Send
+    Share
+    From(str)
+    Topic(clot.Topic)
+    Apart(str)
+    SaveAgain
+}
+
+// Import.
+
+/// The Import screen opens. What it knew stays on it until the answer, and why an import failed
+/// stays until the next one.
+fn State.bring_enter(mut s: State) {
+    if s.bring.homes_state == .Failed { s.bring.homes_state = .Loading }
+    s.effects.push(.Send(.Homes))
+}
+
+fn State.importing(s: State) -> bool { s.slow.contains(.Import) || s.want_slow.any(|c| c is .Import { .. }) }
+
+fn State.bring_homes(mut s: State, move list: Vec<str>) {
+    if s.bring.homes_state != .Ready { s.bring.fault = .None }
+    s.bring.homes_state = .Ready
+    s.bring.homes = list
+    let home = s.bring.home.clone()
+    if s.bring.homes.contains(home) {
+        // Prism may have other instances by now. The old list stays until they come.
+        if s.bring.shelf_state != .Loading { s.ask_shelf() }
+        return
+    }
+    s.open_home(if s.bring.homes.len() == 1 { s.bring.homes[0].clone() } else { "" })
+}
+
+priv fn State.open_home(mut s: State, move home: str) {
+    if s.screen == .Import { s.page = 0.0 }
+    s.bring.home = home
+    s.bring.shelf = []
+    s.bring.shelf_state = .Loading
+    s.bring.picked = []
+    s.bring.fault = .None
+    s.ask_shelf()
+}
+
+priv fn State.ask_shelf(mut s: State) {
+    if s.bring.home.is_empty() { return }
+    if s.bring.shelf_state == .Failed || s.bring.shelf.is_empty() { s.bring.shelf_state = .Loading }
+    s.effects.push(.Send(.Shelf(s.bring.home.clone())))
+}
+
+fn State.bring_shelf(mut s: State, home: str, move list: Vec<clot.Instance>) {
+    // Another folder was opened since.
+    if home != s.bring.home { return }
+    if s.bring.shelf_state != .Ready { s.bring.fault = .None }
+    s.bring.shelf_state = .Ready
+    s.bring.picked = [i.id.clone() for i in list if s.bring.picked.contains(i.id)]
+    s.bring.shelf = list
+}
+
+fn State.bring_done(mut s: State, move ids: Vec<str>) {
+    s.bring.picked = []
+    s.bring.fault = .None
+    if ids.is_empty() || s.holds_instance() { return }
+    // An open log, form or settings page stays, as when an instance was created.
+    s.selected = ids[0].clone()
+    if s.screen == .Import { s.go(.Home) }
+}
+
+// Sharing.
+
+/// The common settings open.
+fn State.sharing_enter(mut s: State) {
+    if s.bring.wish is .None && s.bring.lost is .None { s.bring.choosing = false }
+    if s.bring.asked { return }
+    s.bring.asked = true
+    s.effects.push(.Send(.Sharing))
+}
+
+/// What the levers show: the disk, or what is being saved. On stays off until the source has answered.
+fn State.sharing(s: State) -> Option<clot.Sharing> {
+    let .Some(saved) = s.bring.saved else { return .None }
+    if s.bring.choosing { return .Some(clot.Sharing { on: false, topics: saved.topics.clone(), apart: saved.apart.clone() }) }
+    if s.bring.wish is .Some(w) { return .Some(w.what.clone()) }
+    .Some(saved.clone())
+}
+
+priv fn State.wish(mut s: State, move what: clot.Sharing, move source: str) {
+    // Until the first save has answered, its source is still needed.
+    let from = if source.is_empty() && s.bring.wish is .Some(w) { w.source.clone() } else { source }
+    s.bring.wish = .Some(Wish { what, source: from })
+    s.bring.lost = .None
+    s.bring.why = .None
+    s.save_sharing()
+}
+
+priv fn State.save_sharing(mut s: State) {
+    if s.bring.asked { return }
+    let .Some(w) = s.bring.wish else { return }
+    let now = w.clone()
+    s.bring.asked = true
+    s.effects.push(.Send(.Share { sharing: now.what.clone(), source: now.source.clone() }))
+    s.bring.sent = .Some(now)
+}
+
+fn State.bring_sharing(mut s: State, move what: clot.Sharing) {
+    s.bring.asked = false
+    let sent = std.mem.replace(mut s.bring.sent, .None)
+    if sent is .Some(old) && s.bring.wish is .Some(now) {
+        // Compared with what was sent, so a disk that keeps it in another order ends this too.
+        if now == old { s.bring.wish = .None } else if now.source == old.source { s.bring.wish = .Some(Wish { what: now.what.clone(), source: "" }) }
+    }
+    if s.bring.lost is .None { s.bring.why = .None }
+    if what.on && s.bring.wish is .None { s.bring.choosing = false }
+    s.bring.saved = .Some(what)
+    s.save_sharing()
+}
+
+/// A command of these pages failed or never left.
+fn State.bring_undone(mut s: State, cmd: clot.Cmd) {
+    if cmd is .Homes {
+        s.bring.homes_state = .Failed
+        s.bring.fault = .None
+    }
+    if cmd is .Shelf(home) && home == s.bring.home {
+        s.bring.shelf_state = .Failed
+        s.bring.fault = .None
+    }
+    if cmd is .Sharing {
+        s.bring.asked = false
+        s.save_sharing()
+    }
+    if cmd is .Share { .. } {
+        s.bring.asked = false
+        s.bring.sent = .None
+        s.bring.lost = std.mem.replace(mut s.bring.wish, .None)
+        s.bring.why = .None
+        // It is still on for the disk, so there is no source to choose.
+        if s.bring.saved is .Some(d) && d.on { s.bring.choosing = false }
+    }
+}
+
+/// Whether the place that says why sharing was not saved is out of sight.
+priv fn State.sharing_hidden(s: State) -> bool { s.screen != .Settings || s.page > FLAG_H || !s.opt.search.trim().is_empty() }
+
+/// Keeps why a command failed for the page that sent it. False when it is not one of these pages'.
+fn State.bring_failed(mut s: State, cmd: clot.Cmd, f: clot.Fault) -> bool {
+    if cmd is .Homes { s.bring.fault = .Some(f.clone()) } else if cmd is .Shelf(home) {
+        if home == s.bring.home { s.bring.fault = .Some(f.clone()) }
+    } else if cmd is .Sharing { s.bring.why = .Some(f.clone()) } else if cmd is .Share { .. } {
+        s.bring.why = .Some(f.clone())
+        // The source was picked far down the list, and the reason stands above it.
+        if s.screen == .Settings && s.bring.choosing { s.page = 0.0 }
+        if s.sharing_hidden() { s.trouble = .Some(.Told(word(s.lang, .SharingAway))) }
+    } else if cmd is .Import { .. } && f.kind != .Canceled {
+        s.bring.fault = .Some(f.clone())
+        if s.screen != .Import { s.trouble = .Some(.Told(word(s.lang, .ImportAway))) }
+    } else { return false }
+    true
+}
+
+fn State.import_why(s: State, f: clot.Fault) -> str {
+    import_fault(s.lang, f.kind, if s.bring.shelf.find_index(|i| i.id == f.detail) is .Some(at) { s.bring.shelf[at].name } else { f.detail })
+}
+
+/// Whether an answer these pages show is still under way.
+fn State.bring_waits(s: State) -> bool {
+    s.bring.asked || (s.screen == .Import && (s.bring.homes_state == .Loading || (!s.bring.home.is_empty() && s.bring.shelf_state == .Loading)))
+}
+
+fn State.bring_act(mut s: State, move m: BringMsg) {
+    match m {
+        .Home(home) => { if !s.importing() { s.open_home(home) } }
+        .Reread => {
+            if s.screen == .Settings { s.sharing_enter() } else if s.bring.homes_state == .Failed || s.bring.home.is_empty() {
+                s.bring.homes_state = .Loading
+                s.effects.push(.Send(.Homes))
+            } else { s.ask_shelf() }
+        }
+        .Pick(id) => {
+            if s.importing() { return }
+            if s.bring.picked.contains(id) { s.bring.picked.retain(|x| x != id) } else { s.bring.picked.push(id) }
+        }
+        .PickAll => {
+            if s.importing() { return }
+            s.bring.picked = if s.bring.picked.len() == s.bring.shelf.len() { [] } else { [i.id.clone() for i in s.bring.shelf] }
+        }
+        .Send => {
+            let ids = [i.id.clone() for i in s.bring.shelf if s.bring.picked.contains(i.id)]
+            if ids.is_empty() || s.busy_problem() is .Some(_) { return }
+            s.calm()
+            s.bring.fault = .None
+            s.bring.count = ids.len()
+            s.want_slow.push(.Import { home: s.bring.home.clone(), ids })
+        }
+        .Share => {
+            let .Some(now) = s.sharing() else { return }
+            if s.bring.choosing || (!now.on && !s.instances.is_empty()) {
+                if s.enabling() { return }
+                s.bring.choosing = !s.bring.choosing
+                s.bring.lost = .None
+                s.bring.why = .None
+                return
+            }
+            now.on = !now.on
+            s.wish(now, "")
+        }
+        .From(id) => {
+            if !s.bring.choosing || s.enabling() { return }
+            let .Some(now) = s.sharing() else { return }
+            // Topics changed just before sharing went off are part of the choice too.
+            if s.bring.wish is .Some(w) { now = w.what.clone() }
+            now.on = true
+            s.wish(now, id)
+        }
+        .Topic(t) => {
+            let .Some(now) = s.sharing() else { return }
+            if now.topics.contains(t) { now.topics.retain(|x| x != t) } else { now.topics.push(t) }
+            s.wish(now, "")
+        }
+        .Apart(id) => {
+            let .Some(now) = s.sharing() else { return }
+            if now.apart.contains(id) { now.apart.retain(|x| x != id) } else { now.apart.push(id) }
+            s.wish(now, "")
+        }
+        .SaveAgain => {
+            let lost = std.mem.replace(mut s.bring.lost, .None)
+            s.calm()
+            if move lost is .Some(w) { s.wish(w.what, w.source) }
+        }
+    }
+}
+
+/// Sharing is being turned on with a source.
+priv fn State.enabling(s: State) -> bool { s.bring.choosing && s.bring.wish is .Some(w) && w.what.on }
+
+// The bar of a copy or an import.
+
+/// The first copy or import, unless a game is being prepared before it.
+fn State.carried(s: State) -> Option<u64> {
+    let at = s.slow.find_index(|j| j is .Play(_) || j is .Copy(_) || j == .Import || j is .Work(_))
+    if at is .Some(i) && !(s.slow[i] is .Play(_)) { at } else { .None }
+}
+
+fn State.carry_name(s: State, at: u64) -> str {
+    if s.slow[at] is .Copy(id) { return if s.find(id) is .Some(i) { s.instances[i].name.clone() } else { id.clone() } }
+    if s.slow[at] is .Work(what) { return s.work_name(what) }
+    word(s.lang, .FromPrism)
+}
+
+fn State.carry_text(s: State, at: u64) -> str {
+    if s.canceled { return word(s.lang, .Canceling) }
+    if at > 0 { return word(s.lang, .Queued) }
+    if s.slow[at] == .Import { importing_text(s.lang, s.bring.count) } else if s.slow[at] is .Work(_) { step_text(s) } else { word(s.lang, .StepCopy) }
+}
+
+// Drawing.
+
+/// Rows drawn above and below the ones that show: Tab goes on to them, and the lines above a list
+/// may differ in height.
+const SPARE: u64 = 6
+
+/// The rows of a long list to draw, the first and the end. `above` is about how far the list is from
+/// the top of the page. Room for the others goes before and after.
+fn near(s: State, above: f32, count: u64, h: f32) -> (u64, u64) {
+    let most = (s.h / h).to_u64() + 2 * SPARE
+    let at = (std.num.max(s.page - above, 0.0) / h).to_u64()
+    let first = std.num.min(if at > SPARE { at - SPARE } else { 0 }, last_top(count, most))
+    (first, std.num.min(first + most, count))
+}
+
+fn room(mut v: ui.View<Msg>, key: str, rows: u64, h: f32) { v.spacer(key, .Fill, .Fixed(rows.to_f32() * h)) }
+
+/// A line that can be chosen, with a note at its right. Without `works` it cannot be pressed.
+fn choice(mut v: ui.View<Msg>, p: Paint, key: str, name: str, note: str, w: f32, works: bool, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = block(mut v, p, id, if works { p.up } else { p.panel }, if works { p.hi } else { p.panel })
+    v.row(key, ui.Box { style: st, w: .Fixed(w), h: .Fixed(36.0), align: .Center, gap: 12.0, pad: pads(14.0, 0.0, 14.0, 2.0) }) { mut v =>
+        if works { v.on_click(msg) }
+        v.describe(if works { 0 } else { ui.DISABLED }, if note.is_empty() { name } else { "$name, $note" })
+        let side: f32 = if note.is_empty() { 0.0 } else { v.measure_text(note, ui.Font.sized(14.0, ONEST)) + 14.0 }
+        name_box(mut v, "n", name, ONEST, 15.0, w - 34.0 - side, 20.0, if works { p.ink } else { p.dim })
+        if !note.is_empty() { text(mut v, "t", note, 14.0, p.dim) }
+    }
+    if works { ring(mut v) }
+}
+
+/// What went wrong, the detail and a way to repeat it.
+fn mishap(mut v: ui.View<Msg>, p: Paint, t: str, detail: str, w: f32, move again: Option<(str, Msg)>) {
+    v.col("mishap", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        v.row("bad", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            alarm_sign(mut v, p, 18.0)
+            v.col("words", ui.Box { w: .Fixed(w - 26.0), h: .Hug, gap: 4.0 }) { mut v =>
+                para(mut v, "t", t, 15.0, p.ink, w - 26.0)
+                let lines = detail_lines(detail, w - 26.0)
+                let st = ink(mut v, text_face(detail, ONEST), 13.0, p.dim)
+                for i in 0..std.num.min(lines.len(), 3) { v.text_box("d$i", lines[i], .Fixed(w - 26.0), .Fixed(DETAIL_H), st) }
+            }
+        }
+        if again is .Some(a) { button(mut v, p, "again", a.0, 36.0, .Raised, a.1.clone()) }
+    }
+}
+
+const SHELF_H: f32 = 40.0
+const UNDER_HEAD: f32 = 34.0
+const SEND_H: f32 = 56.0
+
+fn import_page(s: State, p: Paint, mut v: ui.View<Msg>) {
+    let room = s.dug(s.body_h())
+    let w = room.w - 40.0
+    let b = s.bring
+    let listed = b.homes_state == .Ready && !b.home.is_empty() && b.shelf_state == .Ready && !b.shelf.is_empty()
+    let busy = s.importing()
+    let bad = if listed { b.fault.clone() } else { Option<clot.Fault>.None }
+    let lines = if bad is .Some(f) { if f.kind == .Busy { if s.import_why(f).len() > 110 { 2u64 } else { 0 } } else { std.num.min(detail_lines(f.detail, w - 26.0).len(), 3) } } else { 0 }
+    let bad_h = if bad is .Some(_) { 56.0 + lines.to_f32() * DETAIL_H } else { 0.0 }
+    v.col("in", ui.Box { h: .Fill, pad: pads(24.0, 12.0, 16.0, 12.0) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(COMMON_HEAD), align: .Center, gap: 10.0 }) { mut v =>
+            bold(mut v, "h", word(s.lang, .FromPrism), 24.0, p.ink)
+            v.space()
+            if b.homes.len() > 1 && !b.home.is_empty() { button(mut v, p, "other", word(s.lang, .PrismOther), 36.0, if busy { .Off } else { .Raised }, .Bring(.Home(""))) }
+            button(mut v, p, "back", word(s.lang, .Back), 36.0, .Raised, .Back)
+        }
+        v.row("where", ui.Box { h: .Fixed(UNDER_HEAD) }) { mut v => name_box(mut v, "t", b.home, ONEST, 14.0, w, 20.0, p.dim) }
+        let under = if listed { SEND_H + bad_h } else { 0.0 }
+        page_box(s, p, std.num.max(room.h - 24.0 - COMMON_HEAD - UNDER_HEAD - under, SHELF_H), mut v) { mut v =>
+            if listed { shelf(s, p, w - PAGE_BAR, busy, mut v) } else { no_shelf(s, p, w - PAGE_BAR, mut v) }
+        }
+        if listed {
+            if bad is .Some(f) {
+                v.col("bad", ui.Box { h: .Fixed(bad_h), pad: pads(0.0, 10.0, 0.0, 0.0) }) { mut v => mishap(mut v, p, s.import_why(f), if f.kind == .Busy { "" } else { f.detail }, w, .None) }
+            }
+            v.row("send", ui.Box { h: .Fixed(SEND_H), align: .End, gap: 14.0 }) { mut v =>
+                button(mut v, p, "all", word(s.lang, if b.picked.len() == b.shelf.len() { .PickNone } else { .PickAll }), 44.0, if busy { .Off } else { .Raised }, .Bring(.PickAll))
+                v.col("count", ui.Box { w: .Hug, h: .Fixed(44.0), justify: .Center }) { mut v => text(mut v, "t", if !busy && s.busy_problem() is .Some(t) { word(s.lang, t) } else { chosen_text(s.lang, b.picked.len(), b.shelf.len()) }, 15.0, p.ink) }
+                v.space()
+                button(mut v, p, "go", if busy { word(s.lang, .Importing) } else { import_text(s.lang, b.picked.len()) }, 48.0, if b.picked.is_empty() || s.busy_problem() is .Some(_) { .Off } else { .Main }, .Bring(.Send))
+            }
+        }
+    }
+}
+
+priv fn shelf(s: State, p: Paint, w: f32, busy: bool, mut v: ui.View<Msg>) {
+    let at = near(s, 8.0, s.bring.shelf.len(), SHELF_H)
+    room(mut v, "before", at.0, SHELF_H)
+    for n in at.0..at.1 {
+        let i = s.bring.shelf[n]
+        v.row("p-${i.id}", ui.Box { h: .Fixed(SHELF_H), gap: 12.0, align: .Center }) { mut v =>
+            lever(mut v, p, "on", "${i.name}, ${i.version}", s.bring.picked.contains(i.id), !busy, .Bring(.Pick(i.id.clone())))
+            name_box(mut v, "n", i.name, ONEST_BOLD, 15.0, w - LEVER_W - 24.0 - 130.0, 20.0, if busy { p.dim } else { p.ink })
+            let st = ink(mut v, ONEST, 14.0, p.dim)
+            v.text_box("v", i.version, .Fixed(130.0), .Fixed(20.0), st)
+        }
+    }
+    room(mut v, "after", s.bring.shelf.len() - at.1, SHELF_H)
+}
+
+/// Everything the page shows instead of the list.
+priv fn no_shelf(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let b = s.bring
+    let detail = if b.fault is .Some(f) { f.detail.clone() } else { "" }
+    let again: Option<(str, Msg)> = .Some((word(s.lang, .Retry), .Bring(.Reread)))
+    if b.homes_state == .Failed { return mishap(mut v, p, word(s.lang, .PrismFailed), detail, w, again) }
+    if !b.home.is_empty() && b.shelf_state == .Failed { return mishap(mut v, p, word(s.lang, .ShelfFailed), detail, w, again) }
+    v.col("say", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+        let choose = b.homes_state == .Ready && b.home.is_empty() && !b.homes.is_empty()
+        let t: Word = if b.homes_state == .Loading { .PrismLooking } else if b.homes.is_empty() { .PrismNone } else if choose { .PrismPick } else if b.shelf_state == .Loading { .ShelfLoading } else { .ShelfNone }
+        para(mut v, "t", word(s.lang, t), 15.0, p.ink, w)
+        if choose { for i in 0..b.homes.len() { choice(mut v, p, "h$i", b.homes[i], "", w, true, .Bring(.Home(b.homes[i].clone()))) } }
+        if t == .PrismNone || t == .ShelfNone { button(mut v, p, "again", word(s.lang, .Retry), 36.0, .Raised, .Bring(.Reread)) }
+    }
+}
+
+const FLAG_H: f32 = 34.0
+
+/// The game options that all instances share, at the top of the common settings.
+fn sharing_part(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let side = w - LABEL_W
+    let now = s.sharing()
+    let on = if now is .Some(n) { n.on } else { false }
+    let apart: Vec<str> = if now is .Some(n) { n.apart.clone() } else { [] }
+    if s.finds(.SharingTitle) { section(mut v, p, "sharing", word(s.lang, .SharingTitle), word(s.lang, .SharingHint), w, .None) { mut v => sharing_rows(s, p, side, mut v) } }
+    if s.finds(.ApartTitle) && on && !s.instances.is_empty() {
+        section(mut v, p, "apart", word(s.lang, .ApartTitle), word(s.lang, .ApartHint), w, .None) { mut v =>
+            apart_list(s, p, apart, side, mut v)
+        }
+    }
+}
+
+priv fn sharing_rows(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let .Some(n) = s.sharing() else {
+        if s.bring.asked { para(mut v, "wait", word(s.lang, .SettingsLoading), 15.0, p.ink, w) } else { sharing_bad(s, p, w, mut v) }
+        return
+    }
+    v.row("on", ui.Box { h: .Fixed(FLAG_H), gap: 12.0, align: .Center }) { mut v =>
+        lever(mut v, p, "on", word(s.lang, .SharingOn), n.on, !s.enabling(), .Bring(.Share))
+        text(mut v, "l", word(s.lang, .SharingOn), 15.0, p.ink)
+        v.space()
+        if s.bring.wish is .Some(_) { text(mut v, "saving", word(s.lang, .Saving), 14.0, p.dim) }
+    }
+    sharing_bad(s, p, w, mut v)
+    if s.bring.choosing { sources(s, p, w, mut v) } else if n.on {
+        for t in clot.options.topics() {
+            let name = word(s.lang, topic_word(t))
+            v.row("$t", ui.Box { h: .Fixed(FLAG_H), gap: 12.0, align: .Center }) { mut v =>
+                lever(mut v, p, "on", name, n.topics.contains(t), true, .Bring(.Topic(t)))
+                text(mut v, "l", name, 15.0, p.ink)
+            }
+        }
+    }
+}
+
+priv fn apart_list(s: State, p: Paint, apart: Vec<str>, w: f32, mut v: ui.View<Msg>) {
+    v.col("list", ui.Box { h: .Hug }) { mut v =>
+        let at = near(s, 390.0, s.instances.len(), FLAG_H)
+        room(mut v, "before", at.0, FLAG_H)
+        for k in at.0..at.1 {
+            let i = s.instances[k]
+            v.row("a-${i.id}", ui.Box { h: .Fixed(FLAG_H), gap: 12.0, align: .Center }) { mut v =>
+                lever(mut v, p, "on", "${word(s.lang, .ApartTitle)}: ${i.name}", apart.contains(i.id), true, .Bring(.Apart(i.id.clone())))
+                name_box(mut v, "n", i.name, ONEST, 15.0, w - LEVER_W - 12.0, 20.0, p.ink)
+            }
+        }
+        room(mut v, "after", s.instances.len() - at.1, FLAG_H)
+    }
+}
+
+priv fn topic_word(t: clot.Topic) -> Word {
+    match t { .Volume => .TopicVolume, .Controls => .TopicControls, .Camera => .TopicCamera, .Accessibility => .TopicAccess, .Chat => .TopicChat, .Language => .TopicLanguage, .Performance => .TopicPerformance }
+}
+
+/// Why the choice was not read or saved, with a way to repeat it.
+priv fn sharing_bad(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let b = s.bring
+    let again = word(s.lang, .Retry)
+    if b.lost is .Some(l) {
+        let kind = if b.why is .Some(f) { f.kind } else { clot.FaultKind.Disk }
+        let t: Word = if kind == .Busy { .SharingBusy } else if kind == .Missing && !l.source.is_empty() { .SharingNoFile } else { .SharingLost }
+        mishap(mut v, p, word(s.lang, t), if b.why is .Some(f) && kind != .Busy { f.detail } else { "" }, w, .Some((again, .Bring(.SaveAgain))))
+    } else if !b.asked && (b.saved is .None || b.why is .Some(_)) {
+        mishap(mut v, p, word(s.lang, .SettingsFailed), if b.why is .Some(f) { f.detail } else { "" }, w, .Some((again, .Bring(.Reread))))
+    }
+}
+
+/// Whose options everyone gets at first. The last played comes first, the never played at the end.
+priv fn sources(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let busy = s.enabling()
+    para(mut v, "ask", word(s.lang, .SourcePick), 15.0, p.ink, w)
+    if !busy { button(mut v, p, "cancel", word(s.lang, .Cancel), 36.0, .Raised, .Bring(.Share)) }
+    let count = s.instances.len()
+    let fresh = s.instances.count(|i| i.last_played_ms == 0)
+    v.col("list", ui.Box { h: .Hug }) { mut v =>
+        let at = near(s, 170.0, count, SHELF_H)
+        room(mut v, "before", at.0, SHELF_H)
+        for k in at.0..at.1 {
+            let i = s.instances[(k + fresh) % count]
+            v.col("s-${i.id}", ui.Box { h: .Fixed(SHELF_H) }) { mut v =>
+                choice(mut v, p, "b", i.name, if i.last_played_ms == 0 { word(s.lang, .NeverPlayed) } else if k == 0 { word(s.lang, .SourceLast) } else { "" }, w, !busy, .Bring(.From(i.id.clone())))
+            }
+        }
+        room(mut v, "after", count - at.1, SHELF_H)
+    }
+}

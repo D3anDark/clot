@@ -1,0 +1,465 @@
+/// The instances of the Modrinth App. Its database also holds accounts and sessions: only the tables
+/// named here are read, and no fault carries a value out of it.
+namespace clot.mrapp
+
+/// Most bytes of the database with its log. The App keeps answers of the site in it too.
+const MOST: u64 = 256u64 << 20
+
+/// Most bytes of one setting, as in `clot.config`, and of one JSON value.
+const VALUE_MAX: u64 = 64u64 << 10
+
+const JSON_MAX: u64 = 1u64 << 20
+
+const DEPTH: u64 = 8
+
+const TRIES: u64 = 5
+
+priv fn refused(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }
+
+priv fn bad(detail: str) -> clot.Fault { clot.Fault { kind: .BadData, detail: detail.clone() } }
+
+priv fn disk(e: std.sys.IoError, path: str) -> clot.Fault { clot.Fault { kind: if e.kind == .NotFound { .Missing } else { .Disk }, detail: "$path: ${e.kind}" } }
+
+/// The data directories of the App.
+pub fn homes() -> Vec<str> needs { std.sys.Fs } fails { clot.Fault } {
+    let env = clot.library.environ()?
+    homes_in(clot.library.env_var(env, "HOME"), clot.library.data_home(env)?)
+}
+
+priv fn homes_in(user: str, data: str) -> Vec<str> needs { std.sys.Fs } {
+    let known: Vec<str> = ["$user/.var/app/com.modrinth.ModrinthApp/data/ModrinthApp", "$data/ModrinthApp"]
+    known.filter { d => std.sys.Fs.exists("$d/app.db") ?? false }
+}
+
+/// The instances of the App, by name. The id is the directory name. An unreadable one is left out.
+pub fn instances(home: str) -> Vec<clot.Instance> needs { std.sys.Fs } fails { clot.Fault } {
+    let all = open(home)?
+    let out: Vec<clot.Instance> = []
+    for r in 0..all.rows.len() { out.push(instance_at(all, r) catch { clot.Fault { .. } => continue }) }
+    out.sort_by { a, b => a.name.lower().cmp(b.name.lower()).then(a.id.cmp(b.id)) }
+    out
+}
+
+/// Copies instances of the App with their settings and their first group, all of them or none, and
+/// returns the new ids. Nothing is written to the App's files.
+pub fn import(dirs: clot.Dirs, home: str, ids: Vec<str>, job: clot.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } { import_from(dirs, home, ids, job, "/proc")? }
+
+priv fn import_from(dirs: clot.Dirs, home: str, ids: Vec<str>, job: clot.Job, proc: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let all = open(home)?
+    let sources: Vec<clot.library.Source> = []
+    for id in ids {
+        job.check()?
+        if !clot.library.plain(id) { fail refused("not an instance id: $id") }
+        let at: Option<u64> = .None
+        for r in 0..all.rows.len() { if text(all.rows, r, PATH) == id { at = .Some(r) } }
+        let .Some(r) = at else { fail clot.Fault { kind: .Missing, detail: id.clone() } }
+        let source = source_at(all, r)?
+        if clot.library.busy(source.dir, proc) { fail clot.Fault { kind: .Busy, detail: id.clone() } }
+        sources.push(source)
+    }
+    clot.library.place(dirs, sources, job)?
+}
+
+// The database
+
+/// The columns both queries begin with.
+const PATH: u64 = 0
+
+const NAME: u64 = 1
+
+const GAME: u64 = 2
+
+const LOADER: u64 = 3
+
+const BUILD: u64 = 4
+
+const STAGE: u64 = 5
+
+const LAST: u64 = 6
+
+const PLAYED: u64 = 7
+
+const PROJECT: u64 = 8
+
+const RELEASE: u64 = 9
+
+/// A name, or a list of them before 2026-06.
+const GROUP: u64 = 10
+
+/// One object, or the first of nine columns before 2026-06.
+const EXTRA: u64 = 11
+
+const OLD: Vec<str> = ["path", "name", "game_version", "mod_loader", "mod_loader_version", "install_stage", "last_played", "submitted_time_played", "linked_project_id", "linked_version_id", "groups", "override_java_path", "override_extra_launch_args", "override_custom_env_vars", "override_mc_memory_max", "override_mc_game_resolution_x", "override_mc_game_resolution_y", "override_hook_pre_launch", "override_hook_wrapper", "override_hook_post_exit", "recent_time_played"]
+
+priv struct All {
+    /// The directory with one directory for each instance.
+    root: str
+    old: bool
+    rows: Vec<Vec<Cell>>
+}
+
+priv fn open(home: str) -> All needs { std.sys.Fs } fails { clot.Fault } {
+    if !home.starts_with("/") { fail refused("not an absolute path: $home") }
+    let path = "$home/app.db"
+    let (main, wal) = snapshot(path)?
+    let seed = std.crypto.sha256(clot.store.read("/proc/sys/kernel/random/uuid", 64)?)
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = seed[i] }
+    read(home, main, wal, std.crypto.SipKey.from_bytes(key))?
+}
+
+/// The database and its log as they were at one moment, also while the App writes. A page that moves
+/// from the log to the database stays in the log until a new log begins, and that has a new header.
+priv fn snapshot(path: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs } fails { clot.Fault } {
+    let log = "$path-wal"
+    for _ in 0..TRIES {
+        let before = mark(path)?
+        // An unfinished write of a database without a log.
+        if len_of("$path-journal")? > 0 { break }
+        let main = clot.store.read(path, MOST)?
+        let wal = clot.store.read(log, MOST - main.len()) catch { f => { if f.kind != .Missing { fail f }; [] } }
+        if mark(path)? == before { return (main, wal) }
+    }
+    fail clot.Fault { kind: .Busy, detail: path.clone() }
+}
+
+priv fn len_of(path: str) -> u64 needs { std.sys.Fs } fails { clot.Fault } {
+    (std.sys.Fs.lstat(path) catch { e => { if e.kind != .NotFound { fail disk(e, path) }; return 0 } }).len
+}
+
+/// The header of the log, or what tells one state of a database without a log from the next.
+priv fn mark(path: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    let log = "$path-wal"
+    if len_of(log)? == 0 {
+        let st = std.sys.Fs.stat(path) catch { e => fail disk(e, path) }
+        return "${st.len} ${st.modified.ns}"
+    }
+    let head = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(log, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, 32, mut head)?
+    } catch { e => { if e.kind != .NotFound { fail disk(e, log) } } }
+    std.enc.hex_str(head.view_of())
+}
+
+/// The version is told by the tables there are, because the App brings its own number.
+priv fn read(home: str, move main: Vec<u8>, move wal: Vec<u8>, key: std.crypto.SipKey) -> All fails { clot.Fault } {
+    let db = db_of(main, wal, key)?
+    let places = columns(db, "settings", ["prev_custom_dir", "custom_dir"])?
+    // A new directory counts only once the App has moved everything there, at its next start.
+    let base = home.clone()
+    for col in [1u64, 0] { if !places.is_empty() && !text(places, 0, col).is_empty() { base = text(places, 0, col) } }
+    if !base.starts_with("/") || base.contains("\0") { fail bad("$home/app.db names a bad directory") }
+    let root = "$base/profiles"
+    // Both exist for a while during the change, and `instances` is the one that is kept up.
+    if !has(db, "instances") {
+        let rows = columns(db, "profiles", OLD)?
+        for r in 0..rows.len() { rows[r][PLAYED] = played(rows[r][PLAYED], rows[r][20]) }
+        return All { root, old: true, rows }
+    }
+    let sets = columns(db, "instance_content_sets", ["id", "game_version", "loader", "loader_version"])?
+    let links = columns(db, "instance_links", ["instance_id", "modrinth_project_id", "modrinth_version_id"])?
+    let extras = columns(db, "instance_launch_overrides", ["instance_id", "overrides"])?
+    let set_at = by_id(sets, key)
+    let link_at = by_id(links, key)
+    let extra_at = by_id(extras, key)
+    let groups = first_groups(db, key)?
+    // The App itself does not start those.
+    let locked = by_id(if has(db, "instance_quarantines") { columns(db, "instance_quarantines", ["instance_id"])? } else { [] }, key)
+    let rows: Vec<Vec<Cell>> = []
+    let left = MOST
+    let list = columns(db, "instances", ["path", "name", "install_stage", "last_played", "submitted_time_played", "recent_time_played", "id", "applied_content_set_id"])?
+    for r in 0..list.len() {
+        let id = text(list, r, 6)
+        if locked.contains(id) { continue }
+        let set = set_at.get_cloned(text(list, r, 7))
+        let link = link_at.get_cloned(id)
+        let row: Vec<Cell> = [
+            list[r][0].clone(), list[r][1].clone(), joined(sets, set, 1), joined(sets, set, 2), joined(sets, set, 3), list[r][2].clone(),
+            list[r][3].clone(), played(list[r][4], list[r][5]), joined(links, link, 1), joined(links, link, 2),
+            .Text(std.bytes.of_str(groups.get_cloned(id) ?? "")), joined(extras, extra_at.get_cloned(id), 1),
+        ]
+        for cell in row { left = spend(left, match cell { .Text(raw) => raw.len(), .Blob(raw) => raw.len(), _ => 0 })? }
+        rows.push(row)
+    }
+    All { root, old: false, rows }
+}
+
+/// Many rows can name one long value, and each gets a copy.
+priv fn spend(left: u64, len: u64) -> u64 fails { clot.Fault } {
+    if len > left { fail refused("app.db names more than $MOST bytes") }
+    left - len
+}
+
+/// The App counts what it has not reported yet apart.
+priv fn played(old: Cell, new: Cell) -> Cell {
+    if old is .Int(a) && new is .Int(b) && a >= 0 && b >= 0 && a < 1i64 << 40 && b < 1i64 << 40 { .Int(a + b) } else { .Null }
+}
+
+/// Where the row with each id is, the id being the first column.
+priv fn by_id(rows: Vec<Vec<Cell>>, key: std.crypto.SipKey) -> std.SecureMap<str, u64> {
+    let out = std.SecureMap.with_key<str, u64>(key)
+    for r in 0..rows.len() { out.insert(text(rows, r, 0), r) }
+    out
+}
+
+priv fn joined(rows: Vec<Vec<Cell>>, row: Option<u64>, col: u64) -> Cell { if row is .Some(r) { rows[r][col].clone() } else { .Null } }
+
+/// The first group of each instance in the order of the App. Its favorites are not a group.
+priv fn first_groups(db: Db, key: std.crypto.SipKey) -> std.SecureMap<str, str> fails { clot.Fault } {
+    let out = std.SecureMap.with_key<str, str>(key)
+    // An instance, one of its groups and the place of that in the list.
+    let found: Vec<(str, str, i64)> = []
+    let left = MOST
+    if has(db, "instance_group_memberships") {
+        let groups = columns(db, "instance_groups", ["id", "name", "display_order"])?
+        let at = by_id(groups, key)
+        let members = columns(db, "instance_group_memberships", ["instance_id", "group_id"])?
+        for r in 0..members.len() {
+            let group = text(members, r, 1)
+            if group == "group:favorites" { continue }
+            let .Some(g) = at.get_cloned(group) else { continue }
+            let name = text(groups, g, 1)
+            left = spend(left, name.len())?
+            found.push((text(members, r, 0), name, if groups[g][2] is .Int(n) { n } else { 0 }))
+        }
+    } else {
+        let members = columns(db, "instance_groups", ["instance_id", "group_name"])?
+        for r in 0..members.len() { found.push((text(members, r, 0), text(members, r, 1), 0)) }
+    }
+    found.sort_by { a, b => a.2.cmp(b.2).then(a.1.cmp(b.1)) }
+    for f in found { if !out.contains(f.0) { out.insert(f.0.clone(), f.1.clone()) } }
+    out
+}
+
+/// A text without a zero byte, "" for anything else.
+priv fn text(rows: Vec<Vec<Cell>>, row: u64, col: u64) -> str {
+    cell_text(rows[row][col])
+}
+
+priv fn cell_text(cell: Cell) -> str {
+    let .Text(raw) = cell else { return "" }
+    let out = std.text.from_utf8_slice(raw) catch { std.Malformed => return "" }
+    if out.contains("\0") { "" } else { out }
+}
+
+priv fn count(rows: Vec<Vec<Cell>>, row: u64, col: u64) -> u64 {
+    if rows[row][col] is .Int(n) && n > 0 && n < 1i64 << 40 { n.to_u64() } else { 0 }
+}
+
+priv fn json(rows: Vec<Vec<Cell>>, row: u64, col: u64) -> std.json.Doc fails { clot.Fault } {
+    let out = std.bytes.Bytes.new()
+    match rows[row][col] {
+        .Long => fail refused("app.db has a value of more than $JSON_MAX bytes")
+        .Blob(raw) => if value(raw, 0, raw.len(), 0, mut out)? != raw.len() { fail bad("app.db has a damaged value") }
+        .Text(raw) => out.push_bytes(raw)
+        _ => out.push_str("null")
+    }
+    let doc = std.json.Doc.new()
+    std.json.Doc.parse_bytes_into(mut doc, out.view_of()) catch { std.json.Bad { .. } => fail bad("app.db has a damaged value") }
+    doc
+}
+
+/// Writes the value at `at` in SQLite's binary JSON as text and returns where it ends.
+/// `bsqlite` does not know that form. What SQLite only makes of JSON5 is refused.
+priv fn value(raw: [u8], start: u64, end: u64, depth: u64, mut out: std.bytes.Bytes) -> u64 fails { clot.Fault } {
+    if start >= end || depth > DEPTH { fail bad("app.db has a damaged value") }
+    let kind = raw[start] & 15
+    let size = (raw[start] >> 4).to_u64()
+    let at = start + 1
+    if size > 11 {
+        let wide = 1u64 << (size - 12)
+        if wide > end - at { fail bad("app.db has a damaged value") }
+        size = 0
+        for i in 0..wide { size = (size << 8) | raw[at + i].to_u64() }
+        at += wide
+    }
+    if size > end - at { fail bad("app.db has a damaged value") }
+    let stop = at + size
+    match kind {
+        0 => out.push_str("null")
+        1 => out.push_str("true")
+        2 => out.push_str("false")
+        3 | 5 => out.push_bytes(raw[at..stop])
+        7 | 10 => std.json.push_str(mut out, std.text.from_utf8_slice(raw[at..stop]) catch { std.Malformed => fail bad("app.db has a damaged value") })
+        8 => {
+            out.push_byte('"')
+            out.push_bytes(raw[at..stop])
+            out.push_byte('"')
+        }
+        11 | 12 => {
+            out.push_byte(if kind == 11 { '[' } else { '{' })
+            let n = 0u64
+            while at < stop {
+                if n > 0 { out.push_byte(if kind == 12 && n % 2 == 1 { ':' } else { ',' }) }
+                at = value(raw, at, stop, depth + 1, mut out)?
+                n += 1
+            }
+            out.push_byte(if kind == 11 { ']' } else { '}' })
+        }
+        _ => fail bad("app.db has a value in an unknown form")
+    }
+    stop
+}
+
+// An instance
+
+/// Where the instance lies. Its name comes from the database, so it must be a directory right there.
+priv fn dir_of(all: All, row: u64) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    let id = text(all.rows, row, PATH)
+    if !clot.library.plain(id) { fail refused("not an instance id: $id") }
+    let dir = "${all.root}/$id"
+    let st = std.sys.Fs.lstat(dir) catch { e => fail disk(e, dir) }
+    if !(st.kind is .Dir) { fail refused("$dir is not a directory") }
+    dir
+}
+
+priv fn instance_at(all: All, row: u64) -> clot.Instance needs { std.sys.Fs } fails { clot.Fault } {
+    let _ = dir_of(all, row)?
+    let id = text(all.rows, row, PATH)
+    let version = text(all.rows, row, GAME)
+    if version.is_empty() { fail bad("$id names no Minecraft version") }
+    clot.Instance {
+        name: label(text(all.rows, row, NAME), id), id, version, biome: .Forest, seed: 0, mods: [],
+        played_s: count(all.rows, row, PLAYED), last_played_ms: count(all.rows, row, LAST) * 1000,
+    }
+}
+
+/// At most 64 characters on one line, as Clot wants names.
+priv fn label(name: str, or: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c: u32 in name.trim().chars() {
+        if n == 64 { break }
+        out.push_scalar(if c < 0x20 || (c >= 0x7f && c < 0xa0) { 0x20 } else { c })
+        n += 1
+    }
+    if out.trim().is_empty() { or.clone() } else { out.trim().clone() }
+}
+
+priv fn source_at(all: All, row: u64) -> clot.library.Source needs { std.sys.Fs } fails { clot.Fault } {
+    let dir = dir_of(all, row)?
+    let known = instance_at(all, row)?
+    if text(all.rows, row, STAGE) == "pack_installing" { fail refused("the Modrinth App has not finished installing ${known.id}") }
+    let cfg = std.bytes.of_str("[General]\nConfigVersion=1.3\nInstanceType=OneSix\niconKey=default\n")
+    cfg = clot.ini.with_text(cfg, "name", known.name)
+    cfg = clot.ini.with_number(cfg, "totalTimePlayed", known.played_s)
+    cfg = clot.ini.with_number(cfg, "lastLaunchTime", known.last_played_ms)
+    let project = text(all.rows, row, PROJECT)
+    let release = text(all.rows, row, RELEASE)
+    if !project.is_empty() && !release.is_empty() {
+        for p in [("ManagedPack", "true"), ("ManagedPackType", "modrinth"), ("ManagedPackID", project), ("ManagedPackName", known.name.clone()), ("ManagedPackVersionID", release), ("ManagedPackVersionName", "")] { cfg = with(cfg, p.0, p.1)? }
+    }
+    let extra = if all.old { extra_of_columns(all.rows, row)? } else { extra_of(json(all.rows, row, EXTRA)?.root()) }
+    let group = if all.old { strings(json(all.rows, row, GROUP)?.root()).get_cloned(0) ?? "" } else { text(all.rows, row, GROUP) }
+    clot.library.Source {
+        dir, cfg: with_extra(cfg, extra)?, base: clot.library.base_id(known.id), group: label(group, "")
+        pack: clot.store.pack_text(known.version, parts(all, row, known)?)
+    }
+}
+
+priv fn parts(all: All, row: u64, known: clot.Instance) -> Vec<clot.Part> fails { clot.Fault } {
+    let name = text(all.rows, row, LOADER)
+    let loader = match name {
+        "vanilla" => return []
+        "fabric" => clot.Loader.Fabric
+        "quilt" => clot.Loader.Quilt
+        "forge" => clot.Loader.Forge
+        "neoforge" => clot.Loader.NeoForge
+        _ => fail refused("${known.id} needs the mod loader ${label(name, "")}, which Clot does not know")
+    }
+    // The catalog of Clot names builds of Forge without the version of the game.
+    let build = text(all.rows, row, BUILD)
+    if build.starts_with("${known.version}-") { build = build[known.version.len() + 1..].clone() }
+    if build.is_empty() || !std.text.is_ascii_digit(build.byte(0)) { fail refused("${known.id} names no version of its mod loader") }
+    [clot.Part { uid: loader.uid(), version: build }]
+}
+
+/// What the player set for one instance.
+priv struct Extra {
+    java: str
+    args: Vec<str>
+    env: Vec<Vec<str>>
+    mib: u64
+    width: u64
+    height: u64
+    hooks: Vec<str>
+}
+
+priv fn extra_of(top: std.json.DocNode) -> Extra {
+    let size = top.get("game_resolution")
+    let hooks: Vec<str> = []
+    for key in ["pre_launch", "wrapper", "post_exit"] { hooks.push(if top.get("hooks") is .Some(h) && h.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }) }
+    Extra {
+        java: if top.get("java_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+        args: if top.get("extra_launch_args") is .Some(v) { strings(v) } else { [] }
+        env: if top.get("custom_env_vars") is .Some(v) { pairs(v) } else { [] }
+        mib: if top.get("memory") is .Some(m) && m.get("maximum") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        width: if size is .Some(s) && s.at(0) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        height: if size is .Some(s) && s.at(1) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        hooks
+    }
+}
+
+priv fn extra_of_columns(rows: Vec<Vec<Cell>>, row: u64) -> Extra fails { clot.Fault } {
+    let args = json(rows, row, EXTRA + 1)?
+    let env = json(rows, row, EXTRA + 2)?
+    Extra {
+        java: text(rows, row, EXTRA), args: strings(args.root()), env: pairs(env.root()), mib: count(rows, row, EXTRA + 3)
+        width: count(rows, row, EXTRA + 4), height: count(rows, row, EXTRA + 5)
+        hooks: [text(rows, row, EXTRA + 6), text(rows, row, EXTRA + 7), text(rows, row, EXTRA + 8)]
+    }
+}
+
+priv fn strings(list: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    if !list.is_array() { return out }
+    let each = list.elems()
+    while each.next(list) is .Some(v) { if v.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+priv fn pairs(list: std.json.DocNode) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if !list.is_array() { return out }
+    let each = list.elems()
+    while each.next(list) is .Some(v) {
+        let pair = strings(v)
+        if pair.len() == 2 { out.push(pair) }
+    }
+    out
+}
+
+priv fn with(cfg: Vec<u8>, key: str, text: str) -> Vec<u8> fails { clot.Fault } {
+    let raw: [u8] = text
+    // Not the text: it may hold a secret.
+    if raw.len() > VALUE_MAX || raw.any(|b| b < 0x20 || b == 0x7f) { fail refused("$key: too long or a control character") }
+    clot.ini.with_text(cfg, key, text)
+}
+
+/// Commands wait for the player like those of any instance that came from outside (`clot.config`).
+priv fn with_extra(move cfg: Vec<u8>, e: Extra) -> Vec<u8> fails { clot.Fault } {
+    let out = cfg
+    if e.java.starts_with("/") { out = with(with(out, "OverrideJavaLocation", "true")?, "JavaPath", e.java)? }
+    if !e.args.is_empty() {
+        let line = std.text.join(e.args.map(|a| "\"${a.replace("\\", "\\\\").replace("\"", "\\\"")}\""), " ")
+        out = with(with(out, "OverrideJavaArgs", "true")?, "JvmArgs", line)?
+    }
+    if e.mib > 0 { out = clot.ini.with_number(with(out, "OverrideMemory", "true")?, "MaxMemAlloc", e.mib) }
+    if e.width > 0 && e.height > 0 {
+        out = clot.ini.with_number(clot.ini.with_number(with(out, "OverrideWindow", "true")?, "MinecraftWinWidth", e.width), "MinecraftWinHeight", e.height)
+    }
+    if e.hooks.any(|h| !h.is_empty()) {
+        out = with(out, "OverrideCommands", "true")?
+        for i in 0..3 { out = with(out, ["PreLaunchCommand", "WrapperCommand", "PostExitCommand"][i], e.hooks[i])? }
+    }
+    if !e.env.is_empty() {
+        let w = std.json.Writer.new()
+        w.object { mut o => for p in e.env { o.field_str(p[0], p[1]) } }
+        // Variables alone can make the game load a foreign library and `clot.config` holds back only
+        // commands, so these stay off until the player turns them on.
+        out = with(with(out, "OverrideEnv", "false")?, "Env", w.finish())?
+    }
+    out
+}

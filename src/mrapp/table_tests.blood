@@ -1,0 +1,132 @@
+namespace clot.mrapp
+
+priv fn of(main: Vec<u8>) -> All fails { clot.Fault } { read("/home", main.clone(), [], std.crypto.SipKey.from_bytes([7; 16]))? }
+
+test "a long value is read from all its pages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-mrapp")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = "${tmp.path()}/app"
+        app(home, "old", false)?
+        // One byte around each limit of what stays on the page of the row, one page and many.
+        for n in [1u64, 100, 3500, 3700, 3900, 4061, 4062, 8000, 100_000] {
+            change(home, "UPDATE profiles SET override_java_path = '/' || replace(hex(zeroblob($n)), '00', 'j') WHERE path = 'Old Mill'")?
+            let all = of(std.sys.Fs.read("$home/app.db")?)?
+            let found = 0u64
+            for r in 0..all.rows.len() { if text(all.rows, r, PATH) == "Old Mill" { found = text(all.rows, r, EXTRA).len() } }
+            assert found == n + 1
+        }
+        change(home, "UPDATE profiles SET override_extra_launch_args = zeroblob(1048577) WHERE path = 'Old Mill'")?
+        assert instances(home)?.len() == 6
+        let all = of(std.sys.Fs.read("$home/app.db")?)?
+        for r in 0..all.rows.len() { if text(all.rows, r, PATH) == "Old Mill" { assert kind_of(try { let _ = json(all.rows, r, EXTRA + 1)? }) == "Refused" } }
+    }
+}
+
+test "a tree or a row that runs in a circle ends as a fault" {
+    // An inner page 2 whose only child is itself, then a row that continues on its own page.
+    for looped in [true, false] {
+        provide { std.sys.Host } {
+            let main = sample("old-closed.db")?
+            let db = db_of(main.clone(), [], std.crypto.SipKey.from_bytes([7; 16]))?
+            let root = 0u64
+            for t in db.tables { if t.name == "profiles" { root = t.root.to_u64() } }
+            let at = (root - 1) * 4096
+            for i in at..at + 4096 { main[i] = 0 }
+            let raw: Vec<u8> = if looped { [5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, root.to_u8()] } else { [13, 0, 0, 0, 1, 0, 100, 0, 0, 100] }
+            for i in 0..raw.len() { main[at + i] = raw[i] }
+            if !looped {
+                // 2,000,000,000 bytes in row 1.
+                let cell: Vec<u8> = [0x87, 0xb9, 0xd6, 0xa8, 0x00, 1]
+                for i in 0..cell.len() { main[at + 100 + i] = cell[i] }
+            }
+            assert kind_of(try { let _ = of(main)? }) == "BadData"
+            // A log may claim any number of pages.
+            let far = db_of(main.clone(), [], std.crypto.SipKey.from_bytes([7; 16]))?
+            far.pages = 4_000_000_000
+            assert kind_of(try { let _ = columns(far, "profiles", OLD)? }) == "BadData"
+        }
+    }
+}
+
+test "a tree of pages that all name each other takes little memory" {
+    provide { std.sys.Host } {
+        let db = db_of(sample("old-closed.db")?, [], std.crypto.SipKey.from_bytes([7; 16]))?
+        // Every page is an inner page with 5,000 children, all of them page 2, in a log that claims any number of pages.
+        db.size = 65536
+        db.usable = 65536
+        db.pages = 4_000_000_000
+        let raw: Vec<u8> = Vec.filled(65536, 0)
+        raw[0] = 5
+        raw[3] = 0x13
+        raw[4] = 0x88
+        raw[5] = 0x60
+        raw[11] = 2
+        for i in 0u64..5000 {
+            raw[12 + 2 * i] = 0xf0
+            raw[13 + 2 * i] = 0
+        }
+        raw[0xf003] = 2
+        db.main = Vec.with_capacity(512 * 65536)
+        for _ in 0..512 { for b in raw { db.main.push(b) } }
+        let before = peak()?
+        assert kind_of(try { let _ = scan(db, 2, [])? }) == "BadData"
+        assert peak()? - before < 4096
+    }
+}
+
+// The most memory this process has had, in KiB.
+priv fn peak() -> u64 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    for line in std.sys.Fs.read_text("/proc/self/status")?.lines() {
+        if line.starts_with("VmHWM:") { return std.num.parse_u64(line[6..line.len() - 3].trim())? }
+    }
+    0
+}
+
+test "many rows that name one long value are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clot-mrapp")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let long = "j".repeat(1_000_000)
+        let sets = columns(db_of(sample("new-closed.db")?, [], std.crypto.SipKey.from_bytes([7; 16]))?, "instance_content_sets", ["id"])?
+        let set = "'${text(sets, 0, 0)}'"
+        let instances_of: Vec<str> = []
+        let members: Vec<str> = []
+        for i in 0..300 {
+            instances_of.push("('x$i', 'x$i', $set, 'installed', 'none', 'x', 0, 0)")
+            members.push("('x$i', 'long')")
+        }
+        for how in [
+            ["UPDATE instance_content_sets SET loader_version = '$long' WHERE id = $set", "INSERT INTO instances (id, path, applied_content_set_id, install_stage, launcher_feature_version, name, created, modified) VALUES ${std.text.join(instances_of, ", ")}"]
+            ["DROP INDEX instance_groups_name; INSERT INTO instance_groups (id, name) VALUES ('long', '$long')", "INSERT INTO instance_group_memberships (instance_id, group_id) VALUES ${std.text.join(members, ", ")}"]
+        ] {
+            let home = "${tmp.path()}/${how[1].len()}"
+            app(home, "new", false)?
+            for sql in how { change(home, sql)? }
+            let .Err(f) = (try instances(home)) else { fail bad("accepted") }
+            assert f.kind == .Refused && f.detail == "app.db names more than $MOST bytes"
+        }
+    }
+}
+
+test "no damage to the database is more than a fault" {
+    provide { std.sys.Host } {
+        for kind in ["old", "mid", "new"] {
+            let whole = sample("$kind-closed.db")?
+            let (faults, seed) = (0u64, 12345u64)
+            for _ in 0..400 {
+                let main = whole.clone()
+                for _ in 0..40 {
+                    seed = (seed * 1103515245 + 12345) % 2147483648
+                    let at = (seed >> 4) % main.len()
+                    // The first bytes of a page say how to read the rest.
+                    if seed % 3 > 0 { at = at / 4096 * 4096 + at % 64 }
+                    if at >= 100 { main[at] = ((seed >> 9) % 256).to_u8() }
+                }
+                let r = try of(main)
+                if r is .Err(_) { faults += 1 }
+            }
+            assert faults > 100 && faults < 400
+        }
+    }
+}

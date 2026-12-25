@@ -1,0 +1,578 @@
+namespace clot.content
+
+/// Largest index entry. Prism's own stay below 4 KB.
+priv const ENTRY_MAX: u64 = 65_536
+
+/// Most files in one directory of an instance, and most entries in its index.
+priv const FILES_MAX: u64 = 10_000
+
+priv const SLUG_MAX: u64 = 100
+
+/// In an entry while its file is being replaced: the sum of the new file, a space and its name.
+priv const NEXT: str = "x-clot-next"
+
+/// One addon in Prism's index, `mods/.index/<slug>.pw.toml`. Everything else such a file holds stays as it is.
+@derive(Eq, Show)
+pub struct Note {
+    pub kind: clot.Kind
+    /// Without `.disabled`.
+    pub file: str
+    pub name: str
+    pub side: str
+    pub url: str
+    /// Empty when the entry holds another kind of sum.
+    pub sha512: str
+    /// The index does not hold it, so it is 0 in an entry that was read.
+    pub size: u64
+    pub site: clot.Site
+    pub project: str
+    pub version_id: str
+    pub number: str
+    /// `release`, `beta` or `alpha`.
+    pub channel: str
+    pub loaders: Vec<str>
+    pub games: Vec<str>
+    /// Prism's lock against updates.
+    pub locked: bool = false
+}
+
+/// An index entry and the file it was read from. `next` and `sum` are the file an update of it was about to put
+/// there, and are empty once that is done.
+priv struct Filed { path: str, note: Note, next: str, sum: str }
+
+/// The index of one directory. `names` are all its files, in small letters.
+priv struct Shelf { dir: str, entries: Vec<Filed>, names: Vec<str> }
+
+/// What a batch of `install_in` or `forget_gone_in` read of an instance, so that each file does not read it again.
+/// Good only while the caller holds the instance. Holds at most FILES_MAX entries for each kind of addon.
+pub struct Index {
+    home: str
+    shelves: Vec<Shelf>
+    own: Option<Own>
+}
+
+pub fn Index.new() -> Index { Index { home: "", shelves: [], own: .None } }
+
+/// What is there under the name of an addon. A directory cannot be turned off.
+priv struct Found { on: bool, off: bool, dir: bool }
+
+@derive(Eq, Copy)
+priv enum State { On, Off, Gone }
+
+priv fn index_disk(e: std.sys.IoError, path: str) -> clot.Fault { clot.Fault { kind: .Disk, detail: "$path: ${e.kind}" } }
+
+priv fn no(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }
+
+/// Everything in `mods/`, `resourcepacks/` and `shaderpacks/`, on or off, with or without an index.
+/// A directory has size 0: adding up its files would make the list slow.
+pub fn addons(dirs: clot.Dirs, id: str) -> Vec<clot.Addon> needs { std.sys.Fs } fails { clot.Fault } {
+    let home = clot.store.home(dirs, id)?
+    if kind_at(home)?.is_none() { fail clot.Fault { kind: .Missing, detail: home } }
+    let top = root(dirs, id)?
+    // Without it an addon only loses its material and its mark, so a damaged one must not hide the list.
+    let mine = own(dirs, id) catch {
+        f => {
+            if f.kind != .BadData { fail f }
+            Own { name: "", version: "", project: "", version_id: "", files: [], known: [] }
+        }
+    }
+    // Sorted, because both sides may be long.
+    let packed = mine.files.map(|p| if p.now.is_empty() { p.path.clone() } else { p.now.clone() })
+    packed.sort()
+    let known = mine.known.clone()
+    known.sort_by { a, b => a.project.cmp(b.project) }
+    let out: Vec<clot.Addon> = []
+    for kind in [clot.Kind.Mod, .Resources, .Shader] {
+        let under = folder(kind)?
+        let index = filed(top, kind)?
+        index.sort_by { a, b => a.note.file.cmp(b.note.file) }
+        for e in listed("$top/$under")? {
+            if passed(kind, e.name) { continue }
+            // One unreadable file must not hide the others.
+            let (is, len) = seen("$top/$under/${e.name}") catch { std.sys.IoError { .. } => (std.sys.FileKind.File, 0u64) }
+            if is == .Other || (is == .Dir && kind == .Mod) { continue }
+            let on = is == .Dir || !e.name.ends_with(".disabled")
+            let file = if on { e.name.clone() } else { e.name[0..e.name.len() - 9].clone() }
+            let a = clot.Addon { kind, file: file.clone(), on, name: file.clone(), version: "", size: if is == .Dir { 0 } else { len }, site: .None, project: "", version_id: "", material: .None, pack: false }
+            a.pack = (try packed.binary_search("$under/$file")).is_ok()
+            let i = std.slice.partition_point(index, |f| f.note.file.cmp(file) == .Less)
+            if i < index.len() && index[i].note.file == file {
+                let n = index[i].note.clone()
+                if !n.name.is_empty() { a.name = n.name.clone() }
+                a.version = n.number.clone()
+                a.site = n.site
+                a.project = n.project.clone()
+                a.version_id = n.version_id.clone()
+                let k = std.slice.partition_point(known, |m| m.project.cmp(n.project) == .Less)
+                if !n.project.is_empty() && k < known.len() && known[k].project == n.project { a.material = material(known[k].material) }
+            }
+            out.push(a)
+        }
+    }
+    out
+}
+
+/// The index entries of an instance.
+pub fn notes(dirs: clot.Dirs, id: str) -> Vec<Note> needs { std.sys.Fs } fails { clot.Fault } {
+    let top = root(dirs, id)?
+    let out: Vec<Note> = []
+    for kind in [clot.Kind.Mod, .Resources, .Shader] {
+        for f in filed(top, kind)? { out.push(f.note.clone()) }
+    }
+    out
+}
+
+/// Puts a kept file (`wanted`, `clot.net.fetch`) into the instance and writes its index entry. With `replaces`, the
+/// `Addon.file` it is a new version of, that one goes and the new one stays off if it was off. The caller holds the instance.
+///
+/// A file whose sum is not the one in its entry was changed by the player, so replacing it is refused. The new file is
+/// there before the old one goes, and the entry comes last. Stopped anywhere between, the same call finishes the
+/// work, and so does one for a later version. A file without a site gets no entry, because Prism cannot read one.
+pub fn install(dirs: clot.Dirs, id: str, n: Note, replaces: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let ix = Index.new()
+    install_in(mut ix, dirs, id, n, replaces)?
+}
+
+/// `install` for many files: they share `ix`, so the index is read once.
+pub fn install_in(mut ix: Index, dirs: clot.Dirs, id: str, n: Note, replaces: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    let _ = wanted(n.url, n.sha512, n.size)?
+    if n.site != .None && n.site != .Modrinth && n.site != .CurseForge { fail no("${n.file}: no entry can name its site") }
+    if n.site != .None && (n.project.is_empty() || n.version_id.is_empty()) { fail clot.Fault { kind: .BadData, detail: "${n.file} has no project or version" } }
+    if n.site == .CurseForge { for v in [n.project.clone(), n.version_id.clone()] { let _ = std.num.parse_u64(v) catch { _ => fail clot.Fault { kind: .BadData, detail: "${n.file}: not a number: $v" } } } }
+    if n.file.ends_with(".disabled") { fail no("not an addon: ${n.file}") }
+    let sum = n.sha512.lower()
+    let top = root(dirs, id)?
+    let dir = checked(top, n.kind, n.file)?
+    let same = replaces.is_empty() || replaces == n.file
+    if !same { let _ = checked(top, n.kind, replaces)? }
+    let was = if same { n.file.clone() } else { replaces.clone() }
+    let s = shelf(mut ix, dirs, id, top, n.kind)?
+    for f in ix.shelves[s].entries {
+        // An update to another version stopped before the old file went. Both would load.
+        if f.note.file != was || f.next.is_empty() || f.next == was || (f.next == n.file && f.sum == sum) { continue }
+        for path in ["$dir/${f.next}", "$dir/${f.next}.disabled"] { if clot.store.matches(path, .Sha512(f.sum.clone()), 0) { erase(path)? } }
+    }
+    let next = state(dir, n.file)?
+    let old = if same { next } else { state(dir, replaces)? }
+    let done = next != .Gone && clot.store.matches(at(dir, n.file, next), .Sha512(sum.clone()), 0)
+    if !replaces.is_empty() && old == .Gone && !done { fail clot.Fault { kind: .Missing, detail: "$dir/$replaces" } }
+    let to = if old != .Gone { old } else if next != .Gone { next } else { State.On }
+    if next != .Gone && ((!done && replaces != n.file) || next != to) { fail no("$dir/${n.file} is already there") }
+    let goes = old != .Gone && !(same && done)
+    let had = if goes { unchanged(ix.shelves[s].entries, was, at(dir, was, old))? } else { "" }
+
+    let entry: Option<Text> = if n.site != .None { .Some(written(dir, ix.shelves[s], n, was, had)?) } else { .None }
+    if !same && ix.own.is_none() { ix.own = .Some(own(dirs, id)?) }
+    // Known to be read again if this stops before the end.
+    let home = std.mem.replace(mut ix.home, "")
+    if goes && entry is .Some(e) && !e.during.is_empty() { clot.store.write(e.path, e.during)? }
+    if !done { place(dirs, sum, at(dir, n.file, to))? }
+    if !same {
+        let under = folder(n.kind)?
+        if std.mem.replace(mut ix.own, .None) is .Some(o) {
+            let mine = o.clone()
+            if moved(mut mine, "$under/$replaces", "$under/${n.file}") { save_own(dirs, id, mine)? }
+            ix.own = .Some(mine)
+        }
+        if old != .Gone { erase(at(dir, replaces, old))? }
+    }
+    let kept_entry = ""
+    if entry is .Some(e) {
+        clot.store.write(e.path, e.after)?
+        kept_entry = e.path.clone()
+    }
+    let i: u64 = 0
+    while i < ix.shelves[s].entries.len() {
+        let f = ix.shelves[s].entries[i].clone()
+        let mine = f.path == kept_entry
+        if !mine && f.note.file != n.file && f.note.file != was { i += 1; continue }
+        if !mine { erase(f.path)? }
+        let _ = ix.shelves[s].entries.try_remove(i)
+    }
+    if !kept_entry.is_empty() {
+        ix.shelves[s].names.push((std.path.file_name(kept_entry) ?? "").lower())
+        let now = n.clone()
+        now.sha512 = sum
+        ix.shelves[s].entries.push(Filed { path: kept_entry, note: now, next: "", sum: "" })
+    }
+    ix.home = home
+}
+
+/// Where the index of this kind is in `ix`, read now if it was not yet.
+priv fn shelf(mut ix: Index, dirs: clot.Dirs, id: str, top: str, kind: clot.Kind) -> u64 needs { std.sys.Fs } fails { clot.Fault } {
+    let home = clot.store.home(dirs, id)?
+    if ix.home != home { ix = Index { home, shelves: [], own: .None } }
+    let dir = "$top/${folder(kind)?}/.index"
+    for i in 0..ix.shelves.len() { if ix.shelves[i].dir == dir { return i } }
+    ix.shelves.push(Shelf { dir: dir.clone(), entries: filed(top, kind)?, names: listed(dir)?.map(|e| e.name.lower()) })
+    ix.shelves.len() - 1
+}
+
+/// Refuses when the player changed this addon since it came, so nothing that would replace it has to begin.
+pub fn ours(mut ix: Index, dirs: clot.Dirs, id: str, kind: clot.Kind, file: str) needs { std.sys.Fs } fails { clot.Fault } {
+    let top = root(dirs, id)?
+    let dir = checked(top, kind, file)?
+    let now = state(dir, file)?
+    if now == .Gone { return }
+    let s = shelf(mut ix, dirs, id, top, kind)?
+    let _ = unchanged(ix.shelves[s].entries, file, at(dir, file, now))?
+}
+
+/// The sum `path`, the addon `file`, has now. Refuses one that is neither what its entry says nor what a stopped update
+/// put there, because then the player changed it. Without an entry, or with another kind of sum, nobody can tell: "".
+priv fn unchanged(index: Vec<Filed>, file: str, path: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    let sums: Vec<str> = []
+    for f in index {
+        if f.note.file != file { continue }
+        if f.note.sha512.is_empty() { return "" }
+        sums.push(f.note.sha512.lower())
+        if f.next == file { sums.push(f.sum.clone()) }
+    }
+    if sums.is_empty() { return "" }
+    for s in sums { if clot.store.matches(path, .Sha512(s.clone()), 0) { return s.clone() } }
+    fail no("$path was changed after it was installed, so it is not replaced")
+}
+
+/// Writes down under which name a file of the pack lies now. Says whether the pack brought it.
+priv fn moved(mut o: Own, from: str, to: str) -> bool {
+    for i in 0..o.files.len() {
+        let p = o.files[i].clone()
+        // Stopped after this was saved, the old file is still there under the name of the pack.
+        if p.now != from && p.path != from { continue }
+        o.files[i] = Placed { path: p.path.clone(), sha512: p.sha512.clone(), now: to.clone() }
+        return true
+    }
+    false
+}
+
+/// Turns an addon on or off by adding or removing `.disabled`. Holds the instance.
+pub fn switch_addon(dirs: clot.Dirs, id: str, kind: clot.Kind, file: str, on: bool) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    clot.mrpack.recover(dirs, id)?
+    let lock = clot.library.hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let dir = checked(root(dirs, id)?, kind, file)?
+    let now = state(dir, file)?
+    let want = if on { State.On } else { State.Off }
+    if now == .Gone { fail clot.Fault { kind: .Missing, detail: "$dir/$file" } }
+    if now != want { std.sys.Fs.rename(at(dir, file, now), at(dir, file, want)) catch { e => fail index_disk(e, "$dir/$file") } }
+}
+
+/// Moves an addon to the trash and drops its index entry. Holds the instance.
+pub fn drop_addon(dirs: clot.Dirs, id: str, kind: clot.Kind, file: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { clot.Fault } {
+    drop_into(dirs, id, kind, file, clot.library.trash_dir()?)?
+}
+
+/// The file goes first: an entry left alone is removed by the same call, or by Prism.
+priv fn drop_into(dirs: clot.Dirs, id: str, kind: clot.Kind, file: str, can: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { clot.Fault } {
+    clot.mrpack.recover(dirs, id)?
+    let lock = clot.library.hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let top = root(dirs, id)?
+    let dir = checked(top, kind, file)?
+    let is = found(dir, file)?
+    if is.on || is.off { clot.library.to_trash(at(dir, file, if is.off { .Off } else { .On }), can)? }
+    // With both an on and an off copy, one click takes the copy the game does not load.
+    if !(is.on && is.off) && !forget(top, kind, file)? && !is.on && !is.off { fail clot.Fault { kind: .Missing, detail: "$dir/$file" } }
+    // The file is in the trash. That another file is damaged must not read as if it was not: only the count of
+    // materials for the picture stays old, until a change after the repair.
+    if kind == .Mod { clot.modrinth.recount(dirs, id) catch { f => if f.kind != .BadData { fail f } } }
+}
+
+/// Drops the index entry of an addon whose file is gone, both on and off. The caller holds the instance.
+pub fn forget_gone(dirs: clot.Dirs, id: str, kind: clot.Kind, file: str) needs { std.sys.Fs } fails { clot.Fault } {
+    let ix = Index.new()
+    forget_gone_in(mut ix, dirs, id, kind, file)?
+}
+
+/// `forget_gone` for many files: they share `ix`, so the index is read once.
+pub fn forget_gone_in(mut ix: Index, dirs: clot.Dirs, id: str, kind: clot.Kind, file: str) needs { std.sys.Fs } fails { clot.Fault } {
+    let top = root(dirs, id)?
+    let is = found(checked(top, kind, file)?, file)?
+    if is.on || is.off || is.dir { return }
+    let s = shelf(mut ix, dirs, id, top, kind)?
+    for f in ix.shelves[s].entries { if f.note.file == file { erase(f.path)? } }
+    ix.shelves[s].entries = ix.shelves[s].entries.filter(|f| f.note.file != file)
+}
+
+/// Copies a file of the player into the instance, never over an existing one. Holds the instance.
+pub fn add_file(dirs: clot.Dirs, id: str, kind: clot.Kind, path: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    clot.mrpack.recover(dirs, id)?
+    let lock = clot.library.hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let file = std.path.file_name(path) catch { _ => fail no("not a file: $path") }
+    let ending = if kind == .Mod { ".jar" } else { ".zip" }
+    if !file.ends_with(ending) { fail no("$file is not a $ending file") }
+    let top = root(dirs, id)?
+    let dir = checked(top, kind, file)?
+    let .Some(is) = kind_at(path)? else { fail clot.Fault { kind: .Missing, detail: path.clone() } }
+    if is != .File { fail no("$path is not a regular file") }
+    if state(dir, file)? != .Gone { fail no("$dir/$file is already there") }
+    // An entry left by a file that is gone would describe this one.
+    let _ = forget(top, kind, file)?
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = std.sys.Fs.copy_file_with(path, "$dir/$file", std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Default })?
+    } catch { e => fail if e.kind == .Exists { no("$dir/$file is already there") } else { index_disk(e, "$dir/$file") } }
+}
+
+/// The directory of a kind, once it is sure that `file` names something in it and that no link leads away.
+priv fn checked(top: str, kind: clot.Kind, file: str) -> str needs { std.sys.Fs } fails { clot.Fault } {
+    if plain(file)?.starts_with(".") { fail no("not an addon: $file") }
+    let dir = "$top/${folder(kind)?}"
+    for d in [top.clone(), dir.clone(), "$dir/.index"] { own_dir(d)? }
+    dir
+}
+
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { clot.Fault } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch { e => if e.kind == .NotFound || e.kind == .NotDir { .None } else { fail index_disk(e, path) } }
+}
+
+/// The kind and size of what the game finds there: a link counts as its target, and as a file when it leads nowhere.
+priv fn seen(path: str) -> (std.sys.FileKind, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .Symlink { return (st.kind, st.len) }
+    try {
+        let target = std.sys.Fs.lstat(std.sys.Fs.resolve(path)?)?
+        (target.kind, target.len)
+    } catch { std.sys.IoError { .. } => (std.sys.FileKind.File, 0u64) }
+}
+
+/// The kind an addon has in `addons`, so that both agree on what is a directory.
+priv fn addon_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { clot.Fault } {
+    try { .Some(seen(path)?.0) } catch { e => if e.kind == .NotFound || e.kind == .NotDir { .None } else { fail index_disk(e, path) } }
+}
+
+priv fn found(dir: str, file: str) -> Found needs { std.sys.Fs } fails { clot.Fault } {
+    let on = addon_at("$dir/$file")?
+    let is_dir = on == .Some(.Dir)
+    // `a.jar.disabled` is the addon `a.jar`, but a directory keeps its whole name.
+    if !is_dir && file.ends_with(".disabled") { return Found { on: false, off: false, dir: false } }
+    let off = addon_at("$dir/$file.disabled")?
+    Found { on: on.is_some(), off: off.is_some() && off != .Some(.Dir), dir: is_dir }
+}
+
+/// Fails where turning on or off, or replacing, would have to choose or to delete a directory.
+priv fn state(dir: str, file: str) -> State needs { std.sys.Fs } fails { clot.Fault } {
+    let is = found(dir, file)?
+    if is.dir { fail no("$dir/$file is a directory") }
+    if is.on && is.off { fail no("$dir has both $file and $file.disabled") }
+    if is.on { .On } else if is.off { .Off } else { .Gone }
+}
+
+priv fn at(dir: str, file: str, s: State) -> str { "$dir/$file${if s == .Off { ".disabled" } else { "" }}" }
+
+/// Not addons: hidden files, what a crash of `place` left, and the settings Iris keeps beside a shader.
+priv fn passed(kind: clot.Kind, name: str) -> bool {
+    if name.starts_with(".") { return true }
+    if kind == .Shader && name.ends_with(".txt") { return true }
+    let b: [u8] = name
+    let n = b.len()
+    n > 21 && name.ends_with(".tmp") && b[n - 21] == '.' && std.enc.is_lower_hex(name[n - 20..n - 4])
+}
+
+priv fn listed(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { clot.Fault } {
+    let all = std.sys.Fs.list(dir) catch { e => if e.kind == .NotFound || e.kind == .NotDir { return [] } else { fail index_disk(e, dir) } }
+    if all.len() > FILES_MAX { fail no("$dir holds more than $FILES_MAX files") }
+    all
+}
+
+/// The entries of one directory. One that cannot be read is left out, and its jar shows as if it had none.
+priv fn filed(top: str, kind: clot.Kind) -> Vec<Filed> needs { std.sys.Fs } fails { clot.Fault } {
+    let of = "$top/${folder(kind)?}"
+    let dir = "$of/.index"
+    let out: Vec<Filed> = []
+    for e in listed(dir)? {
+        if e.kind != .File || !e.name.ends_with(".pw.toml") { continue }
+        let path = "$dir/${e.name}"
+        let (note, next, sum) = try { read_note(kind, clot.store.read(path, ENTRY_MAX)?)? } catch { clot.Fault { .. } => continue }
+        // An update stopped after the old file went. The entry is that of the new one, still with the old version.
+        if !next.is_empty() && gone(of, note.file)? && !gone(of, next)? { note.file = next.clone() }
+        out.push(Filed { path, note, next, sum })
+    }
+    out
+}
+
+priv fn gone(dir: str, file: str) -> bool needs { std.sys.Fs } fails { clot.Fault } { kind_at("$dir/$file")?.is_none() && kind_at("$dir/$file.disabled")?.is_none() }
+
+/// Prism's `V1::getIndexForMod`, but an entry without a site is read too: its name is still good. After it the file
+/// and the sum an update was about to put there.
+priv fn read_note(kind: clot.Kind, raw: [u8]) -> (Note, str, str) fails { clot.Fault } {
+    let v = toml.parse_bytes_with(raw, .V1_0) catch { e => fail clot.Fault { kind: .BadData, detail: e.msg } }
+    let none = toml.Value.Table { entries: [] }
+    let down = v.get_table("download") ?? none.clone()
+    let sites = v.get_table("update") ?? none.clone()
+    let n = Note {
+        kind
+        file: plain(word(v, "filename"))?
+        name: word(v, "name")
+        side: one_of(word(v, "side"), ["client", "server", "both"])
+        url: word(down, "url")
+        sha512: if word(down, "hash-format") == "sha512" { word(down, "hash") } else { "" }
+        size: 0
+        site: .None
+        project: ""
+        version_id: ""
+        number: word(v, "x-prismlauncher-version-number")
+        channel: one_of(word(v, "x-prismlauncher-release-type").lower(), ["release", "beta", "alpha"])
+        loaders: words(v, "x-prismlauncher-loaders")
+        games: words(v, "x-prismlauncher-mc-versions")
+        locked: v.get_bool("x-prismlauncher-lock-update") ?? false
+    }
+    // Modrinth first, unlike Prism: entries of older versions of Clot have both, and the file is from Modrinth.
+    if sites.get_table("modrinth") is .Some(m) {
+        n.site = .Modrinth
+        n.project = word(m, "mod-id")
+        n.version_id = word(m, "version")
+    } else if sites.get_table("curseforge") is .Some(c) {
+        n.site = .CurseForge
+        n.project = "${c.get_int("project-id") ?? 0}"
+        n.version_id = "${c.get_int("file-id") ?? 0}"
+    }
+    let next = word(v, NEXT)
+    if next.len() < 130 || next.byte(128) != ' ' { return (n, "", "") }
+    let file = plain(next[129..next.len()].clone()) ?? ""
+    (n, file, next[0..128].clone())
+}
+
+priv fn word(v: toml.Value, key: str) -> str { v.get_str(key) ?? "" }
+
+priv fn words(v: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in v.get_array(key) ?? [] {
+        if x is toml.Value.Str { v: s } { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn one_of(s: str, of: Vec<str>) -> str { if of.contains(s) { s.clone() } else { "" } }
+
+priv fn material(s: str) -> Option<clot.Material> {
+    match s {
+        "world" => .Some(.World)
+        "speed" => .Some(.Speed)
+        "tech" => .Some(.Tech)
+        "magic" => .Some(.Magic)
+        "interface" => .Some(.Interface)
+        "library" => .Some(.Library)
+        _ => .None
+    }
+}
+
+/// The texts an entry has while its file is replaced and afterwards. `during` is empty when it described no file before.
+priv struct Text { path: str, during: str, after: str }
+
+/// Where the entry for `n` goes and its whole text, the fields of Prism's `V1::updateModIndex`. `was` is the file it
+/// describes until now and `had` the sum of that, if known. Nothing is written here, so an entry that cannot be made
+/// stops an install before it starts.
+priv fn written(dir: str, s: Shelf, n: Note, was: str, had: str) -> Text needs { std.sys.Fs } fails { clot.Fault } {
+    let path = ""
+    let index = s.entries
+    for want in [was.clone(), n.file.clone()] {
+        if path.is_empty() && index.find(|f| f.note.file == want) is .Some(f) { path = f.path.clone() }
+    }
+    if path.is_empty() {
+        for f in index {
+            // The entry of a jar that is still there stays with that jar.
+            if f.note.site == n.site && f.note.project == n.project && gone(dir, f.note.file)? {
+                path = f.path.clone()
+                break
+            }
+        }
+    }
+    let fresh = path.is_empty()
+    let text = "x-prismlauncher-dependencies = []\nx-prismlauncher-lock-update = false\n"
+    if fresh { path = new_path(s, n)? } else {
+        let raw = clot.store.read(path, ENTRY_MAX)?
+        text = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail clot.Fault { kind: .BadData, detail: path } }
+    }
+    let channel = match n.channel {
+        "release" => "Release"
+        "beta" => "Beta"
+        "alpha" => "Alpha"
+        _ => "Unknown"
+    }
+    let ops: Vec<toml.EditOp> = [
+        set("filename", n.file)
+        set("x-prismlauncher-release-type", channel)
+        set("x-prismlauncher-version-number", n.number)
+        set_all("x-prismlauncher-loaders", n.loaders)
+        set_all("x-prismlauncher-mc-versions", n.games)
+        set("download.hash-format", "sha512")
+        set("download.hash", n.sha512.lower())
+        .Del { path: NEXT, if_exists: true }
+    ]
+    if n.site == .CurseForge {
+        ops.push(set("download.mode", "metadata:curseforge"))
+        ops.push(.Del { path: "download.url", if_exists: true })
+        ops.push(.Set { path: "update.curseforge.file-id", raw_value: n.version_id.clone(), as_string: false })
+        ops.push(.Set { path: "update.curseforge.project-id", raw_value: n.project.clone(), as_string: false })
+        ops.push(.Del { path: "update.modrinth", if_exists: true })
+    } else {
+        ops.push(set("download.mode", "url"))
+        ops.push(set("download.url", n.url))
+        ops.push(set("update.modrinth.mod-id", n.project))
+        ops.push(set("update.modrinth.version", n.version_id))
+        // Prism looks for it first and would take the file for one from there.
+        ops.push(.Del { path: "update.curseforge", if_exists: true })
+    }
+    if fresh || !n.name.is_empty() { ops.push(set("name", if n.name.is_empty() { n.file } else { n.name })) }
+    if fresh || !n.side.is_empty() { ops.push(set("side", one_of(n.side, ["client", "server", "both"]))) }
+    let after = edited(path, text, ops)?
+    let during = ""
+    if index.any(|f| f.path == path && f.note.file == was) {
+        // It describes what is there now, also when that came from an update that was stopped.
+        ops = [set("filename", was), set(NEXT, "${n.sha512.lower()} ${n.file}")]
+        if !had.is_empty() { ops.push(set("download.hash", had)) }
+        during = edited(path, text, ops)?
+    }
+    Text { path, during, after }
+}
+
+priv fn edited(path: str, text: str, ops: Vec<toml.EditOp>) -> str fails { clot.Fault } {
+    let new = toml.edit_with(text, ops, .V1_0) catch { e => fail clot.Fault { kind: .BadData, detail: "$path: $e" } }
+    if new.len() > ENTRY_MAX { fail no("$path would be larger than $ENTRY_MAX bytes") }
+    new
+}
+
+priv fn set(path: str, text: str) -> toml.EditOp { .Set { path: path.clone(), raw_value: toml.format_toml_string(text), as_string: false } }
+
+priv fn set_all(path: str, all: Vec<str>) -> toml.EditOp { .Set { path: path.clone(), raw_value: "[${std.text.join(all.map(|s| toml.format_toml_string(s)), ", ")}]", as_string: false } }
+
+/// A name no entry has, in any case of letters: Prism ignores case here.
+priv fn new_path(s: Shelf, n: Note) -> str fails { clot.Fault } {
+    if s.names.len() >= FILES_MAX { fail no("${s.dir} holds $FILES_MAX files") }
+    let project = slug(n.project)
+    let name = slug(n.name)
+    for to in [name.clone(), "$name-$project", project.clone()] {
+        if !to.is_empty() && !to.starts_with("-") && !s.names.contains("$to.pw.toml") { return "${s.dir}/$to.pw.toml" }
+    }
+    fail no("${s.dir} has no free name for ${n.file}")
+}
+
+priv fn slug(s: str) -> str {
+    let out = ""
+    let gap = false
+    for c in std.bytes.of_str(s.lower()) {
+        if out.len() >= SLUG_MAX { break }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            out.push_byte(c)
+        } else { gap = true }
+    }
+    out
+}
+
+/// Removes every entry that describes `file`, and says whether there was one.
+priv fn forget(top: str, kind: clot.Kind, file: str) -> bool needs { std.sys.Fs } fails { clot.Fault } {
+    let any = false
+    for f in filed(top, kind)? {
+        if f.note.file == file {
+            erase(f.path)?
+            any = true
+        }
+    }
+    any
+}
+
+priv fn erase(path: str) needs { std.sys.Fs } fails { clot.Fault } { std.sys.Fs.remove(path) catch { e => if e.kind != .NotFound { fail index_disk(e, path) } } }

@@ -1,0 +1,184 @@
+namespace clot.sites
+
+priv const TECHNIC: str = "https://api.technicpack.net"
+/// The site answers only programs that name a build.
+priv const BUILD: str = "build=multimc"
+
+priv fn technic_slug(raw: str) -> str fails { clot.Fault } {
+    let ok = !raw.is_empty() && raw.len() <= 200
+    for c in std.bytes.of_str(raw) { if !std.text.is_ascii_alpha(c) && !(c >= '0' && c <= '9') && c != '-' && c != '_' { ok = false } }
+    if !ok { fail refused("not a pack of Technic: ${clot.mrpack.line(raw)}") }
+    raw.clone()
+}
+
+/// One list, without pages. An empty search shows what is popular.
+priv fn technic_search(q: clot.Query, job: clot.Job) -> clot.modrinth.Page needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let page = clot.modrinth.Page { hits: [], total: 0 }
+    if q.from > 0 { return page }
+    let term = q.text.trim()
+    let d = doc(if term.is_empty() { "$TECHNIC/trending?$BUILD" } else { "$TECHNIC/search?$BUILD&q=${clot.modrinth.escaped(term)}" }, job)?
+    let .Some(list) = d.root().get("modpacks") else { return page }
+    let it = list.elems()
+    while page.hits.len() < 50 && it.next(list) is .Some(x) {
+        let slug = text(x, "slug")
+        let title = clot.mrpack.line(text(x, "name"))
+        // The site itself is listed as a pack named Vanilla.
+        if title.is_empty() || slug == "vanilla" || (try technic_slug(slug)).is_err() { continue }
+        page.hits.push(clot.Hit { project: slug.clone(), slug, kind: .Pack, title, author: "", summary: "", icon: link(text(x, "iconUrl")), downloads: 0, material: .None, page: link(text(x, "url")) })
+    }
+    page.total = page.hits.len()
+    page
+}
+
+priv fn technic_home(project: str) -> str fails { clot.Fault } { "$TECHNIC/modpack/${technic_slug(project)?}?$BUILD" }
+
+/// The site answers 200 for a pack it does not have.
+priv fn technic_there(d: std.json.Doc, project: str) fails { clot.Fault } {
+    if !text(d.root(), "error").is_empty() { fail missing("the pack ${clot.mrpack.line(project)} on Technic") }
+}
+
+/// Where the pack keeps its list of mods, or nothing when it is one archive.
+priv fn solder_of(root: std.json.DocNode) -> str {
+    let url = clean(text(root, "solder"))
+    if url.is_empty() || url.ends_with("/") { url } else { "$url/" }
+}
+
+priv fn technic_releases(project: str, job: clot.Job) -> Vec<clot.Release> needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let d = doc(technic_home(project)?, job)?
+    technic_there(d, project)?
+    let root = d.root()
+    let solder = solder_of(root)
+    if solder.is_empty() {
+        let v = text(root, "version")
+        return [clot.Release { id: v.clone(), number: clot.mrpack.line(v), channel: "release", released: "", games: one(text(root, "minecraft")), loaders: [] }]
+    }
+    builds(json(clot.net.get_any("${solder}modpack/${technic_slug(project)?}", JSON_MAX, job)?, solder)?.root())
+}
+
+/// The recommended build first, then the newest.
+priv fn builds(root: std.json.DocNode) -> Vec<clot.Release> {
+    let out: Vec<clot.Release> = []
+    let best = text(root, "recommended")
+    if root.get("builds") is .Some(list) {
+        let it = list.elems()
+        while out.len() < 1000 && it.next(list) is .Some(b) {
+            let v = b.as_str() ?? ""
+            if !v.is_empty() && v != best { out.push(clot.Release { id: v.clone(), number: clot.mrpack.line(v), channel: "release", released: "", games: [], loaders: [] }) }
+        }
+    }
+    if !best.is_empty() { out.push(clot.Release { id: best.clone(), number: clot.mrpack.line(best), channel: "release", released: "", games: [], loaders: [] }) }
+    out.reverse()
+    out
+}
+
+/// What the file a pack was made with says of the game and the loader.
+priv fn technic_parts(raw: Vec<u8>, known: str) -> (str, Option<clot.Loader>, str) fails { clot.Fault } {
+    let d = json(raw, "version.json")?
+    let root = d.root()
+    let game = text(root, "inheritsFrom")
+    if game.is_empty() { game = known.clone() }
+    if game.is_empty() { game = text(root, "id") }
+    let neo = ""
+    if root.get("arguments") is .Some(a) && a.get("game") is .Some(list) {
+        let it = list.elems()
+        let next = false
+        while it.next(list) is .Some(x) {
+            let s = x.as_str() ?? ""
+            if next { neo = s.clone() }
+            next = s == "--fml.neoForgeVersion" || s == "--fml.forgeVersion"
+        }
+    }
+    if root.get("libraries") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(x) {
+            let name = text(x, "name")
+            let part = name.split(":")
+            if part.len() < 3 { continue }
+            let version = part[2]
+            match "${part[0]}:${part[1]}" {
+                "net.neoforged.fancymodloader:loader" => return (game, .Some(.NeoForge), neo)
+                "net.minecraftforge:forge" | "net.minecraftforge:fmlloader" => if version.contains("-") {
+                    // The game before it, and for some old ones behind it as well.
+                    return (game, .Some(.Forge), version.split("-")[1].clone())
+                }
+                "net.minecraftforge:minecraftforge" => return (game, .Some(.Forge), version.clone())
+                "net.fabricmc:fabric-loader" => return (game, .Some(.Fabric), version.clone())
+                "org.quiltmc:quilt-loader" => return (game, .Some(.Quilt), version.clone())
+                _ => {}
+            }
+        }
+    }
+    (game, .None, "")
+}
+
+/// Reads and removes `bin` of what was unpacked. It holds the loader, which comes from its makers instead.
+priv fn technic_loader(top: str, known: str, job: clot.Job) -> Option<(str, Option<clot.Loader>, str)> needs { std.sys.Fs } fails { clot.Fault } {
+    let bin = "$top/bin"
+    let there = std.sys.Fs.exists(bin) catch { e => fail clot.Fault { kind: .Disk, detail: "$bin: ${e.kind}" } }
+    if !there { return .None }
+    let jar = "$bin/modpack.jar"
+    let got: Option<(str, Option<clot.Loader>, str)> = .None
+    if std.sys.Fs.exists(jar) ?? false {
+        clot.store.unzip_for(jar, "$bin/jar", ["net/", "assets/", "META-INF/", "cpw/", "com/", "org/"], job)?
+        let raw = clot.store.read("$bin/jar/version.json", clot.store.TEXT_MAX) catch { f => fail if f.kind == .Missing { refused("this pack changes the files of Minecraft itself, which Clot does not do") } else { f } }
+        let game = known.clone()
+        for l in (std.sys.Fs.read_text("$bin/jar/fmlversion.properties") ?? "").lines() { if l.starts_with("fmlbuild.mcversion=") { game = l[19..l.len()].trim() } }
+        got = .Some(technic_parts(raw, game)?)
+    } else if std.sys.Fs.exists("$bin/version.json") ?? false {
+        got = .Some(technic_parts(clot.store.read("$bin/version.json", clot.store.TEXT_MAX)?, known)?)
+    }
+    std.sys.Fs.remove_tree(bin) catch { e => fail clot.Fault { kind: .Disk, detail: "$bin: ${e.kind}" } }
+    got
+}
+
+/// The authors host these packs themselves, anywhere. One archive has no sum at all: HTTPS is what there is to trust.
+priv fn technic_pack(dirs: clot.Dirs, project: str, version_id: str, name: str, job: clot.Job) -> clot.flame.Installed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let d = doc(technic_home(project)?, job)?
+    technic_there(d, project)?
+    let root = d.root()
+    let short = clot.mrpack.stage_name()?
+    let stage = "${dirs.data}/$short"
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+    let solder = solder_of(root)
+    let version = text(root, "version")
+    let known = text(root, "minecraft")
+    let archives: Vec<clot.Download> = []
+    let into: Vec<str> = []
+    if solder.is_empty() {
+        let url = clean(text(root, "url"))
+        if url.is_empty() { fail missing("the archive of this pack") }
+        archives.push(clot.Download { url, path: "$short/a/0", sum: .None, size: 0, any: true })
+        into.push("")
+    } else {
+        let home = "${solder}modpack/${technic_slug(project)?}"
+        version = version_id.clone()
+        if version.is_empty() {
+            let all = builds(json(clot.net.get_any(home, JSON_MAX, job)?, home)?.root())
+            if all.is_empty() { fail missing("a version of this pack") }
+            version = all[0].id.clone()
+        }
+        let build = json(clot.net.get_any("$home/${clot.modrinth.escaped(version)}", JSON_MAX, job)?, home)?
+        if !text(build.root(), "error").is_empty() { fail missing("this version of the pack") }
+        known = text(build.root(), "minecraft")
+        let .Some(list) = build.root().get("mods") else { fail bad("the pack has no list of mods") }
+        let it = list.elems()
+        while it.next(list) is .Some(m) {
+            if archives.len() == 5000 { fail refused("the pack has over 5000 archives") }
+            let md5 = text(m, "md5").lower()
+            archives.push(clot.Download { url: clean(text(m, "url")), path: "$short/a/${archives.len()}", sum: if md5.len() == 32 && std.enc.is_lower_hex(md5) { .Md5(md5) } else { .None }, size: 0, any: true })
+            into.push("")
+        }
+    }
+    let folders = unpacked(dirs, short, archives, into, job)?
+    let parts: Option<(str, Option<clot.Loader>, str)> = .None
+    // The first folder is the last archive, which wins.
+    for f in folders {
+        let got = technic_loader("$stage/zip/$f", known, job)?
+        if parts.is_none() { parts = got }
+    }
+    let (game, loader, raw) = parts ?? (known.clone(), Option<clot.Loader>.None, "")
+    if game.is_empty() { fail bad("the pack does not name its Minecraft") }
+    let title = text(root, "displayName")
+    let recipe = Recipe { title: if title.is_empty() { project.clone() } else { title }, version, game, loader, loader_version: raw }
+    cook(dirs, short, recipe, "technic", name, folders, [], [], [], job)?
+}

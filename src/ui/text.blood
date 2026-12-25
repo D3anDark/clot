@@ -1,0 +1,326 @@
+namespace clot.screens
+
+/// Every fixed text of the window. A missing translation does not compile.
+@derive(Copy, Eq)
+enum Word {
+    Play, Stop, Stopping, Preparing, Log, NewInstance, Loading, LoadFailed, Retry, Close, Cancel, Canceling
+    WelcomeTitle, WelcomeText, Offline, ChooseName, ToDay, ToNight
+    NeverPlayed, LogEmpty, LogWaiting, LogEnd, Running, Back
+    Name, NameHint, NameTooLong, NameControl, Version, Search, Releases, Snapshots, Old, World, Create, Creating
+    VersionsLoading, VersionsWait, VersionsFailed, VersionsNone, PickVersion
+    Forest, Snow, Desert, Nether, End, New, Open, Minimize, Maximize, Restore, CloseWindow
+    PlayOffline, PlayOfflineText, PlayerName, NameRule, NameTooShort, NameTooLongPlayer, NameBadCharacter, NameStays
+    Account, LogReading, LogGone, Now
+    UseName, Saving, Microsoft, MicrosoftNotYet, MicrosoftWhy
+    StepMetadata, StepLibraries, StepAssets, StepJava, StepStarting, StepMods, Queued
+    Mods, Worlds, Servers, Shots
+    CommonSettings, Options, SettingsLoading, SettingsFailed, FindSetting, NothingFound, On, Off, OwnValues, CommonValues, None, VarName, VarValue, VarBad, Remove
+    Loader, LoaderNone, BuildsLoading, BuildsWait, BuildsFailed, BuildsNone, Recommended
+    VersionHint, RunsNow, ChangeVersion, SameVersion, PartsGameRuns, PartsGamePrepares
+    OtherParts, OtherPartsHint, OtherPartsNone, PartNeeded, PartOwn, PartOff, Keep
+    FromPrism, PrismLooking, PrismNone, PrismFailed, PrismPick, PrismOther, ShelfLoading, ShelfFailed, ShelfNone, PickAll, PickNone, Importing, ImportAway, StepCopy
+    SharingTitle, SharingHint, SharingOn, SharingLost, SharingBusy, SharingNoFile, SharingAway, SourcePick, SourceLast, ApartTitle, ApartHint
+    TopicVolume, TopicControls, TopicCamera, TopicAccess, TopicChat, TopicLanguage, TopicPerformance
+    // Groups, copies and the trash.
+    NameEmpty, RenameHint, Group, GroupHint, NoGroup, NewGroup, GroupName, Copy, CopyHint, MakeCopy
+    Trash, MoveToTrash, Trashing, WaitGame, WaitPreparing, WaitCopy, WaitImport, WaitJob
+}
+
+fn word(lang: clot.Lang, w: Word) -> str {
+    let both: [str; 2] = match w {
+        .Play => ["Play", "Graj"],
+        .CommonSettings => ["Shared settings", "Wspólne ustawienia"],
+        .Options => ["Options", "Opcje"],
+        .SettingsLoading => ["Reading the settings.", "Wczytywanie ustawień."],
+        .SettingsFailed => ["The settings could not be read. Nothing was changed.", "Nie udało się odczytać ustawień. Nic nie zostało zmienione."],
+        .FindSetting => ["Find a setting", "Szukaj ustawienia"],
+        .NothingFound => ["No setting has that in its name.", "Żadne ustawienie nie ma tego w nazwie."],
+        .On => ["On", "Włączone"],
+        .Off => ["Off", "Wyłączone"],
+        .OwnValues => ["Own values", "Własne wartości"],
+        .CommonValues => ["Shared values", "Wspólne wartości"],
+        .None => ["None", "Brak"],
+        .VarName => ["Name", "Nazwa"],
+        .VarValue => ["Value", "Wartość"],
+        .VarBad => ["A variable needs a name of its own, without =.", "Zmienna musi mieć własną nazwę, bez znaku =."],
+        .Remove => ["Remove", "Usuń"],
+        .Loader => ["Loader", "Loader"],
+        .LoaderNone => ["The game runs without mods. Pick a loader to use them.", "Gra działa bez modów. Aby ich używać, wybierz loader."],
+        .BuildsLoading => ["Loading the loader versions", "Pobieranie wersji loadera"],
+        .BuildsWait => ["The loader versions load after the game files", "Wersje loadera wczytają się po plikach gry"],
+        .BuildsFailed => ["The loader versions did not load.", "Wersje loadera się nie wczytały."],
+        .BuildsNone => ["This loader does not support this Minecraft version. Pick another one.", "Ten loader nie wspiera tej wersji Minecrafta. Wybierz inny."],
+        .Recommended => ["Recommended", "Zalecana"],
+        .VersionHint => ["A world opened in a newer version may not open in an older one.", "Świat otwarty w nowszej wersji może nie otworzyć się w starszej."],
+        .RunsNow => ["Now", "Teraz"],
+        .ChangeVersion => ["Change version", "Zmień wersję"],
+        .SameVersion => ["The instance runs this already.", "Instancja już tego używa."],
+        .PartsGameRuns => ["The game is running. Stop it to change its parts.", "Gra działa. Zatrzymaj ją, aby zmienić jej części."],
+        .PartsGamePrepares => ["The game is starting. Its parts cannot change now.", "Gra się uruchamia. Teraz nie można zmienić jej części."],
+        .OtherParts => ["Other parts", "Inne części"],
+        .OtherPartsHint => ["What the game loads besides Minecraft and the loader.", "Co gra wczytuje oprócz Minecrafta i loadera."],
+        .OtherPartsNone => ["There are no other parts.", "Nie ma innych części."],
+        .PartNeeded => ["needed by another part", "wymaga jej inna część"],
+        .PartOwn => ["from a file in this instance", "z pliku w tej instancji"],
+        .PartOff => ["off, turn it on to remove it", "wyłączona, włącz ją, aby usunąć"],
+        .Keep => ["Keep", "Zostaw"],
+        .Stop => ["Stop", "Zatrzymaj"],
+        .Stopping => ["Stopping", "Zamykanie"],
+        .Preparing => ["Preparing", "Szykowanie"],
+        .Log => ["Log", "Log"],
+        .Mods => ["Mods", "Mody"],
+        .Worlds => ["Worlds", "Światy"],
+        .Servers => ["Servers", "Serwery"],
+        .Shots => ["Screenshots", "Zrzuty"],
+        .NewInstance => ["New instance", "Nowa instancja"],
+        .Loading => ["Loading your instances", "Wczytywanie instancji"],
+        .LoadFailed => ["Your instances could not be read", "Nie udało się odczytać instancji"],
+        .Retry => ["Try again", "Ponów"],
+        .Close => ["Close", "Zamknij"],
+        .Cancel => ["Cancel", "Anuluj"],
+        .Canceling => ["Canceling", "Anulowanie"],
+        .WelcomeTitle => ["Your first world starts here", "Tu zacznie się twój pierwszy świat"],
+        .WelcomeText => ["Pick a game version and a name. Clot downloads the rest.", "Wybierz wersję gry i nazwę. Resztę pobierze Clot."],
+        .Offline => ["offline", "offline"],
+        .Account => ["Account", "Konto"],
+        .ChooseName => ["Choose a name", "Wybierz nazwę"],
+        .ToDay => ["Day", "Dzień"],
+        .ToNight => ["Night", "Noc"],
+        .NeverPlayed => ["not played yet", "nie grana"],
+        .LogEmpty => ["Nothing here yet. The log appears after the first start.", "Jeszcze pusto. Log pojawi się po pierwszym uruchomieniu."],
+        .LogWaiting => ["Waiting for the first line", "Czekam na pierwszą linię"],
+        .LogReading => ["Reading the log", "Wczytywanie logu"],
+        .LogGone => ["No log from the last game", "Brak logu z ostatniej gry"],
+        .LogEnd => ["End", "Koniec"],
+        .Now => ["now", "teraz"],
+        .Running => ["running now", "teraz działa"],
+        .Back => ["Back", "Wróć"],
+        .Name => ["Name", "Nazwa"],
+        .NameHint => ["Up to 64 characters. Leave it empty to use the version.", "Do 64 znaków. Puste pole oznacza nazwę wersji."],
+        .NameTooLong => ["Too long. A name has up to 64 characters.", "Za długa. Nazwa ma najwyżej 64 znaki."],
+        .NameControl => ["The name holds characters that cannot be shown.", "Nazwa zawiera znaki, których nie da się pokazać."],
+        .Version => ["Version", "Wersja"],
+        .Search => ["Search, for example 26.4", "Szukaj, na przykład 26.4"],
+        .Releases => ["Releases", "Wydania"],
+        .Snapshots => ["Snapshots", "Snapshoty"],
+        .Old => ["Old", "Stare"],
+        .World => ["World", "Świat"],
+        .Create => ["Create", "Utwórz"],
+        .Creating => ["Creating", "Tworzenie"],
+        .VersionsLoading => ["Loading the version list", "Pobieranie listy wersji"],
+        .VersionsWait => ["The list loads after the game files", "Lista wczyta się po plikach gry"],
+        .VersionsFailed => ["The version list did not load.", "Lista wersji się nie wczytała."],
+        .VersionsNone => ["No version matches. Change the text or the filter.", "Brak pasującej wersji. Zmień tekst albo filtr."],
+        .PickVersion => ["Pick a version first.", "Najpierw wybierz wersję."],
+        .Forest => ["Forest", "Las"],
+        .Snow => ["Snow", "Śnieg"],
+        .Desert => ["Desert", "Pustynia"],
+        .Nether => ["Nether", "Nether"],
+        .End => ["End", "End"],
+        .New => ["new", "nowa"],
+        .Open => ["Open", "Otwórz"],
+        .Minimize => ["Minimize", "Minimalizuj"],
+        .Maximize => ["Maximize", "Maksymalizuj"],
+        .Restore => ["Restore", "Przywróć"],
+        .CloseWindow => ["Close Clot", "Zamknij Clot"],
+        .PlayOffline => ["Play offline", "Graj offline"],
+        .PlayOfflineText => ["Single player worlds and servers that do not check accounts.", "Światy jednoosobowe i serwery, które nie sprawdzają kont."],
+        .PlayerName => ["Player name", "Nazwa gracza"],
+        .NameRule => ["3 to 16 characters: letters without accents, digits and _", "3 do 16 znaków: litery bez ogonków, cyfry i _"],
+        .NameTooShort => ["Too short. Type at least 3 characters.", "Za krótka. Wpisz co najmniej 3 znaki."],
+        .NameTooLongPlayer => ["Too long. The game allows up to 16 characters.", "Za długa. Gra przyjmuje najwyżej 16 znaków."],
+        .NameBadCharacter => ["Use only a to z, digits and _. No spaces, no accents.", "Tylko litery a do z, cyfry i _. Bez spacji i ogonków."],
+        .NameStays => ["Your items on servers belong to this name. A new name starts from nothing.", "Ekwipunek na serwerach jest przypisany do nazwy. Po jej zmianie zaczynasz od zera."],
+        .UseName => ["Use this name", "Używaj tej nazwy"],
+        .Saving => ["Saving", "Zapisywanie"],
+        .Microsoft => ["Microsoft account", "Konto Microsoft"],
+        .MicrosoftNotYet => ["Not available yet. Clot waits for Microsoft to approve its sign-in.", "Jeszcze niedostępne. Clot czeka na zgodę Microsoftu na logowanie."],
+        .MicrosoftWhy => ["An account will add public servers, Realms and your own skin. Your instances and worlds stay in place.", "Z kontem dojdą serwery publiczne, Realms i własny skin. Twoje instancje i światy zostaną na miejscu."],
+        .StepMetadata => ["Reading the version", "Czytanie opisu wersji"],
+        .StepLibraries => ["Game files", "Pliki gry"],
+        .StepAssets => ["Textures and sounds", "Tekstury i dźwięki"],
+        .StepJava => ["Java", "Java"],
+        .StepStarting => ["Starting the game", "Uruchamianie gry"],
+        .StepMods => ["Mods", "Mody"],
+        .Queued => ["Getting ready", "Przygotowanie"],
+        .FromPrism => ["From Prism", "Z Prisma"],
+        .PrismLooking => ["Looking for Prism.", "Szukanie Prisma."],
+        .PrismNone => ["Prism is not in its usual folders. Start it once, then try again.", "Prisma nie ma w jego zwykłych folderach. Uruchom go raz i ponów."],
+        .PrismFailed => ["Clot could not look for Prism.", "Nie udało się poszukać Prisma."],
+        .PrismPick => ["Prism has more than one folder here. Choose the one to import from.", "Prism ma tu więcej niż jeden folder. Wybierz ten, z którego importujesz."],
+        .PrismOther => ["Other folder", "Inny folder"],
+        .ShelfLoading => ["Reading the instances.", "Wczytywanie instancji."],
+        .ShelfFailed => ["The instances in this folder could not be read. Nothing was changed.", "Nie udało się odczytać instancji z tego folderu. Nic nie zostało zmienione."],
+        .ShelfNone => ["There are no instances in this folder.", "W tym folderze nie ma instancji."],
+        .PickAll => ["Choose all", "Zaznacz wszystkie"],
+        .PickNone => ["Choose none", "Odznacz wszystkie"],
+        .Importing => ["Importing", "Importowanie"],
+        .ImportAway => ["Nothing was imported. Open From Prism to see why.", "Nic nie zaimportowano. Otwórz Z Prisma, aby zobaczyć powód."],
+        .StepCopy => ["Copying the instance", "Kopiowanie instancji"],
+        .SharingTitle => ["Game options", "Opcje gry"],
+        .SharingHint => ["Change an option in one game, and the other instances get it at their next start.", "Zmieniasz opcję w jednej grze, a inne instancje dostają ją przy następnym starcie."],
+        .SharingOn => ["Same options in all instances", "Te same opcje wszędzie"],
+        .SharingLost => ["The change was not saved.", "Zmiana nie została zapisana."],
+        .SharingBusy => ["Not saved, because a game or another Clot is using the shared options. Try again in a moment.", "Nie zapisano, bo gra albo drugi Clot używa wspólnych opcji. Ponów za chwilę."],
+        .SharingNoFile => ["This instance has no saved options yet. Start it once or choose another.", "Ta instancja nie ma jeszcze zapisanych opcji. Uruchom ją raz albo wybierz inną."],
+        .SharingAway => ["The shared game options were not saved. Try again at the top of Shared settings.", "Wspólne opcje gry nie zostały zapisane. Ponów na górze Wspólnych ustawień."],
+        .SourcePick => ["Choose whose options to start with. They replace those of the other instances at their next start.", "Wybierz, czyje opcje będą na początek. Zastąpią opcje innych instancji przy ich następnym starcie."],
+        .SourceLast => ["played last", "ostatnio grana"],
+        .ApartTitle => ["Stay apart", "Osobno"],
+        .ApartHint => ["These instances keep options of their own.", "Te instancje mają własne opcje."],
+        .TopicVolume => ["Volume and music", "Głośność i muzyka"],
+        .TopicControls => ["Keys and mouse", "Klawisze i mysz"],
+        .TopicCamera => ["Camera and field of view", "Kamera i pole widzenia"],
+        .TopicAccess => ["Accessibility and subtitles", "Ułatwienia dostępu i napisy"],
+        .TopicChat => ["Chat", "Czat"],
+        .TopicLanguage => ["Language", "Język"],
+        .TopicPerformance => ["Graphics and performance", "Grafika i wydajność"],
+        .NameEmpty => ["Type a name first.", "Najpierw wpisz nazwę."],
+        .RenameHint => ["Shown in Clot and Prism. The folder keeps its name.", "Widać ją w Clocie i Prismie. Folder zachowa swoją nazwę."],
+        .Group => ["Group", "Grupa"],
+        .GroupHint => ["Instances of one group stand together on Home.", "Instancje z jednej grupy stoją razem na stronie głównej."],
+        .NoGroup => ["No group", "Bez grupy"],
+        .NewGroup => ["Name of a new group", "Nazwa nowej grupy"],
+        .GroupName => ["Group name", "Nazwa grupy"],
+        .Copy => ["Copy", "Kopia"],
+        .CopyHint => ["A second instance with the same worlds, mods and settings.", "Druga instancja z tymi samymi światami, modami i ustawieniami."],
+        .MakeCopy => ["Make a copy", "Utwórz kopię"],
+        .Trash => ["Trash", "Kosz"],
+        .MoveToTrash => ["Move to trash", "Przenieś do kosza"],
+        .Trashing => ["Moving to the trash.", "Przenoszenie do kosza."],
+        .WaitGame => ["The game is running. Stop it first.", "Gra działa. Najpierw ją zatrzymaj."],
+        .WaitPreparing => ["A game is being prepared. Wait for it or cancel it.", "Trwa szykowanie gry. Poczekaj albo je anuluj."],
+        .WaitCopy => ["A copy is being made. Wait for it or cancel it.", "Trwa kopiowanie. Poczekaj albo je anuluj."],
+        .WaitImport => ["An import is running. Wait for it or cancel it.", "Trwa importowanie. Poczekaj albo je anuluj."],
+        .WaitJob => ["A job is under way. Wait until it is done.", "Trwa inne zadanie. Poczekaj, aż się skończy."],
+    }
+    both[if lang == .En { 0u64 } else { 1u64 }].clone()
+}
+
+/// What happened and what to do next, in two sentences.
+fn fault_text(lang: clot.Lang, k: clot.FaultKind) -> str {
+    let both: [str; 2] = match k {
+        .Offline => ["No working connection. Check the network and try again.", "Brak działającego połączenia. Sprawdź sieć i ponów."],
+        .BadData => ["A file came damaged. Try again to download it once more.", "Plik przyszedł uszkodzony. Ponów, aby pobrać go jeszcze raz."],
+        .Disk => ["Clot cannot read or write its files. Check free space and permissions.", "Clot nie może czytać lub pisać plików. Sprawdź wolne miejsce i uprawnienia."],
+        .Missing => ["Something needed is gone. Try again, or make a new instance.", "Brakuje potrzebnej rzeczy. Ponów albo utwórz nową instancję."],
+        .Refused => ["Clot refused this. Change it as described and try again.", "Clot tego nie przyjął. Popraw według opisu i ponów."],
+        .NoJava => ["No matching Java. Install the version below or pick another game version.", "Brak pasującej Javy. Zainstaluj wersję podaną niżej albo wybierz inną wersję gry."],
+        .Busy => ["This instance is already running. Stop it first.", "Ta instancja już działa. Najpierw ją zatrzymaj."],
+        .Canceled => ["Canceled.", "Anulowano."],
+    }
+    both[if lang == .En { 0u64 } else { 1u64 }].clone()
+}
+
+fn name_text(lang: clot.Lang, e: clot.auth.NameError) -> str {
+    word(lang, match e { .TooShort => .NameTooShort, .TooLong => .NameTooLongPlayer, .BadCharacter => .NameBadCharacter })
+}
+
+/// Polish needs three forms: 1 minuta, 2 minuty, 5 minut.
+fn plural(n: u64, one: str, few: str, many: str) -> str {
+    let ones = n % 10
+    let tens = n / 10 % 10
+    if n == 1 { return "$n $one" }
+    if ones >= 2 && ones <= 4 && tens != 1 { return "$n $few" }
+    "$n $many"
+}
+
+fn ago(lang: clot.Lang, then_ms: u64, now_ms: u64) -> str {
+    if then_ms == 0 { return word(lang, .NeverPlayed) }
+    let en = lang == .En
+    // A clock set back must not underflow.
+    let min = if now_ms > then_ms { (now_ms - then_ms) / 60000 } else { 0u64 }
+    if min == 0 { return if en { "just now" } else { "przed chwilą" } }
+    let h = min / 60
+    let d = h / 24
+    let span = if h == 0 {
+        if en { english(min, "minute") } else { plural(min, "minutę", "minuty", "minut") }
+    } else if d == 0 {
+        if en { english(h, "hour") } else { plural(h, "godzinę", "godziny", "godzin") }
+    } else if d < 30 {
+        if en { english(d, "day") } else { plural(d, "dzień", "dni", "dni") }
+    } else if d < 365 {
+        if en { english(d / 30, "month") } else { plural(d / 30, "miesiąc", "miesiące", "miesięcy") }
+    } else {
+        if en { english(d / 365, "year") } else { plural(d / 365, "rok", "lata", "lat") }
+    }
+    if en { "$span ago" } else { "$span temu" }
+}
+
+fn english(n: u64, unit: str) -> str { if n == 1 { "1 $unit" } else { "$n ${unit}s" } }
+
+/// Play time in one unit, for a narrow column.
+fn hours(s: u64) -> str { if s >= 3600 { "${s / 3600} h" } else if s >= 60 { "${s / 60} min" } else { "" } }
+
+/// How many instances there are and how long they were played.
+fn total(lang: clot.Lang, count: u64, played_s: u64) -> str {
+    let many = if lang == .En { english(count, "instance") } else { plural(count, "instancja", "instancje", "instancji") }
+    let time = hours(played_s)
+    if time.is_empty() { many } else if lang == .En { "$many, $time in all" } else { "$many, razem $time" }
+}
+
+fn files(lang: clot.Lang, done: u64, total: u64) -> str {
+    if lang == .En { "$done of $total" } else { "$done z $total" }
+}
+
+/// What happened with its next step, and the detail under it.
+fn trouble_text(lang: clot.Lang, t: Trouble) -> str {
+    let en = lang == .En
+    match t {
+        .Fault(f) => fault_text(lang, f.kind),
+        .Crash { name, code } => if en { "$name closed with error $code. Its log says why." } else { "$name: gra zamknęła się z błędem $code. Przyczyna jest w logu." },
+        .Told(what) => what.clone(),
+        .Lost(name) => if en { "$name stopped without a result. Read its log, then start it again." } else { "$name: gra zniknęła bez wyniku. Zajrzyj do logu i uruchom ją ponownie." },
+        .Full => if en { "Clot is still busy with earlier work. Wait a moment and try again." } else { "Clot kończy wcześniejsze zadania. Poczekaj chwilę i ponów." },
+    }
+}
+
+fn import_text(lang: clot.Lang, n: u64) -> str {
+    let what = if lang == .En { "Import" } else { "Importuj" }
+    if n == 0 { what } else { "$what $n" }
+}
+
+fn importing_text(lang: clot.Lang, n: u64) -> str {
+    if lang == .En { "Importing ${english(n, "instance")}" } else { "Importowanie: ${plural(n, "instancja", "instancje", "instancji")}" }
+}
+
+fn chosen_text(lang: clot.Lang, n: u64, of: u64) -> str { if lang == .En { "$n of $of chosen" } else { "Wybrano $n z $of" } }
+
+/// Why an import failed. It brings all of the chosen instances or none.
+fn import_fault(lang: clot.Lang, k: clot.FaultKind, name: str) -> str {
+    let both: [str; 2] = match k {
+        .Busy => ["Nothing was imported, because $name is running in Prism. Close its game and try again.", "Nic nie zaimportowano, bo $name działa w Prismie. Zamknij tę grę i ponów."],
+        .Disk => ["Nothing was imported. Check free space and permissions, then try again.", "Nic nie zaimportowano. Sprawdź wolne miejsce i uprawnienia, potem ponów."],
+        .Offline | .BadData | .Missing | .Refused | .NoJava | .Canceled => ["Nothing was imported. The reason is below. If it names an instance, leave it out and try again.", "Nic nie zaimportowano. Powód jest niżej. Jeśli wskazuje instancję, pomiń ją i ponów."],
+    }
+    both[if lang == .En { 0u64 } else { 1u64 }].clone()
+}
+// Groups, copies and the trash.
+
+/// The end of the name of the copy number `n`.
+fn copy_mark(lang: clot.Lang, n: u64) -> str {
+    let what = if lang == .En { "copy" } else { "kopia" }
+    if n == 1 { " ($what)" } else { " ($what $n)" }
+}
+
+fn copied_text(lang: clot.Lang, name: str) -> str { if lang == .En { "Copied as $name" } else { "Skopiowano jako $name" } }
+
+fn refused_text(lang: clot.Lang, why: str) -> str { if lang == .En { "Not saved: $why" } else { "Nie zapisano: $why" } }
+
+/// Whom a new name of the group touches.
+fn group_hint(lang: clot.Lang, count: u64) -> str {
+    if lang == .En { "Renames the group for ${english(count, "instance")}. A name that another group has joins the two." } else { "Zmienia nazwę grupy (${plural(count, "instancja", "instancje", "instancji")}). Nazwa innej grupy połączy obie." }
+}
+
+/// The header of a group read aloud.
+fn group_said(lang: clot.Lang, name: str, count: u64, hidden: bool) -> str {
+    let many = total(lang, count, 0)
+    if lang == .En { "Group $name, $many, ${if hidden { "folded" } else { "unfolded" }}" } else { "Grupa $name, $many, ${if hidden { "zwinięta" } else { "rozwinięta" }}" }
+}
+
+/// What the trash does, with the name of the instance once it is about to happen.
+fn trash_text(lang: clot.Lang, name: str) -> str {
+    if lang == .En { "${if name.is_empty() { "The instance" } else { name }} goes to the trash of your system with its worlds, mods and screenshots. You can restore it from there." } else { "${if name.is_empty() { "Instancja" } else { name }} trafi do kosza systemu razem ze światami, modami i zrzutami ekranu. Stamtąd da się ją przywrócić." }
+}
+
+fn trash_it(lang: clot.Lang, name: str) -> str { if lang == .En { "Move $name to trash" } else { "Do kosza: $name" } }

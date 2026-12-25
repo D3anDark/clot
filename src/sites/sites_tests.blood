@@ -1,0 +1,188 @@
+namespace clot.sites
+
+priv const GAME: str = "1.12.2"
+
+priv fn js(s: str) -> str { s.replace("'", "\"") }
+
+priv fn sum256(text: str) -> str {
+    let s = std.crypto.Sha256.new()
+    s.update(std.bytes.of_str(text))
+    std.enc.hex_str(s.finish())
+}
+
+priv fn sum512(text: str) -> str { std.enc.hex_str(std.crypto.sha512(std.bytes.of_str(text))) }
+
+priv fn md5(body: [u8]) -> str {
+    let m = clot.store.Md5.new()
+    m.update(body)
+    clot.store.Md5.finish(move m)
+}
+
+/// Forge 14.23.5.2860, recommended, and .2847 of the metadata.
+priv fn forge() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    let list = js("{'versions':[${std.text.join(["{'version':'$v','recommended':${v == "14.23.5.2860"},'releaseTime':'2020-01-01T00:00:00+00:00','sha256':'00','requires':[{'uid':'net.minecraft','equals':'$GAME'}]}" for v in ["14.23.5.2847", "14.23.5.2860"]], ",")}]}")
+    http.ClientStubCtrl.on_get("/v1/index.json", 200, js("{'packages':[{'uid':'net.minecraftforge','sha256':'${sum256(list)}'}]}"))
+    http.ClientStubCtrl.on_get("/v1/net.minecraftforge/index.json", 200, list)
+}
+
+priv fn zipped(inner: Vec<(str, str)>) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    for (at, body) in inner { a.put(at, std.bytes.of_str(body), .Deflated)? }
+    a.to_bytes()
+}
+
+priv fn raw_at(path: str, body: Vec<u8>) needs { http.ClientStubCtrl } { http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path.clone() }, 200, body.clone()) }
+
+priv fn holds(top: str, want: Vec<(str, str)>) needs { std.sys.Fs, std.test.Asserts } {
+    for (path, body) in want { std.r#test.assert_msg((std.sys.Fs.read_text("$top/$path") ?? "none") == body, path) }
+}
+
+priv fn why(r: Result<clot.flame.Installed, clot.Fault>) -> str {
+    match r {
+        .Ok(x) => "installed ${x.id}"
+        .Err(f) => "${f.kind} ${f.detail}"
+    }
+}
+
+test "addresses as sites write them" {
+    for (raw, want) in [("http://a.org/x y.jar", "https://a.org/x%20y.jar"), ("https://a.org/a%20b[1]#c.jar", "https://a.org/a%20b%5B1%5D%23c.jar"), ("https://a.org/50%.zip?dl=1&x=2", "https://a.org/50%25.zip?dl=1&x=2"), ("https://a.org/é", "https://a.org/%C3%A9"), ("https://a.org/%aé", "https://a.org/%25a%C3%A9")] {
+        std.r#test.assert_msg(clean(raw) == want, "$raw: ${clean(raw)}")
+    }
+    assert link("javascript:alert(1)").is_empty() && link("https://a.org/x y").is_empty()
+}
+
+test "a pack of FTB becomes an instance" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.with_prefix("clot-ftb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        forge()
+        let home = "/v1/modpacks/public/modpack"
+        http.ClientStubCtrl.on_get("$home/7", 200, js("{'id':7,'name':'Test Pack','versions':[{'id':70,'name':'1.0','type':'Release','updated':1600000000,'targets':[]},{'id':71,'name':'1.1','type':'Beta','updated':1700000000,'targets':[{'type':'game','name':'minecraft','version':'$GAME'}]}]}"))
+        let one = "'sha1':'','hashes':{'sha512':'${sum512("A")}'},'size':1,'url':'https://cdn.feed-the-beast.com/a.jar'"
+        let two = "'sha1':'','hashes':{'sha512':'${sum512("C")}'},'size':1,'url':'https://edge.forgecdn.net/files/c d.cfg'"
+        let files: Vec<str> = ["{'path':'./mods/','name':'a.jar',$one}", "{'path':'./config/x','name':'c.cfg',$two}", "{'path':'./','name':'run.sh','serveronly':true,'url':'https://cdn.feed-the-beast.com/gone'}", "{'path':'./mods','name':'hand.jar','url':'','curseforge':{'project':99,'file':1}}"]
+        let version = js("{'name':'1.0','targets':[{'type':'game','name':'minecraft','version':'$GAME'},{'type':'modloader','name':'forge','version':'14.23.5.2847'}],'files':[${std.text.join(files, ",")}]}")
+        http.ClientStubCtrl.on_get("$home/7/70", 200, version)
+        http.ClientStubCtrl.on_get("/a.jar", 200, "A")
+        http.ClientStubCtrl.on_get("/files/c%20d.cfg", 200, "C")
+
+        // The newest finished version, not the beta.
+        let got = get_pack(dirs, .Ftb, "7", "", "", job)?
+        holds(clot.content.root(dirs, got.id)?, [("mods/a.jar", "A"), ("config/x/c.cfg", "C"), ("run.sh", "none")])
+        assert got.manual == [clot.Manual { name: "hand.jar", sha1: "", page: "https://www.curseforge.com/projects/99", folder: "mods" }]
+        let pack = std.sys.Fs.read_text("${dirs.data}/instances/${got.id}/mmc-pack.json")?
+        assert pack.contains("14.23.5.2847") && pack.contains(GAME)
+        assert releases(dirs, .Ftb, "7", .Pack, "", job)?[0].number == "1.1"
+
+        http.ClientStubCtrl.on_get("$home/8", 200, js("{'status':'error','message':'Modpack not found'}"))
+        assert why(try get_pack(dirs, .Ftb, "8", "", "", job)).starts_with("FaultKind.Missing")
+        assert why(try get_pack(dirs, .Ftb, "../8", "", "", job)).starts_with("FaultKind.Refused")
+        http.ClientStubCtrl.on_get("$home/7/71", 200, version.replace("./config/x", "../../x"))
+        assert why(try get_pack(dirs, .Ftb, "7", "71", "", job)).starts_with("FaultKind.Refused")
+        assert std.sys.Fs.list("${dirs.data}/instances")?.len() == 1
+    }
+}
+
+test "a pack of ATLauncher becomes an instance" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.with_prefix("clot-atl")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        forge()
+        let top = "/containers/atl"
+        let versions = "'versions':[{'version':'2.0','minecraft':'$GAME'},{'version':'1.0','minecraft':'$GAME'},{'version':'0.9','minecraft':'$GAME'}]"
+        http.ClientStubCtrl.on_get("$top/launcher/json/packsnew.json", 200, js("[{'position':2,'name':'Other','type':'public',$versions},{'position':1,'name':'My Pack!','type':'public','description':'d',$versions},{'position':0,'name':'Closed','type':'private',$versions}]"))
+        let found = search(dirs, clot.Query { site: .AtLauncher, kind: .Pack, text: "", instance: "", from: 0 }, job)?
+        assert found.total == 2 && found.hits[0].project == "MyPack" && found.hits[1].title == "Other"
+
+        let extra = zipped([("e.cfg", "from archive"), ("deep/f.cfg", "F")])?
+        let configs = zipped([("config/e.cfg", "from configs"), ("config/g.cfg", "G")])?
+        let mods: Vec<str> = [
+            "{'name':'F','type':'forge','version':'$GAME-14.23.5.2847','file':'forge.jar','url':'x','download':'server'}"
+            "{'name':'A','type':'mods','file':'a.jar','url':'packs/a b.jar','md5':'${md5(std.bytes.of_str("A"))}','filesize':1,'download':'server'}"
+            "{'name':'D','type':'dependency','file':'d.jar','url':'https://some.example.org/d.jar','md5':'${md5(std.bytes.of_str("D"))}','filesize':9,'download':'direct'}"
+            "{'name':'Gone','type':'mods','file':'gone.jar','url':'https://some.example.org/gone.jar','website':'https://gone.example.org/','download':'direct'}"
+            "{'name':'Hand','type':'mods','file':'hand.jar','url':'https://hand.example.org/get','download':'browser'}"
+            "{'name':'S','type':'mods','file':'s.jar','url':'s.jar','download':'server','client':false}"
+            "{'name':'O','type':'mods','file':'o.jar','url':'o.jar','download':'server','optional':true}"
+            "{'name':'E','type':'extract','extractTo':'root','extractFolder':'%s%config','file':'e.zip','url':'e.zip','md5':'${md5(extra)}','download':'server'}"
+        ]
+        let body = js("{'minecraft':'$GAME','configs':{'filesize':${configs.len()}},'mods':[${std.text.join(mods, ",")}]}")
+        http.ClientStubCtrl.on_get("$top/packs/MyPack/versions/2.0/Configs.json", 200, body)
+        raw_at("$top/packs/MyPack/versions/2.0/Configs.zip", configs)
+        raw_at("$top/e.zip", extra)
+        http.ClientStubCtrl.on_get("$top/packs/a%20b.jar", 200, "A")
+        http.ClientStubCtrl.on_get("/d.jar", 200, "D")
+        http.ClientStubCtrl.on_get("/gone.jar", 404, "")
+
+        let got = get_pack(dirs, .AtLauncher, "MyPack", "", "", job)?
+        holds(clot.content.root(dirs, got.id)?, [("mods/a.jar", "A"), ("mods/$GAME/d.jar", "D"), ("config/e.cfg", "from archive"), ("config/deep/f.cfg", "F"), ("config/g.cfg", "G"), ("mods/s.jar", "none"), ("mods/o.jar", "none")])
+        assert got.manual.len() == 2
+        assert got.manual.any(|m| m.name == "gone.jar" && m.page == "https://gone.example.org/") && got.manual.any(|m| m.name == "hand.jar" && m.page == "https://hand.example.org/get")
+        assert std.sys.Fs.read_text("${dirs.data}/instances/${got.id}/mmc-pack.json")?.contains("14.23.5.2847")
+
+        // A mod with another sum is no mod of this pack.
+        http.ClientStubCtrl.on_get("$top/packs/MyPack/versions/1.0/Configs.json", 200, body.replace(md5(std.bytes.of_str("A")), md5(std.bytes.of_str("B"))))
+        raw_at("$top/packs/MyPack/versions/1.0/Configs.zip", configs)
+        assert why(try get_pack(dirs, .AtLauncher, "MyPack", "1.0", "", job)).starts_with("FaultKind.BadData")
+        http.ClientStubCtrl.on_get("$top/packs/MyPack/versions/0.9/Configs.json", 200, body.replace("\"type\":\"dependency\"", "\"type\":\"jar\""))
+        assert why(try get_pack(dirs, .AtLauncher, "MyPack", "0.9", "", job)).contains("changes the files of Minecraft")
+        assert std.sys.Fs.list("${dirs.data}/instances")?.len() == 1
+    }
+}
+
+test "packs of Technic become instances" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp } {
+        let t = std.r#test.TempDir.with_prefix("clot-technic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        forge()
+        let version = js("{'inheritsFrom':'$GAME','libraries':[{'name':'net.minecraftforge:forge:$GAME-14.23.5.2847'}]}")
+        let jar = zipped([("version.json", version), ("net/minecraft/A.class", "x")])?
+        let base = zip.Archive.new()
+        base.put("bin/modpack.jar", jar, .Deflated)?
+        base.put("config/a.cfg", std.bytes.of_str("old"), .Deflated)?
+        let first = base.to_bytes()
+        let second = zipped([("mods/m.jar", "M"), ("config/a.cfg", "new")])?
+        http.ClientStubCtrl.on_get("/modpack/solder", 200, js("{'name':'solder','displayName':'By Solder','solder':'http://solder.example.org/api','minecraft':'9'}"))
+        http.ClientStubCtrl.on_get("/api/modpack/solder", 200, js("{'recommended':'1.0','latest':'2.0','builds':['0.9','1.0','2.0']}"))
+        http.ClientStubCtrl.on_get("/api/modpack/solder/1.0", 200, js("{'minecraft':'$GAME','mods':[{'name':'base','md5':'${md5(first)}','url':'http://files.example.org/base.zip','filesize':'12'},{'name':'m','md5':'${md5(second)}','url':'https://files.example.org/m.zip'}]}"))
+        raw_at("/base.zip", first)
+        raw_at("/m.zip", second)
+        let all = releases(dirs, .Technic, "solder", .Pack, "", job)?
+        assert all[0].id == "1.0" && all[1].id == "2.0" && all.len() == 3
+        let got = get_pack(dirs, .Technic, "solder", "", "", job)?
+        holds(clot.content.root(dirs, got.id)?, [("mods/m.jar", "M"), ("config/a.cfg", "new"), ("bin/modpack.jar", "none"), ("bin/version.json", "none")])
+        let parts = std.sys.Fs.read_text("${dirs.data}/instances/${got.id}/mmc-pack.json")?
+        assert parts.contains("14.23.5.2847") && parts.contains(GAME)
+
+        http.ClientStubCtrl.on_get("/modpack/one", 200, js("{'name':'one','displayName':'One','url':'https://files.example.org/base.zip','version':'3','minecraft':'$GAME','solder':null}"))
+        let one = get_pack(dirs, .Technic, "one", "", "", job)?
+        holds(clot.content.root(dirs, one.id)?, [("config/a.cfg", "old")])
+
+        raw_at("/jar.zip", { let a = zip.Archive.new(); a.put("bin/modpack.jar", zipped([("abc.class", "x")])?, .Deflated)?; a.to_bytes() })
+        for (slug, url, want) in [("jarmod", "https://files.example.org/jar.zip", "changes the files of Minecraft"), ("home", "http://192.168.1.1/a.zip", "Refused")] {
+            http.ClientStubCtrl.on_get("/modpack/$slug", 200, js("{'name':'$slug','displayName':'J','url':'$url','version':'3','minecraft':'$GAME'}"))
+            let said = why(try get_pack(dirs, .Technic, slug, "", "", job))
+            std.r#test.assert_msg(said.contains(want), said)
+        }
+        assert std.sys.Fs.list("${dirs.data}/instances")?.len() == 2
+    }
+}
+
+test "what the file of a Technic pack says of its loader" {
+    for (raw, want) in [
+        ("{'inheritsFrom':'1.7.10','libraries':[{'name':'net.minecraftforge:forge:1.7.10-10.13.4.1614-1.7.10'}]}", ("1.7.10", Option.Some(clot.Loader.Forge), "10.13.4.1614"))
+        ("{'inheritsFrom':'1.21.1','libraries':[{'name':'net.neoforged.fancymodloader:loader:4'}],'arguments':{'game':['--fml.neoForgeVersion','21.1.9']}}", ("1.21.1", Option.Some(clot.Loader.NeoForge), "21.1.9"))
+        ("{'inheritsFrom':'1.20.1','libraries':[{'name':'net.fabricmc:fabric-loader:0.15.0'}]}", ("1.20.1", Option.Some(clot.Loader.Fabric), "0.15.0"))
+        ("{'id':'1.6.4'}", ("1.6.4", Option<clot.Loader>.None, ""))
+    ] { assert technic_parts(std.bytes.of_str(js(raw)), "")? == want }
+}

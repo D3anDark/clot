@@ -1,0 +1,180 @@
+namespace clot.jar
+
+// Decides from what the jars say. A false alarm is worse than a missed one, so doubt means silence.
+
+/// A switched-on file. A jar that only carries others is an `About` without an id. `sure` is false when
+/// some of it could not be read, which may be the part for this loader.
+pub struct Held { pub file: str, pub mods: Vec<About>, pub sure: bool }
+
+/// What else the decision depends on. `whole` is false when some jar was not read in full or mods may come from
+/// elsewhere, `strict` when the player has not told the loader to ignore requirements. `runs` are the loaders'
+/// own ids with their versions.
+pub struct Setting { pub game: str, pub loaders: Vec<clot.Loader>, pub whole: bool, pub strict: bool, pub runs: Vec<(str, str)> = [] }
+
+priv struct Top { key: str, file: u64, mod: u64 }
+
+/// Reports about one file. More help nobody.
+priv const TOLD_MAX: u64 = 50
+
+/// Provided by the game or a loader.
+priv const BUILT_IN: [str; 12] = ["minecraft", "java", "fabricloader", "fabric_loader", "quilt_loader", "forge", "neoforge", "fml", "javafml", "lowcodefml", "mixinextras", "mcp"]
+
+/// For finding what is provided, where a match too many only means silence: Forge ignores case, and Sinytra Connector turns the dashes of Fabric ids into underscores.
+priv fn key(id: str) -> str { id.lower().replace("-", "_") }
+
+/// The loaders whose mods run here, first the one whose description counts.
+priv fn native(s: Setting) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in s.loaders {
+        match l {
+            .Fabric => out.push("fabric")
+            .Quilt => {
+                out.push("quilt")
+                out.push("fabric")
+            }
+            .Forge => out.push("forge")
+            .NeoForge => {
+                // Up to 1.20.4 it read the same file as Forge.
+                if fits("[1.20.5,)", s.game, "neoforge") != .Some(true) || !plain_version(s.game) { out.push("forge") }
+                out.push("neoforge")
+            }
+        }
+    }
+    out
+}
+
+/// Whether the mod rules out the version of the game.
+priv fn shut_out(a: About, game: str) -> bool {
+    let loader = a.loaders[0]
+    a.needs.any(|w: Wants| key(w.id) == "minecraft" && fits(w.range, game, loader) == .Some(false)) || a.breaks.any(|w: Wants| key(w.id) == "minecraft" && fits(w.range, game, loader) == .Some(true))
+}
+
+pub fn judge(files: Vec<Held>, s: Setting) -> Vec<clot.Trouble> {
+    let out: Vec<clot.Trouble> = []
+    let native = native(s)
+    // Without a loader the game does not look at the mods at all.
+    if native.is_empty() { return out }
+    let ids: Vec<str> = []
+    // Without a version, and some of them only nested.
+    let provided: Vec<str> = []
+    for f in files {
+        for a in f.mods {
+            ids.push(key(a.id))
+            for p in a.provides {
+                ids.push(key(p))
+                provided.push(key(p))
+            }
+        }
+    }
+    ids.sort()
+    provided.sort()
+    // Sinytra Connector runs Fabric mods on Forge and NeoForge, Kilt runs Forge mods on Fabric. They
+    // rename ids and lift requirements, so what such a guest asks for is not checked.
+    let guests: Vec<str> = []
+    if native.contains("fabric") {
+        if found(ids, "kilt") { guests.push("forge") }
+    } else if found(ids, "connector") || found(ids, "connectormod") { guests.push("fabric") }
+    let old_forge = native == ["forge"] && fits("[1.13,)", s.game, "forge") != .Some(true)
+
+    // Per file its description that counts, empty for a file nothing certain is known about.
+    let used: Vec<Vec<About>> = []
+    let tops: Vec<Top> = []
+    let ousted: Vec<bool> = []
+    for i in 0..files.len() {
+        let mods = files[i].mods
+        let mine: Vec<About> = []
+        let open = 0u64
+        let shut = 0u64
+        for l in native {
+            let these = mods.filter(|a: About| a.loaders.contains(l))
+            if these.is_empty() { continue }
+            if these.any(|a: About| shut_out(a, s.game)) { shut += 1 } else { open += 1 }
+            if mine.is_empty() { mine = these }
+        }
+        for j in 0..mine.len() { tops.push(Top { key: mine[j].id.lower(), file: i, mod: j }) }
+        let file = files[i].file.clone()
+        let sure = files[i].sure
+        let known = sure && !mods.is_empty() && mods.all(|a: About| !a.loaders.is_empty() && !a.loaders.any(|l: str| native.contains(l) || guests.contains(l)))
+        let wrong = sure && s.strict && plain_version(s.game) && open == 0 && shut > 0
+        if known { out.push(.WrongLoader { file }) } else if wrong { out.push(.WrongVersion { file }) }
+        used.push(mine)
+        ousted.push(wrong)
+    }
+    tops.sort_by { a, b => a.key.cmp(b.key) }
+
+    twice(files, used, tops, old_forge, mut out)
+    if !s.strict { return out }
+    for i in 0..files.len() {
+        let file = files[i].file
+        if ousted[i] { continue }
+        let told: Vec<str> = []
+        for a in used[i] {
+            // Mods for old Forge may name themselves only in their code.
+            if !old_forge {
+                for w in a.needs {
+                    let id = key(w.id)
+                    if told.contains(id) || told.len() == TOLD_MAX { continue }
+                    let have = if s.runs.find_index(|r| r.0 == id) is .Some(r) { s.runs[r].1.clone() } else if s.whole && !found(provided, id) { present(used, tops, w, a.loaders[0]) } else { "" }
+                    if !have.is_empty() && files[i].sure && fits(w.range, have, a.loaders[0]) == .Some(false) {
+                        out.push(.Unmet { file: file.clone(), needs: w.id.clone(), range: w.range.clone(), have })
+                    } else if s.whole && !BUILT_IN.any(|b: str| b == id) && !found(ids, id) {
+                        out.push(.Missing { file: file.clone(), needs: w.id.clone(), project: "" })
+                    } else { continue }
+                    told.push(id)
+                }
+            }
+            for w in a.breaks {
+                let id = w.id.lower()
+                let t = std.slice.partition_point(tops, |t: Top| t.key.cmp(id) == .Less)
+                if t == tops.len() || tops[t].key != id || tops[t].file == i { continue }
+                let other = used[tops[t].file][tops[t].mod]
+                if fits(w.range, other.version, a.loaders[0]) != .Some(true) { continue }
+                let name = files[tops[t].file].file
+                if told.contains(name) || told.len() == TOLD_MAX { continue }
+                out.push(.Incompatible { file: file.clone(), other: name.clone() })
+                told.push(name.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The version of the mod `w` asks for, or "" when there is none or one that is not certainly wrong.
+priv fn present(used: Vec<Vec<About>>, tops: Vec<Top>, w: Wants, loader: str) -> str {
+    let id = w.id.lower()
+    let at = std.slice.partition_point(tops, |t: Top| t.key.cmp(id) == .Less)
+    let out = ""
+    while at < tops.len() && tops[at].key == id {
+        out = used[tops[at].file][tops[at].mod].version.clone()
+        if fits(w.range, out, loader) != .Some(false) { return "" }
+        at += 1
+    }
+    out
+}
+
+/// One id in several files.
+priv fn twice(files: Vec<Held>, used: Vec<Vec<About>>, tops: Vec<Top>, old_forge: bool, mut out: Vec<clot.Trouble>) {
+    let i = 0u64
+    while i < tops.len() {
+        let first = tops[i]
+        let same: Vec<str> = [files[first.file].file.clone()]
+        let last = first.file
+        i += 1
+        while i < tops.len() && tops[i].key == first.key {
+            let t = tops[i]
+            i += 1
+            if t.file == last { continue }
+            // In `mcmod.info` ids are often copied from another mod, and nothing reads them.
+            if old_forge && (first.key == "examplemod" || used[t.file][t.mod].name != used[first.file][first.mod].name) { continue }
+            same.push(files[t.file].file.clone())
+            last = t.file
+        }
+        let seen = out.any(|o: clot.Trouble| o == .Duplicate { files: same.clone() })
+        if same.len() > 1 && !seen { out.push(.Duplicate { files: same }) }
+    }
+}
+
+priv fn found(ids: Vec<str>, id: str) -> bool {
+    let _ = ids.binary_search(id) catch { NotFound => return false }
+    true
+}

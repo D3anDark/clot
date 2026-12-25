@@ -1,0 +1,479 @@
+namespace clot.screens
+
+// The game version and the loader, for a new instance and for one that exists.
+
+/// A loader and its version. `build` is a pick of the player for the game version `build_of`;
+/// without one the best version counts.
+struct Choice { version: str = "", loader: Option<clot.Loader> = .None, build: str = "", build_of: str = "" }
+
+/// The versions of a loader for one game version.
+struct Builds { loader: clot.Loader, version: str, list: Vec<clot.Version> }
+
+
+@derive(Copy, Eq) enum Side { Game, Loader }
+
+struct Base {
+    /// The loader of the new instance. Its game version is `State.version`.
+    fresh: Choice = Choice {}
+    /// What the open instance runs, and what the player wants it to run.
+    now: Choice = Choice {}
+    next: Choice = Choice {}
+    /// The instance `now` was read from.
+    of: str = ""
+    side: Side = .Game
+    /// First row of the loader versions shown.
+    top: u64 = 0
+    /// The newest answers, at most `HELD`.
+    held: Vec<Builds> = []
+    failed: Option<(clot.Loader, str)> = .None
+    /// The part that waits for the second press.
+    drop: str = ""
+}
+
+const HELD: u64 = 8
+/// Rows of the version list on the page of an instance.
+const TAB_ROWS: u64 = 6
+const GAME: str = "net.minecraft"
+const LOADERS: [clot.Loader; 4] = [.Fabric, .Quilt, .Forge, .NeoForge]
+
+enum BaseMsg {
+    Side(Side)
+    Loader(Option<clot.Loader>)
+    Build(str)
+    Move(i64)
+    /// The wheel over the list on the page of an instance.
+    Wheel(f32)
+    Retry
+    Change
+    Enable { uid: str, on: bool }
+    /// The first press asks, the second one for the same part removes it.
+    Drop(str)
+    Keep
+}
+
+fn loader_name(l: clot.Loader) -> str {
+    match l { .Fabric => "Fabric", .Quilt => "Quilt", .Forge => "Forge", .NeoForge => "NeoForge" }
+}
+
+priv fn loader_of(uid: str) -> Option<clot.Loader> {
+    for l in LOADERS { if l.uid() == uid { return .Some(l) } }
+    .None
+}
+
+/// The game version chosen on the open screen.
+fn State.chosen(s: State) -> str { if s.screen == .New { s.version.clone() } else { s.base.next.version.clone() } }
+
+fn State.choose(mut s: State, move version: str) { if s.screen == .New { s.version = version } else { s.base.next.version = version } }
+
+priv fn State.choice(s: State) -> Choice { if s.screen == .New { s.base.fresh.clone() } else { s.base.next.clone() } }
+
+fn State.loader(s: State) -> Option<clot.Loader> { s.choice().loader }
+
+priv fn State.builds(s: State) -> Option<u64> {
+    let Some(l) = s.loader() else { return .None }
+    let version = s.chosen()
+    s.base.held.find_index(|b| b.loader == l && b.version == version)
+}
+
+/// The chosen loader version, "" while it is not known or there is no loader.
+fn State.build(s: State) -> str {
+    let c = s.choice()
+    let version = s.chosen()
+    if c.loader is .None { return "" }
+    if !c.build.is_empty() && c.build_of == version { return c.build.clone() }
+    // The version in use stays until the player picks another one.
+    if s.screen != .New && c.loader == s.base.now.loader && version == s.base.now.version && !s.base.now.build.is_empty() { return s.base.now.build.clone() }
+    if s.builds() is .Some(i) { clot.meta.best(s.base.held[i].list) } else { "" }
+}
+
+/// Why a list is not here yet: a game, a copy or an import goes before it, or it is on its way.
+priv fn State.waiting(s: State, game: Word, coming: Word) -> Word { if s.preparing() is .Some(_) { game } else { s.busy_problem() ?? coming } }
+
+/// Why there are no loader versions to pick from.
+priv fn State.builds_note(s: State) -> Option<Word> {
+    let Some(l) = s.loader() else { return .Some(.LoaderNone) }
+    let version = s.chosen()
+    if version.is_empty() { return .Some(.PickVersion) }
+    if s.builds() is .Some(i) { return if s.base.held[i].list.is_empty() { .Some(.BuildsNone) } else { .None } }
+    if s.base.failed == .Some((l, version)) { return .Some(.BuildsFailed) }
+    .Some(s.waiting(.BuildsWait, .BuildsLoading))
+}
+
+/// Why the chosen loader cannot be used yet.
+fn State.build_problem(s: State) -> Option<Word> { if s.loader() is .None || !s.build().is_empty() { .None } else { s.builds_note() } }
+
+/// The version picker opens on the chosen version.
+fn State.open_picker(mut s: State) {
+    s.search = ""
+    s.wheel = 0.0
+    s.base.side = .Game
+    s.base.drop = ""
+    if s.versions.is_empty() && !s.slow.contains(.Versions) {
+        s.versions_state = .Loading
+        s.want_versions = true
+    }
+    s.aim()
+}
+
+/// Shows the kind of the chosen version, so the list has it.
+fn State.aim(mut s: State) {
+    let version = s.chosen()
+    s.kind = if s.versions.find_index(|v| v.id == version) is .Some(i) { kind_of(s.versions[i]) } else { .Release }
+    s.show_version()
+}
+
+priv fn State.show_build(mut s: State) {
+    let Some(i) = s.builds() else { return }
+    let build = s.build()
+    let at = s.base.held[i].list.find_index(|v| v.id == build) ?? 0
+    let rows = s.version_rows()
+    s.base.top = std.num.clamp(s.base.top, if at + 1 > rows { at + 1 - rows } else { 0 }, at)
+}
+
+fn State.scroll_pick(mut s: State, by: i64) {
+    let rows = s.version_rows()
+    if s.base.side == .Game { s.versions_top = moved(s.versions_top, by, last_top(s.shown().len(), rows)) } else if s.builds() is .Some(i) {
+        s.base.top = moved(s.base.top, by, last_top(s.base.held[i].list.len(), rows))
+    }
+}
+
+/// Asks for the loader versions the open screen lacks. One question at a time: a choice that
+/// changed meanwhile is asked about after the answer.
+fn State.ask_builds(mut s: State) {
+    let open = s.screen == .New || (s.screen == .Instance && s.tab == .Version && s.sheet_state == .Ready)
+    if !open || (s.canceled && !s.slow.is_empty()) || s.slow.contains(.Loaders) || s.want_slow.any(|c| c is .Loaders { .. }) { return }
+    let Some(loader) = s.loader() else { return }
+    let version = s.chosen()
+    if version.is_empty() || s.builds() is .Some(_) || s.base.failed == .Some((loader, version.clone())) { return }
+    // The page of an instance needs no list as long as nobody looks at it.
+    if s.base.side == .Game && !s.build().is_empty() { return }
+    s.want_slow.push(.Loaders { loader, version })
+}
+
+/// The components came from the disk.
+fn State.base_sheet(mut s: State) {
+    let now = Choice {}
+    for p in s.sheet.parts {
+        if p.uid == GAME { now.version = p.version.clone() }
+        if now.loader is .None && p.on && loader_of(p.uid) is .Some(l) {
+            now.loader = .Some(l)
+            now.build = p.version.clone()
+        }
+    }
+    let other = s.base.of != s.sheet_of
+    // What the player picked outlives a change that failed.
+    let follow = other || !s.base_changed()
+    s.base.now = now.clone()
+    if follow { s.base.next = now }
+    s.base.of = s.sheet_of.clone()
+    s.base.drop = ""
+    if other && s.screen == .Instance && s.tab == .Version { s.open_picker() }
+}
+
+priv fn State.base_changed(s: State) -> bool {
+    let c = s.base.next
+    let build = if c.loader is .None { "" } else if !c.build.is_empty() && c.build_of == c.version { c.build.clone() } else { s.base.now.build.clone() }
+    c.version != s.base.now.version || c.loader != s.base.now.loader || build != s.base.now.build
+}
+
+/// The versions of a loader came, or none when they could not be read.
+fn State.base_loaders(mut s: State, loader: clot.Loader, version: str, move list: Option<Vec<clot.Version>>) {
+    if s.loader() != .Some(loader) || s.chosen() != version { return }
+    if move list is .Some(all) {
+        s.base.held.retain(|b| b.loader != loader || b.version != version)
+        if s.base.held.len() >= HELD { let _ = s.base.held.remove(0) catch { std.NotFound => return } }
+        s.base.held.push(Builds { loader, version: version.clone(), list: all })
+        s.base.failed = .None
+        s.show_build()
+    } else { s.base.failed = .Some((loader, version.clone())) }
+}
+
+/// Why nothing in the open instance can be changed now.
+priv fn State.base_locked(s: State) -> Option<Word> {
+    if s.is_live(s.sheet_of) { return .Some(.PartsGameRuns) }
+    if s.preparing() is .Some(id) && id == s.sheet_of { return .Some(.PartsGamePrepares) }
+    .None
+}
+
+/// Why "Change version" is off.
+fn State.change_problem(s: State) -> Option<Word> {
+    if s.base_locked() is .Some(w) { return .Some(w) }
+    if s.sheets_due > 0 { return .Some(.Saving) }
+    if s.base.next.version.is_empty() { return .Some(.PickVersion) }
+    if s.build_problem() is .Some(w) { return .Some(w) }
+    if s.base_changed() { .None } else { .Some(.SameVersion) }
+}
+
+fn State.base_act(mut s: State, move m: BaseMsg) {
+    let asked = std.mem.replace(mut s.base.drop, "")
+    match m {
+        .Side(to) => {
+            s.base.side = to
+            s.wheel = 0.0
+            if to == .Loader { s.show_build() } else { s.show_version() }
+        }
+        .Loader(l) => {
+            let c = Choice { version: s.base.next.version.clone(), loader: l }
+            if s.screen == .New { s.base.fresh = c } else { s.base.next = c }
+            s.base.top = 0
+            s.show_build()
+        }
+        .Build(id) => s.pick_build(id)
+        .Move(by) => {
+            let Some(i) = s.builds() else { return }
+            let count = s.base.held[i].list.len()
+            if count == 0 { return }
+            let build = s.build()
+            let at = s.base.held[i].list.find_index(|v| v.id == build)
+            let to = if at is .Some(n) { moved(n, by, count - 1) } else { 0 }
+            s.pick_build(s.base.held[i].list[to].id.clone())
+            s.show_build()
+        }
+        .Wheel(dy) => {
+            s.base.drop = asked
+            let was = (s.versions_top, s.base.top)
+            s.wheel += dy
+            let by = (s.wheel / VERSION_H).to_i64()
+            s.wheel -= by.to_f32() * VERSION_H
+            s.scroll_pick(by)
+            // At its end the list gives the wheel to the page.
+            if by != 0 && was == (s.versions_top, s.base.top) { s.page = std.num.clamp(s.page + dy, 0.0, s.page_end) }
+        }
+        .Retry => s.base.failed = .None
+        .Change => {
+            if s.change_problem() is .Some(_) { return }
+            s.calm()
+            s.change(.Base { version: s.chosen(), loader: s.loader(), loader_version: s.build() })
+        }
+        .Enable { uid, on } => {
+            if s.base_locked() is .Some(_) || s.sheets_due > 0 { return }
+            s.calm()
+            s.change(.Enable { uid, on })
+        }
+        .Drop(uid) => {
+            if s.base_locked() is .Some(_) || s.sheets_due > 0 { return }
+            if asked != uid {
+                s.base.drop = uid
+                return
+            }
+            s.calm()
+            s.change(.Drop(uid))
+        }
+        .Keep => {}
+    }
+}
+
+priv fn State.pick_build(mut s: State, move id: str) {
+    let version = s.chosen()
+    if s.screen == .New {
+        s.base.fresh.build = id
+        s.base.fresh.build_of = version
+    } else {
+        s.base.next.build = id
+        s.base.next.build_of = version
+    }
+}
+
+// The picker.
+
+/// The game versions or the loader and its versions, in the same place.
+fn version_pick(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let new = s.screen == .New
+    let game = s.base.side == .Game
+    v.row("sides", ui.Box { gap: 4.0, h: .Fixed(36.0) }) { mut v =>
+        let loader = if s.loader() is .Some(l) { loader_name(l) } else { word(s.lang, .None) }
+        tab(mut v, p, "game", "Minecraft", game, .Base(.Side(.Game)))
+        tab(mut v, p, "loader", "${word(s.lang, .Loader)}: $loader", !game, .Base(.Side(.Loader)))
+    }
+    v.spacer("a", .Fill, .Fixed(8.0))
+    let ids: Vec<str> = []
+    let notes: Vec<str> = []
+    let page = s.version_rows()
+    if game {
+        entry(mut v, p, "search", word(s.lang, .Search), s.search, 48.0, if new { .Create } else { .Ignore }) { move t => Msg.Search(t) }
+        v.spacer("b", .Fill, .Fixed(8.0))
+        v.row("kinds", ui.Box { gap: 6.0, h: .Fixed(42.0) }) { mut v =>
+            kind(s, p, .Release, .Releases, mut v)
+            kind(s, p, .Snapshot, .Snapshots, mut v)
+            kind(s, p, .Old, .Old, mut v)
+        }
+        v.spacer("c", .Fill, .Fixed(8.0))
+        let list = s.shown()
+        let first = std.num.min(s.versions_top, last_top(list.len(), page))
+        for n in first..std.num.min(first + page, list.len()) {
+            ids.push(s.versions[list[n]].id.clone())
+            notes.push(day(s.versions[list[n]].released))
+        }
+        let why: Option<Word> = if !list.is_empty() { .None } else if !s.versions.is_empty() { .Some(.VersionsNone) } else if s.versions_state == .Failed { .Some(.VersionsFailed) } else { .Some(s.waiting(.VersionsWait, .VersionsLoading)) }
+        rows_box(s, p, w, list.len(), first, ids, notes, s.chosen(), why, mut v)
+    } else {
+        // Two rows, because five buttons are wider than the column of the form.
+        v.row("loaders", ui.Box { gap: 6.0, h: .Fixed(46.0) }) { mut v =>
+            loader_button(s, p, .None, mut v)
+            loader_button(s, p, .Some(.Fabric), mut v)
+            loader_button(s, p, .Some(.Quilt), mut v)
+        }
+        v.spacer("b", .Fill, .Fixed(6.0))
+        v.row("loaders2", ui.Box { gap: 6.0, h: .Fixed(46.0) }) { mut v =>
+            loader_button(s, p, .Some(.Forge), mut v)
+            loader_button(s, p, .Some(.NeoForge), mut v)
+        }
+        v.spacer("c", .Fill, .Fixed(8.0))
+        let count: u64 = 0
+        let first: u64 = 0
+        if s.builds() is .Some(i) {
+            let list = s.base.held[i].list
+            count = list.len()
+            first = std.num.min(s.base.top, last_top(count, page))
+            for n in first..std.num.min(first + page, count) {
+                ids.push(list[n].id.clone())
+                notes.push(if list[n].kind == "recommended" { word(s.lang, .Recommended) } else if list[n].kind == "beta" { "Beta" } else { day(list[n].released) })
+            }
+        }
+        rows_box(s, p, w, count, first, ids, notes, s.build(), s.builds_note(), mut v)
+    }
+}
+
+priv fn loader_button(s: State, p: Paint, l: Option<clot.Loader>, mut v: ui.View<Msg>) {
+    let name = if l is .Some(x) { loader_name(x) } else { word(s.lang, .None) }
+    let on = s.loader() == l
+    button(mut v, p, if l is .Some(x) { x.uid() } else { "none" }, name, 42.0, if on { .Main } else { .Raised }, .Base(.Loader(l)))
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
+}
+
+/// The rows in view, from `first` of `count`, or `why` there are none.
+priv fn rows_box(s: State, p: Paint, w: f32, count: u64, first: u64, ids: Vec<str>, notes: Vec<str>, chosen: str, why: Option<Word>, mut v: ui.View<Msg>) {
+    let game = s.base.side == .Game
+    let new = s.screen == .New
+    let page = s.version_rows()
+    let id = v.scope_id().child("list")
+    let st = block(mut v, p, id, p.panel, p.panel)
+    // Rows end before the thumb, or the chosen one would hide it.
+    let rail: f32 = if count > page { 10.0 } else { 0.0 }
+    v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(page.to_f32() * VERSION_H + 12.0), style: st, pad: pads(6.0, 6.0, 6.0 + rail, 6.0) }) { mut v =>
+        if count > page {
+            let h = page.to_f32() * VERSION_H
+            let thumb = std.num.max(24.0, h * page.to_f32() / count.to_f32())
+            let y = (h - thumb) * first.to_f32() / (count - page).to_f32()
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: -8.0, y: y + 6.0, w: 6.0, h: thumb }, fill: p.dim, pin_x: .End })
+        }
+        if why is .Some(t) {
+            v.col("none", ui.Box { pad: pads(14.0, 12.0, 14.0, 0.0), gap: 12.0 }) { mut v =>
+                para(mut v, "t", word(s.lang, t), 15.0, p.dim, w - 40.0)
+                if t == .VersionsFailed || t == .BuildsFailed { small_button(mut v, p, "again", word(s.lang, .Retry), 42.0, 0.0, if game { .ReloadVersions } else { .Base(.Retry) }) }
+            }
+        }
+        for n in 0..ids.len() {
+            let on = ids[n] == chosen
+            let row = plain(mut v, if on { p.hi } else { ui.Color.clear() })
+            v.row("v$n", ui.Box { h: .Fixed(VERSION_H), align: .Center, gap: 12.0, style: row, pad: pads(12.0, 0.0, 16.0 - rail, 0.0) }) { mut v =>
+                name_box(mut v, "id", ids[n], ONEST, 15.0, w - 162.0, 20.0, p.ink)
+                v.space()
+                text(mut v, "when", notes[n], 14.0, if on { p.ink } else { p.dim })
+            }
+        }
+    }
+    let shown = ids.clone()
+    v.on_input(|move e| match e.kind {
+        .Wheel { dy, .. } => .Send(if new { .Wheel(dy) } else { .Base(.Wheel(dy)) }),
+        .Down { .. } => {
+            let row = if e.y > 6.0 { ((e.y - 6.0) / VERSION_H).to_u64() } else { 0 }
+            if row < shown.len() { .Send(if game { .PickVersion(shown[row].clone()) } else { .Base(.Build(shown[row].clone())) }) } else { .Take }
+        }
+        .Key { key, .. } => match key {
+            .Up => .Send(step(game, -1)), .Down => .Send(step(game, 1)),
+            .PageUp => .Send(step(game, -page.to_i64())), .PageDown => .Send(step(game, page.to_i64())),
+            .Home => .Send(step(game, -100000)), .End => .Send(step(game, 100000)),
+            .Enter if new => .Send(.Create),
+            _ => .Pass,
+        },
+        _ => .Pass,
+    })
+}
+
+priv fn step(game: bool, by: i64) -> Msg { if game { .MoveVersion(by) } else { .Base(.Move(by)) } }
+
+priv fn kind(s: State, p: Paint, k: Kind, name: Word, mut v: ui.View<Msg>) {
+    button(mut v, p, "k${word(s.lang, name)}", word(s.lang, name), 42.0, if s.kind == k { .Main } else { .Raised }, .Filter(k))
+    v.describe(if s.kind == k { ui.SELECTED } else { 0 }, "")
+}
+
+/// The date out of 2026-06-02T12:00:00+00:00.
+priv fn day(released: str) -> str {
+    released.splitn("T", 2)[0].clone()
+}
+
+// The page of an instance.
+
+fn version_page(s: State, p: Paint, i: clot.Instance, w: f32, h: f32, mut v: ui.View<Msg>) {
+    page_box(s, p, h, mut v) { mut v =>
+        if !loading(s, p, w, mut v) {
+            let room = w - PAGE_BAR
+            let inner = room - LABEL_W
+            section(mut v, p, "base", word(s.lang, .Version), word(s.lang, .VersionHint), room, .None) { mut v => version_part(s, p, inner, mut v) }
+            section(mut v, p, "parts", word(s.lang, .OtherParts), word(s.lang, .OtherPartsHint), room, .None) { mut v => parts_list(s, p, inner, mut v) }
+        }
+    }
+}
+
+priv fn version_part(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let now = s.base.now
+    let loader = if now.loader is .Some(l) { ", ${loader_name(l)} ${now.build}" } else { "" }
+    para(mut v, "now", "${word(s.lang, .RunsNow)}: Minecraft ${now.version}$loader", 15.0, p.ink, w)
+    v.col("pick", ui.Box { w: .Fixed(w), h: .Hug }) { mut v => version_pick(s, p, w, mut v) }
+    let why = s.change_problem()
+    v.row("do", ui.Box { h: .Hug, gap: 12.0, align: .Center, pad: pads(0.0, 6.0, 0.0, 0.0) }) { mut v =>
+        button(mut v, p, "change", word(s.lang, .ChangeVersion), 48.0, if why is .None { .Raised } else { .Off }, .Base(.Change))
+        if why is .Some(t) { para(mut v, "why", word(s.lang, t), 14.0, p.ink, w - 200.0) }
+    }
+}
+
+priv fn parts_list(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let locked = s.base_locked()
+    if locked is .Some(t) { para(mut v, "locked", word(s.lang, t), 14.0, p.ink, w) }
+    let any = false
+    for one in s.sheet.parts {
+        // A loader that is off shows only while no other one is in its place.
+        if one.uid == GAME || (loader_of(one.uid) is .Some(_) && (one.on || s.base.now.loader is .Some(_))) { continue }
+        any = true
+        part_row(s, p, one, locked is .None, w, mut v)
+    }
+    if !any { para(mut v, "none", word(s.lang, .OtherPartsNone), 15.0, p.dim, w) }
+}
+
+priv fn part_row(s: State, p: Paint, one: clot.Part, free: bool, w: f32, mut v: ui.View<Msg>) {
+    let on = one.on
+    let works = free && !one.auto
+    let asked = works && on && s.base.drop == one.uid
+    v.col("p-${one.uid}", ui.Box { w: .Fixed(w), h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed(44.0), gap: 12.0, align: .Center }) { mut v =>
+            lever(mut v, p, "on", one.uid, on, works, .Base(.Enable { uid: one.uid.clone(), on: !on }))
+            let room = w - LEVER_W - 12.0 - if works && on { 122.0 } else { 0.0 }
+            v.col("words", ui.Box { w: .Fixed(room), h: .Hug }) { mut v =>
+                name_box(mut v, "name", one.uid, ONEST, 15.0, room, 20.0, if works && on { p.ink } else { p.dim })
+                let facts: Vec<str> = []
+                if !one.version.is_empty() { facts.push(one.version.clone()) }
+                if one.auto { facts.push(word(s.lang, .PartNeeded)) }
+                if !one.patch.is_empty() { facts.push(word(s.lang, .PartOwn)) }
+                if !on { facts.push(word(s.lang, .PartOff)) }
+                name_box(mut v, "facts", std.text.join(facts, ", "), ONEST, 14.0, room, 20.0, p.dim)
+            }
+            if works && on {
+                v.space()
+                // The way back stands where the first press was, so a double press removes nothing.
+                small_button(mut v, p, "drop", word(s.lang, if asked { .Keep } else { .Remove }), 36.0, 0.0, .Base(if asked { .Keep } else { .Drop(one.uid.clone()) }))
+            }
+        }
+        if asked {
+            let label = "${word(s.lang, .Remove)} ${one.uid}"
+            let wide = std.num.min(name_width(mut v, label, ONEST, 15.0), w - 34.0)
+            let me = v.scope_id().child("sure")
+            let st = block(mut v, p, me, p.alarm, p.alarm)
+            v.row("sure", ui.Box { w: .Hug, h: .Fixed(36.0), style: st, align: .Center, pad: pads(17.0, 0.0, 17.0, 2.0) }) { mut v =>
+                v.on_click(.Base(.Drop(one.uid.clone())))
+                name_box(mut v, "l", label, ONEST, 15.0, wide, 20.0, p.panel)
+            }
+            ring(mut v)
+        }
+    }
+}

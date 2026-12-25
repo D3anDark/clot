@@ -1,0 +1,90 @@
+namespace clot.flame
+
+/// A file as `item` writes it, with its day, game, loader, and the project it requires.
+priv fn listed(id: u64, project: u64, name: str, url: str, day: str, needs_: u64) -> str {
+    let more = js("'fileDate':'2026-01-${day}T00:00:00Z','gameVersions':['1.21.1','Fabric','Client'],'dependencies':[{'modId':$needs_,'relationType':3},{'modId':900,'relationType':2}]")
+    let body = item(id, project, name, "body $id", url)
+    "{$more,${body[1..body.len()]}"
+}
+
+priv fn files_of(project: u64, files: Vec<str>) needs { http.ClientStubCtrl } { http.ClientStubCtrl.on_get("/v1/mods/$project/files", 200, "{\"data\":[${std.text.join(files, ",")}]}") }
+
+test "a search and the versions of CurseForge from answers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.Posted } {
+        let t = std.r#test.TempDir.with_prefix("clot-flame")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let found = "{'id':7,'name':'Mill','slug':'mill','summary':'s','downloadCount':12,'authors':[{'name':'ann'}],'links':{'websiteUrl':'https://www.curseforge.com/minecraft/mc-mods/mill'},'logo':{'thumbnailUrl':'https://media.forgecdn.net/i.png'},'screenshots':[{'url':'https://media.forgecdn.net/s.png'}]}"
+        http.ClientStubCtrl.on_get("/v1/mods/search", 200, js("{'data':[$found,{'id':0,'name':'no id'}],'pagination':{'totalCount':50000}}"))
+        let q = clot.Query { text: "mill & co", kind: .Mod, instance: "", from: 20, site: .CurseForge }
+        assert (try { let _ = search(dirs, q, "", job)?; "asked" } catch { f => f.detail }).starts_with("CurseForge needs a key")
+        assert http.ClientStubCtrl.request_count() == 0
+        let page = search(dirs, q, GOOD_KEY, job)?
+        assert page.total == 10_000 && page.hits.len() == 1
+        let h = page.hits[0]
+        assert h.project == "7" && h.author == "ann" && h.downloads == 12 && h.picture == "https://media.forgecdn.net/s.png" && h.page == "https://www.curseforge.com/minecraft/mc-mods/mill"
+        let asked = http.ClientStubCtrl.requests()[0].url
+        std.r#test.assert_msg(asked.contains("index=20") && asked.contains("searchFilter=mill%20%26%20co") && !asked.contains("SESAME"), asked)
+
+        files_of(7, [listed(1, 7, "a.jar", at_edge(1, "a.jar"), "01", 0), listed(2, 7, "b.jar", at_edge(2, "b.jar"), "02", 0), listed(3, 8, "other.jar", at_edge(3, "other.jar"), "03", 0)])
+        let all = releases(dirs, "7", .Mod, "", GOOD_KEY, job)?
+        assert all.map(|r| r.id.clone()) == ["2", "1"]
+        assert all[0].games == ["1.21.1"] && all[0].loaders == ["fabric"]
+        assert (try { let _ = releases(dirs, "7/../8", .Mod, "", GOOD_KEY, job)?; "asked" } catch { f => f.detail }).starts_with("not a number on CurseForge")
+    }
+}
+
+test "a mod of CurseForge comes with what it requires and keeps its ids" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.Posted } {
+        let t = std.r#test.TempDir.with_prefix("clot-flame")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: t.path().clone(), share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let part = clot.Part { uid: clot.Loader.uid(.Fabric), version: "0.16.0", auto: false, on: true, patch: "" }
+        let id = clot.store.create(dirs, "a", "1.21.1", .Forest, [part])?.id
+        site([], [project(7, 6, "mill").replace("\"name\":\"x\"", "\"name\":\"Mill\""), project(8, 6, "lib").replace("\"name\":\"x\"", "\"name\":\"Lib\""), project(9, 6, "shy").replace("\"name\":\"x\"", "\"name\":\"Shy\""), project(10, 17, "world")])
+        files_of(7, [listed(1, 7, "mill.jar", at_edge(1, "mill.jar"), "01", 8)])
+        files_of(8, [listed(2, 8, "lib.jar", at_edge(2, "lib.jar"), "01", 9)])
+        // Its author lets only a browser have it.
+        files_of(9, [listed(3, 9, "shy.jar", "null", "01", 7)])
+        http.ClientStubCtrl.on_get("/files/1/1/mill.jar", 200, "body 1")
+        http.ClientStubCtrl.on_get("/files/1/2/lib.jar", 200, "body 2")
+        let got = add(dirs, id, "7", "", GOOD_KEY, job)?
+        assert got.files == ["mill.jar", "lib.jar"]
+        assert got.manual.map(|m| "${m.name} ${m.folder} ${m.page}") == ["shy.jar mods https://www.curseforge.com/minecraft/x/shy/download/3"]
+        // Read back from the list on the disk.
+        let notes = clot.content.notes(dirs, id)?.map(|n| "${n.site} ${n.file} ${n.project} ${n.version_id}")
+        notes.sort()
+        std.r#test.assert_msg(notes == ["Site.CurseForge lib.jar 8 2", "Site.CurseForge mill.jar 7 1"], "$notes")
+        assert std.sys.Fs.read_text("${clot.content.root(dirs, id)?}/mods/mill.jar")? == "body 1"
+        assert (try { let _ = add(dirs, id, "7", "", GOOD_KEY, job)?; "twice" } catch { f => f.detail }) == "Mill: the instance already has it"
+        assert (try { let _ = add(dirs, id, "10", "", GOOD_KEY, job)?; "a world" } catch { f => f.detail }).contains("is no mod, resource pack or shader")
+    }
+}
+
+test "a pack is fetched from CurseForge, or its page is named" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.Posted } {
+        let t = std.r#test.TempDir.with_prefix("clot-flame")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let file = "${t.path()}/a.zip"
+        zip_at(file, manifest(""), [("overrides/config/a.txt", "one")])?
+        let raw = std.sys.Fs.read(file)?
+        let sum = std.enc.hex_str(std.crypto.sha1(raw))
+        let row = js("{'id':5,'modId':70,'fileName':'mill.zip','fileLength':${raw.len()},'releaseType':1,'downloadUrl':${at_edge(5, "mill.zip")},'hashes':[{'value':'$sum','algo':1}]}")
+        site([], [project(70, 4471, "mill"), project(71, 4471, "shy")])
+        files_of(70, [row.clone()])
+        files_of(71, [row.replace("\"modId\":70", "\"modId\":71").replace(js(at_edge(5, "mill.zip")), "null")])
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/files/1/5/mill.zip" }, 200, raw)
+        let got = get_pack(dirs, "70", "", "Mine", GOOD_KEY, job)?
+        assert std.sys.Fs.read_text("${clot.content.root(dirs, got.id)?}/config/a.txt")? == "one"
+        assert clot.store.instance(dirs, got.id)?.name == "Mine"
+        assert (try { let _ = get_pack(dirs, "71", "", "", GOOD_KEY, job)?; "got" } catch { f => f.detail }).ends_with("https://www.curseforge.com/minecraft/x/shy/download/5")
+        assert made(dirs) == 1
+    }
+}

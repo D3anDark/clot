@@ -1,0 +1,370 @@
+namespace clot.meta
+
+priv const META: str = "https://meta.prismlauncher.org/v1/"
+priv const OBJECTS: str = "https://resources.download.minecraft.net/"
+/// Where a library lives when its description names no place.
+priv const LIBRARIES: str = "https://libraries.minecraft.net/"
+priv const GAME: str = "net.minecraft"
+priv const TRIES: u64 = 4
+/// Raised when `merge` changes, so records made by an older one are made again.
+priv const LAYOUT: u64 = 3
+/// How many corrections a component list may need. Real ones need two or three.
+priv const ROUNDS: u64 = 16
+priv const NAMES: [str; 2] = ["net.fabricmc.intermediary", "org.quiltmc.hashed"]
+
+@derive(std.Json)
+priv struct Root { packages: Vec<RootEntry> }
+
+@derive(std.Json)
+priv struct RootEntry { uid: str, sha256: str }
+
+@derive(std.Json)
+priv struct Package { versions: Vec<PackageEntry> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PackageEntry {
+    version: str
+    sha256: str
+    release_time: str
+    @std.Json(rename: "type")
+    kind: str = ""
+    recommended: bool = false
+    @std.Json(rename: "requires")
+    needed: Vec<Need> = []
+}
+
+/// Everything about one set of components that a start needs, saved once all of it is on disk.
+@derive(std.Json)
+priv struct Record {
+    key: str
+    version: str
+    kind: str
+    main_class: str
+    classpath: Vec<str>
+    natives: Vec<str>
+    jvm_args: Vec<str>
+    game_args: Vec<str>
+    asset_index: str
+    java_majors: Vec<u64>
+    traits: Vec<str>
+    files: Vec<Item>
+}
+
+@derive(std.Json)
+priv struct Item { url: str, path: str, sha1: str, size: u64 }
+
+/// Game versions, newest first. When the site gives no usable list, the last saved one has to do.
+pub fn versions(dirs: clot.Dirs, job: clot.Job) -> Vec<clot.Version> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web } fails { clot.Fault } {
+    try { listed(package(dirs, root(job)?, GAME, job)?)? } catch {
+        f => {
+            if f.kind is .Canceled { fail f }
+            try { listed(package(dirs, Option.None, GAME, job)?)? } catch { _ => fail f }
+        }
+    }
+}
+
+/// Versions of a loader that fit this game version, newest first. `kind` is `recommended`, `release` or `beta`.
+pub fn loaders(dirs: clot.Dirs, loader: clot.Loader, version: str, job: clot.Job) -> Vec<clot.Version> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web } fails { clot.Fault } {
+    let sums = root(job)?
+    // These two say nothing about the game themselves: their name tables exist for some versions only.
+    if loader == .Fabric || loader == .Quilt {
+        if !package(dirs, sums, NAMES[0], job)?.versions.any(|v| v.version == version) { return [] }
+    }
+    let all = package(dirs, sums, loader.uid(), job)?
+    let fit: Vec<PackageEntry> = []
+    for v in all.versions {
+        if v.needed.any(|n| n.uid == GAME && !n.equals.is_empty() && n.equals != version) { continue }
+        let e = v.clone()
+        if e.recommended { e.kind = "recommended" } else if e.kind.is_empty() { e.kind = "release" }
+        fit.push(e)
+    }
+    listed(Package { versions: fit })?
+}
+
+/// The one to offer first out of `loaders`, or nothing for an empty list.
+pub fn best(list: Vec<clot.Version>) -> str {
+    for kind in ["recommended", "release"] { if list.find(|v| v.kind == kind) is .Some(v) { return v.id } }
+    if list.is_empty() { "" } else { list[0].id.clone() }
+}
+
+priv fn listed(p: Package) -> Vec<clot.Version> fails { clot.Fault } {
+    let dated: Vec<(std.time.Timestamp, clot.Version)> = []
+    for v in p.versions {
+        let at = std.time.parse_rfc3339(v.release_time) catch { _ => fail bad("${v.version} release time") }
+        dated.push((at, clot.Version { id: v.version.clone(), kind: v.kind.clone(), released: v.release_time.clone() }))
+    }
+    dated.sort_by { (a: (std.time.Timestamp, clot.Version), b: (std.time.Timestamp, clot.Version)) -> std.Ordering => b.0.cmp(a.0) }
+    let out: Vec<clot.Version> = []
+    for (_, v) in move dated { out.push(v) }
+    out
+}
+
+/// Resolves the components of an instance for this system and downloads all of it: libraries, the
+/// game, assets. What is complete on disk needs no connection.
+pub fn install(dirs: clot.Dirs, id: str, parts: Vec<clot.Part>, job: clot.Job) -> clot.Game needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let key = key_of(id, parts)
+    let at = record_path(dirs, key)
+    if saved(at, key) is .Some(r) {
+        bring(dirs, r.files, job)?
+        return game(r)
+    }
+    let r = resolve(dirs, id, parts, job)?
+    r.key = key
+    bring(dirs, r.files, job)?
+    for c in r.classpath {
+        // Jars the instance brought itself are not downloaded.
+        if c.starts_with("instances/") && !clot.store.matches("${dirs.data}/$c", .None, 0) { fail clot.Fault { kind: .Missing, detail: c.clone() } }
+    }
+    job.check()?
+    // Last, because its presence promises that the rest is there.
+    clot.store.write(at, std.bytes.of_str(std.json.encode(r)))?
+    game(r)
+}
+
+/// Equal components give an equal key. Own descriptions may name files of their instance.
+priv fn key_of(id: str, parts: Vec<clot.Part>) -> str {
+    let key = "$LAYOUT"
+    for p in parts {
+        key.push("\n${p.uid} ${p.version} ${p.auto}")
+        if !p.patch.is_empty() { key.push(" $id ${std.enc.hex_str(std.crypto.sha256(p.patch))}") }
+    }
+    key
+}
+
+priv fn record_path(dirs: clot.Dirs, key: str) -> str { "${dirs.data}/meta/installed/${std.enc.hex_str(std.crypto.sha256(key))}.json" }
+
+/// An absent or damaged record only means resolving again.
+priv fn saved(path: str, key: str) -> Option<Record> needs { std.sys.Fs } {
+    try {
+        let r = std.json.decode_bytes<Record>(clot.store.read(path, clot.store.TEXT_MAX)?)?
+        if r.key == key { Option.Some(r) } else { Option.None }
+    } catch {
+        clot.Fault { .. } => Option.None
+        std.json.Bad { .. } => Option.None
+    }
+}
+
+priv fn game(r: Record) -> clot.Game {
+    clot.Game {
+        version: r.version.clone()
+        kind: r.kind.clone()
+        main_class: r.main_class.clone()
+        classpath: r.classpath.clone()
+        natives: r.natives.clone()
+        jvm_args: r.jvm_args.clone()
+        game_args: r.game_args.clone()
+        asset_index: r.asset_index.clone()
+        java_majors: r.java_majors.clone()
+        traits: r.traits.clone()
+    }
+}
+
+priv fn bring(dirs: clot.Dirs, files: Vec<Item>, job: clot.Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let jars: Vec<clot.Download> = []
+    let assets: Vec<clot.Download> = []
+    for f in files { if std.text.starts_with(f.path, "assets/") { assets.push(download(f)) } else { jars.push(download(f)) } }
+    clot.net.fetch(dirs, jars, .Libraries, job)?
+    clot.net.fetch(dirs, assets, .Assets, job)?
+}
+
+priv fn download(f: Item) -> clot.Download {
+    clot.Download { url: f.url.clone(), path: f.path.clone(), sum: if f.sha1.is_empty() { .None } else { .Sha1(f.sha1.clone()) }, size: f.size }
+}
+
+/// Reads metadata and the asset index, no jars.
+priv fn resolve(dirs: clot.Dirs, id: str, parts: Vec<clot.Part>, job: clot.Job) -> Record needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    job.report(.Metadata, 0, 1)
+    let r = merge(id, settle(dirs, parts, job)?)?
+    sums_of(mut r.files, job)?
+    // `merge` puts the asset index first.
+    clot.net.fetch(dirs, [download(r.files[0])], .Metadata, job)?
+    let index = clot.store.read(std.path.join(dirs.data, r.files[0].path), clot.store.TEXT_MAX)?
+    for f in objects(index, r.asset_index)? { r.files.push(f.clone()) }
+    r
+}
+
+/// Asks the Maven servers for the checksums that the metadata leaves out. One that has none
+/// leaves the file unchecked.
+priv fn sums_of(mut files: Vec<Item>, job: clot.Job) needs { std.sys.Clock, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let bare: Vec<u64> = []
+    for i in 0..files.len() { if files[i].sha1.is_empty() { bare.push(i) } }
+    if bare.is_empty() { return }
+    let got = std.tasks.all_n<str, clot.Fault>(bare.len(), 6) { i =>
+        try { Result.Ok(sum_at("${files[bare[i]].url}.sha1", job)?) } catch { f => Result.Err(f) }
+    }
+    job.check()?
+    match got {
+        .Ok(sums) => { for i in 0..bare.len() { files[bare[i]].sha1 = sums[i].clone() } }
+        .Err(f) => fail f
+    }
+}
+
+priv fn sum_at(url: str, job: clot.Job) -> str needs { std.sys.Clock, http.Client, clot.net.Web } fails { clot.Fault } {
+    let raw = clot.net.get(url, 1024, job) catch { f => { if f.kind != .Missing { fail f }; return "" } }
+    let text = (std.text.from_utf8(raw) ?? "").trim().lower()
+    if text.len() < 40 || !std.enc.is_lower_hex(text[0..40]) { fail bad("no checksum: $url") }
+    text[0..40].clone()
+}
+
+/// Reads the components, adds what they need and drops what nothing needs any more.
+priv fn settle(dirs: clot.Dirs, start: Vec<clot.Part>, job: clot.Job) -> Vec<Component> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web } fails { clot.Fault } {
+    let sums = root(job)?
+    let parts = start.clone()
+    let read: Map<str, Component> = Map.new()
+    for _ in 0..ROUNDS {
+        let all: Vec<Component> = []
+        for p in parts {
+            let k = "${p.uid} ${p.version}"
+            if !read.contains(k) {
+                let c = if p.patch.is_empty() { component(dirs, sums, p.uid, p.version, job)? } else { patched(p)? }
+                read.insert(k.clone(), c)
+            }
+            if read.get_cloned_str(k) is .Some(c) { all.push(c) }
+        }
+        match corrected(parts, all)? {
+            .Some(next) => parts = next
+            .None => return all
+        }
+    }
+    fail odd("the components need each other without end")
+}
+
+priv struct Want { uid: str, equals: str, suggests: str, at: u64, by: str }
+
+/// The list with its first fault corrected, or nothing when it is right. `all` describes `parts`.
+/// Only parts that came along with others change; what the player chose does not.
+priv fn corrected(parts: Vec<clot.Part>, all: Vec<Component>) -> Option<Vec<clot.Part>> fails { clot.Fault } {
+    let wants: Vec<Want> = []
+    let game = ""
+    for i in 0..all.len() {
+        let c = all[i]
+        if c.uid == GAME { game = c.version.clone() }
+        for n in c.needed {
+            match wants.find_index(|w| w.uid == n.uid) {
+                .None => wants.push(Want { uid: n.uid.clone(), equals: n.equals.clone(), suggests: n.suggests.clone(), at: i, by: c.uid.clone() })
+                .Some(j) => {
+                    if wants[j].suggests.is_empty() { wants[j].suggests = n.suggests.clone() }
+                    if n.equals.is_empty() || n.equals == wants[j].equals { continue }
+                    if !wants[j].equals.is_empty() { fail odd("${wants[j].by} needs ${n.uid} ${wants[j].equals}, but ${c.uid} needs ${n.equals}") }
+                    wants[j].equals = n.equals.clone()
+                    wants[j].by = c.uid.clone()
+                }
+            }
+        }
+        for x in c.conflicts {
+            if x.uid != c.uid && parts.any(|p| p.uid == x.uid && (x.equals.is_empty() || x.equals == p.version)) { fail odd("${c.uid} does not work with ${x.uid}") }
+        }
+    }
+    let next = parts.clone()
+    for w in wants {
+        let must = if !w.equals.is_empty() { w.equals.clone() } else if w.uid == NAMES[0] || w.uid == NAMES[1] { game.clone() } else { "" }
+        match parts.find_index(|p| p.uid == w.uid) {
+            .Some(i) => {
+                if must.is_empty() || all[i].version == must { continue }
+                if !parts[i].auto || !parts[i].patch.is_empty() { fail odd("${w.by} needs ${w.uid} $must, not ${all[i].version}") }
+                next[i].version = must
+            }
+            .None => {
+                let version = if must.is_empty() { w.suggests.clone() } else { must }
+                if version.is_empty() { fail odd("${w.by} needs ${w.uid} of no known version") }
+                next.insert(w.at, clot.Part { uid: w.uid.clone(), version, auto: true }) catch { std.NotFound => fail odd(w.uid) }
+            }
+        }
+        return Option.Some(next)
+    }
+    for i in 0..parts.len() {
+        if parts[i].auto && !wants.any(|w| w.uid == parts[i].uid) {
+            let _ = next.remove(i) catch { std.NotFound => fail odd(parts[i].uid) }
+            return Option.Some(next)
+        }
+    }
+    Option.None
+}
+
+/// Checksums of the package lists, or none without a connection.
+priv fn root(job: clot.Job) -> Option<Root> needs { std.sys.Clock, http.Client, clot.net.Web } fails { clot.Fault } {
+    let data = clot.net.get("${META}index.json", clot.store.TEXT_MAX, job) catch {
+        f => { if f.kind is .Offline { return Option.None }; fail f }
+    }
+    Option.Some(std.json.decode_bytes<Root>(data) catch { e => fail bad("package list: ${e.format()}") })
+}
+
+/// The versions of one package. Without a connection the saved list has to do.
+priv fn package(dirs: clot.Dirs, sums: Option<Root>, uid: str, job: clot.Job) -> Package needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web } fails { clot.Fault } {
+    let data = try {
+        let .Some(all) = sums else { fail clot.Fault { kind: .Offline, detail: "no saved list of $uid" } }
+        let want = ""
+        for p in all.packages { if p.uid == uid { want = p.sha256.clone() } }
+        if want.is_empty() { fail clot.Fault { kind: .Missing, detail: uid.clone() } }
+        verified(dirs, uid, "index", want, job)?
+    } catch {
+        f => {
+            if !(f.kind is .Offline) { fail f }
+            clot.store.read(std.path.join(dirs.data, "meta/${file_name(uid)?}/index.json"), clot.store.TEXT_MAX) catch { _ => fail f }
+        }
+    }
+    std.json.decode_bytes<Package>(data) catch { e => fail bad("$uid: ${e.format()}") }
+}
+
+priv fn component(dirs: clot.Dirs, sums: Option<Root>, uid: str, version: str, job: clot.Job) -> Component needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web } fails { clot.Fault } {
+    let want = ""
+    for v in package(dirs, sums, uid, job)?.versions { if v.version == version { want = v.sha256.clone() } }
+    if want.is_empty() { fail clot.Fault { kind: .Missing, detail: "$uid $version" } }
+    let data = verified(dirs, uid, version, want, job)?
+    let c = described(data, "$uid $version")?
+    if c.uid != uid || c.version != version { fail bad("$uid $version describes ${c.uid} ${c.version}") }
+    c
+}
+
+/// The instance's own description. It may leave out what `mmc-pack.json` says.
+priv fn patched(p: clot.Part) -> Component fails { clot.Fault } {
+    let c = described(std.bytes.of_str(p.patch), "patches/${p.uid}.json")?
+    c.uid = p.uid.clone()
+    if c.version.is_empty() { c.version = p.version.clone() }
+    c
+}
+
+priv fn described(data: [u8], from: str) -> Component fails { clot.Fault } {
+    let c = std.json.decode_bytes<Component>(data) catch { e => fail bad("$from: ${e.format()}") }
+    let doc = std.json.Doc.parse_bytes(data) catch { e => fail bad("$from: ${e.format()}") }
+    // Left out in silence, any of these would start a game that is not the one described.
+    for k in ["jarMods", "+jarMods", "mods", "+agents", "tweakers", "-libraries", "-tweakers", "+minecraftArguments", "-minecraftArguments"] {
+        if doc.root().get(k) is .Some(_) { fail odd("$from has $k") }
+    }
+    if !c.mc_version.is_empty() && !c.needed.any(|n| n.uid == GAME) { c.needed.push(Need { uid: GAME, equals: c.mc_version.clone() }) }
+    c
+}
+
+/// `<uid>/<name>.json` with this SHA-256, from disk or from the network.
+priv fn verified(dirs: clot.Dirs, uid: str, name: str, want: str, job: clot.Job) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web } fails { clot.Fault } {
+    let path = std.path.join(dirs.data, "meta/${file_name(uid)?}/${file_name(name)?}.json")
+    if clot.store.matches(path, .Sha256(want.clone()), 0) { return clot.store.read(path, clot.store.TEXT_MAX)? }
+    let url = META.clone()
+    std.url.encode_component(mut url, uid)
+    url.push("/")
+    std.url.encode_component(mut url, name)
+    url.push(".json")
+    for i in 0..TRIES {
+        // Parts of the site can be of different age for a moment.
+        if i > 0 { std.sys.Clock.sleep(std.time.millis(1_000)) }
+        let data = clot.net.get(url, clot.store.TEXT_MAX, job)?
+        let sum = std.crypto.Sha256.new()
+        sum.update(data)
+        if !std.enc.hex_str(sum.finish()).eq_ignore_ascii_case(want) { continue }
+        clot.store.write(path, data)?
+        return data
+    }
+    fail bad("wrong checksum: $url")
+}
+
+/// One path segment, because names from the network become file names.
+priv fn file_name(raw: str) -> str fails { clot.Fault } {
+    if std.text.contains(raw, "/") { fail odd(raw) }
+    clot.store.safe_path(raw)?
+}
+
+priv fn bad(detail: str) -> clot.Fault { clot.Fault { kind: .BadData, detail: detail.clone() } }
+
+/// Valid data that this launcher does not know how to honor.
+priv fn odd(detail: str) -> clot.Fault { clot.Fault { kind: .Refused, detail: detail.clone() } }

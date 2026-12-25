@@ -1,0 +1,184 @@
+namespace clot.screens
+
+// What the pages with content share: their commands and answers, and the small pictures of the open page.
+
+/// Small pictures on the graphics card. The limit of the toolkit is 256 textures, and the scenes and the ground need some.
+const ICONS_HELD: u64 = 200
+/// Bytes of their pixels. More than one page of screenshots, less than 200 of them.
+const ICON_BYTES_HELD: u64 = 16777216
+/// Pictures asked for and not answered. The next ones are chosen by what shows then.
+const ICONS_ASKED: u64 = 12
+
+/// One icon or thumbnail. `edge` is the longer side asked for.
+struct Icon {
+    of: clot.Picture
+    edge: u64
+    state: PictureState = .Asked
+    /// When it last showed.
+    seen_ms: u64
+    w: u64 = 0
+    h: u64 = 0
+    px: Vec<u8> = []
+    image: ui.ImageId = ui.ImageId.none()
+}
+
+// Commands.
+
+/// Sends `what`. A job of the slow thread waits its turn; see `working`.
+fn State.ask(mut s: State, move what: clot.Errand) {
+    if what.lasts() { s.want_slow.push(.Do(what)) } else { s.effects.push(.Send(.Do(what))) }
+}
+
+/// A long errand is under way or waits. Pages offer no second one meanwhile.
+fn State.working(s: State) -> bool { s.slow.any(|j| j is .Work(_)) || s.want_slow.any(|c| c is .Do(_)) }
+
+fn State.did(mut s: State, move a: clot.Answer) {
+    if a is .Releases { project, instance, .. } && s.mods_asked(project, instance) { s.mods_did(a.clone()) }
+    if a is .Addons { id, list, .. } { s.finder_have(id, list) }
+    match a {
+        .Done(what) => {
+            s.end_slow(.Work(what.clone()))
+            s.progress = .None
+            // A path typed meanwhile stays.
+            if what is .OpenPack { file, .. } && pasted_path(s.finder.file) == file { s.finder.file = "" }
+        }
+        .Addons { .. } | .Updates { .. } | .Updated { .. } | .PackUpdated { .. } | .PackFiles { .. } | .Saved { .. } => s.mods_did(a)
+        .Found { .. } | .Releases { .. } | .Added { .. } => s.finder_did(a)
+        .Worlds { .. } | .Servers { .. } => s.places_did(a)
+        .Shots { .. } => s.shots_did(a)
+        .KeyKept { ring } => s.finder_key(ring)
+        .Picture { .. } => s.take_icon(a)
+        .ByHand { id, list } => s.by_hand = .Some((id.clone(), list.clone()))
+    }
+}
+
+priv fn State.take_icon(mut s: State, move a: clot.Answer) {
+    let .Picture { of, edge, w, h, px } = move a else { return }
+    let .Some(i) = s.icons.find_index(|c| c.state == .Asked && c.edge == edge && c.of == of) else { return }
+    let ok = !px.is_empty() && px.len() == w * h * 4
+    s.icons[i].state = if ok { .Received } else { .Failed }
+    if ok {
+        s.icons[i].w = w
+        s.icons[i].h = h
+        s.icons[i].px = px
+    }
+}
+
+/// Ends the waiting for `what`, which failed with `f` or was never sent. True when its page tells why.
+fn State.undid(mut s: State, what: clot.Errand, f: Option<clot.Fault>) -> bool {
+    if what.lasts() {
+        s.end_slow(.Work(what.clone()))
+        s.progress = .None
+    }
+    match what {
+        .Addons(_) | .Updates(_) | .Update { .. } | .Switch { .. } | .Drop { .. } | .UpdatePack { .. } | .FinishPack(_) | .AbandonPack(_) | .PackFiles(_) | .SavePack { .. } => s.mods_undid(what, f)
+        .Add { .. } | .Releases { .. } => {
+            let told = s.mods_undid(what, f)
+            s.finder_undid(what, f) || told
+        }
+        .Search(_) | .GetPack { .. } | .OpenPack { .. } | .FlameKey(_) => s.finder_undid(what, f)
+        .Worlds(_) | .DropWorld { .. } | .Servers(_) | .SaveServers { .. } => s.places_undid(what, f)
+        .Shots(_) | .DropShot { .. } | .OpenShot { .. } => s.shots_undid(what, f)
+        // The strip tells it on any page.
+        .OpenFolder(_) | .OpenPage(_) => false
+        .Pictures { list, edge } => {
+            s.icons.retain(|c| !(c.state == .Asked && c.edge == edge && list.contains(c.of)))
+            true
+        }
+    }
+}
+
+/// The tab of the open instance needs its lists. Runs when the tab, the instance or the screen changes.
+fn State.enter_tab(mut s: State) {
+    match s.tab {
+        .Mods => s.mods_enter()
+        .Worlds | .Servers => s.places_enter()
+        .Shots => s.shots_enter()
+        .Log | .Version | .Options => {}
+    }
+}
+
+/// A list of an open page is on its way.
+fn State.things_wait(s: State) -> bool {
+    s.icons.any(|c| c.state == .Asked) || s.mods_wait() || s.finder_waits() || s.places_wait() || s.shots_wait()
+}
+
+/// Find lies over the instance it adds to.
+fn State.finds_for_instance(s: State) -> bool { s.screen == .Find && !s.finder.instance.is_empty() }
+
+/// The pictures that show now, from top to bottom, and their longer side in points.
+priv fn State.showing(s: State) -> (Vec<clot.Picture>, f32) {
+    if s.screen == .Home { return s.library_pictures() }
+    if s.screen == .Find { return s.finder_pictures() }
+    if s.screen != .Instance { return ([], 0.0) }
+    match s.tab {
+        .Mods => s.mods_pictures()
+        .Worlds | .Servers => s.places_pictures()
+        .Shots => s.shots_pictures()
+        .Log | .Version | .Options => ([], 0.0)
+    }
+}
+
+/// Asks for the small pictures that show and lets go of the ones that have not shown for longest.
+fn State.ask_icons(mut s: State) {
+    let (want, points) = s.showing()
+    s.ask_sized(want, points)
+    if s.screen == .Instance && s.find(s.selected) is .Some(_) { s.ask_sized([.Cover(s.selected.clone())], COVER / s.scale) }
+    s.trim_icons()
+}
+
+priv fn State.ask_sized(mut s: State, move want: Vec<clot.Picture>, points: f32) {
+    let edge = s.icon_edge(points)
+    let asked = s.icons.count(|c| c.state == .Asked)
+    let list: Vec<clot.Picture> = []
+    for of in move want {
+        if s.icons.find_index(|c| c.edge == edge && c.of == of) is .Some(i) {
+            s.icons[i].seen_ms = s.now_ms
+        } else if asked < ICONS_ASKED && !list.contains(of) {
+            asked += 1
+            list.push(of)
+        }
+    }
+    for of in list { s.icons.push(Icon { of: of.clone(), edge, seen_ms: s.now_ms }) }
+    if !list.is_empty() { s.ask(.Pictures { list, edge }) }
+}
+
+fn State.trim_icons(mut s: State) {
+    let bytes: u64 = 0
+    for c in s.icons { bytes += c.w * c.h * 4 }
+    while s.icons.len() > ICONS_HELD || bytes > ICON_BYTES_HELD {
+        let oldest: Option<u64> = .None
+        for i in 0..s.icons.len() {
+            if s.icons[i].state == .Asked || s.icons[i].seen_ms == s.now_ms { continue }
+            if oldest is .Some(o) && s.icons[o].seen_ms <= s.icons[i].seen_ms { continue }
+            oldest = .Some(i)
+        }
+        let .Some(at) = oldest else { return }
+        let .Some(gone) = s.icons.try_remove(at) else { return }
+        bytes -= gone.w * gone.h * 4
+        if !gone.image.is_none() { s.drops.push(gone.image) }
+    }
+}
+
+fn State.icon_edge(s: State, points: f32) -> u64 { std.num.clamp((points * s.scale + 0.5).to_u64(), 1, 2048) }
+
+/// The picture `of` with its longer side `points`, or none until it arrives. The page names it in its
+/// `_pictures` function too, or nobody asks for it.
+fn State.icon(s: State, of: clot.Picture, points: f32) -> ui.ImageId {
+    let edge = s.icon_edge(points)
+    if s.icons.find_index(|c| c.state == .Ready && c.edge == edge && c.of == of) is .Some(i) { s.icons[i].image } else { ui.ImageId.none() }
+}
+
+/// Whose bar a long errand has: its instance, or the pack on its way.
+fn State.work_name(s: State, what: clot.Errand) -> str {
+    match what {
+        .Add { id, .. } | .Update { id, .. } | .UpdatePack { id, .. } | .SavePack { id, .. } | .FinishPack(id) | .AbandonPack(id) => if s.find(id) is .Some(i) { s.instances[i].name.clone() } else { id.clone() }
+        .GetPack { name, .. } => name.clone()
+        // The pack names itself once it is read.
+        .OpenPack { file, name } => if name.is_empty() {
+            let steps = file.split("/")
+            steps.pop() ?? ""
+        } else { name.clone() }
+        _ => ""
+    }
+}

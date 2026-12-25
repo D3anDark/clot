@@ -1,0 +1,138 @@
+namespace clot.mrpack
+
+/// A file the installed version of the pack brought, and its project if that is known.
+priv struct Was { path: str, sha512: str, project: str }
+
+/// A file of the game directory. `sha512` is empty for anything that is not one readable file: a link, a
+/// directory, or a mod that is there both on and off. It equals no sum, so it counts as the player's.
+priv struct There { path: str, off: bool, sha512: str, project: str }
+
+/// A file the new version brings.
+priv struct Next { path: str, sha512: str, off: bool, project: str }
+
+/// One change. Without a `path` the file `from` goes, without a `from` the file is new. `was` is the sum `from` has to have.
+@derive(Eq, std.Json)
+priv struct Step { path: str, sha512: str, off: bool, from: str, was: str, tag: Option<Tag> }
+
+priv struct Moves { steps: Vec<Step>, added: Vec<str>, removed: Vec<str>, kept: Vec<str> }
+
+/// Names come from packs, so the hashes are seeded.
+priv fn table<V>() -> std.SecureMap<str, V> needs { std.sys.Random } fails { clot.Fault } {
+    std.SecureMap.new<str, V>() catch { e => fail clot.Fault { kind: .Disk, detail: "no random numbers: ${e.kind}" } }
+}
+
+/// One project may have a mod and a resource pack, and they are not versions of each other.
+priv fn owner(path: str, project: str) -> str { "${path.split("/")[0]}/$project" }
+
+/// Takes the first number left under `key`.
+priv fn first_of(mut from: std.SecureMap<str, Vec<u64>>, key: str) -> Option<u64> {
+    let .Some(all) = from.get_cloned_str(key) else { return .None }
+    if all.is_empty() { return .None }
+    let one = all[0]
+    from.insert(key.clone(), all[1..].to_vec())
+    .Some(one)
+}
+
+priv fn group(mut into: std.SecureMap<str, Vec<u64>>, key: str, i: u64) {
+    let all = into.get_cloned_str(key) ?? []
+    all.push(i)
+    into.insert(key.clone(), all)
+}
+
+/// Compares what the pack brought, what is there now and what the new version brings.
+///
+/// A file the player changed, added or put in the way stays, and so does another version of a mod they chose
+/// themselves. A file they deleted comes back only when the pack changed it.
+priv fn moves(old: Vec<Was>, disk: Vec<There>, next: Vec<Next>) -> Moves needs { std.sys.Random } fails { clot.Fault } {
+    let old_at = table<u64>()?
+    let disk_at = table<u64>()?
+    let next_at = table<u64>()?
+    for i in 0..old.len() { old_at.insert(old[i].path.clone(), i) }
+    for i in 0..disk.len() { disk_at.insert(disk[i].path.clone(), i) }
+    for i in 0..next.len() { next_at.insert(next[i].path.clone(), i) }
+
+    let old_of = table<Vec<u64>>()?
+    for i in 0..old.len() {
+        if !old[i].project.is_empty() && !next_at.contains_str(old[i].path) { group(mut old_of, owner(old[i].path, old[i].project), i) }
+    }
+    let disk_of = table<Vec<u64>>()?
+    for i in 0..disk.len() {
+        let d = disk[i]
+        if !d.project.is_empty() && !old_at.contains_str(d.path) && !next_at.contains_str(d.path) { group(mut disk_of, owner(d.path, d.project), i) }
+    }
+
+    let out = Moves { steps: [], added: [], removed: [], kept: [] }
+    let used = Vec.filled<bool>(old.len(), false)
+    for n in next {
+        let mine = owner(n.path, n.project)
+        let was = old_at.get_cloned_str(n.path)
+        if was.is_none() && !n.project.is_empty() { was = first_of(mut old_of, mine) }
+        let here: Option<u64> = .None
+        if was is .Some(i) {
+            used[i] = true
+            here = disk_at.get_cloned_str(old[i].path)
+        }
+        if here.is_none() && !n.project.is_empty() { here = first_of(mut disk_of, mine) }
+        if here.is_none() { here = disk_at.get_cloned_str(n.path) }
+
+        let unchanged = was is .Some(i) && old[i].sha512 == n.sha512
+        let .Some(h) = here else {
+            // Deleted by the player.
+            if unchanged { continue }
+            out.steps.push(Step { path: n.path.clone(), sha512: n.sha512.clone(), off: n.off, from: "", was: "", tag: .None })
+            continue
+        }
+        let d = disk[h]
+        let ours = was is .Some(i) && old[i].path == d.path && old[i].sha512 == d.sha512
+        if ours && (d.sha512 != n.sha512 || d.path != n.path) {
+            out.steps.push(Step { path: n.path.clone(), sha512: n.sha512.clone(), off: d.off, from: d.path.clone(), was: d.sha512.clone(), tag: .None })
+        } else if d.sha512 != n.sha512 && !unchanged { out.kept.push(d.path.clone()) }
+    }
+    for i in 0..old.len() {
+        if used[i] { continue }
+        let .Some(h) = disk_at.get_cloned_str(old[i].path) else { continue }
+        if disk[h].sha512 == old[i].sha512 {
+            out.steps.push(Step { path: "", sha512: "", off: false, from: old[i].path.clone(), was: old[i].sha512.clone(), tag: .None })
+        } else { out.kept.push(old[i].path.clone()) }
+    }
+
+    // A place is free only when what lies there leaves it, and a step dropped here may keep the next one from its place.
+    // A file needs every name above it as a directory, and its own name free of a directory that keeps a file.
+    loop {
+        let leaving = table<bool>()?
+        for s in out.steps { if s.from != s.path { leaving.insert(s.from.clone(), true) } }
+        let full = table<bool>()?
+        for d in disk { if !leaving.contains_str(d.path) { for up in above(d.path) { full.insert(up.clone(), true) } } }
+        let before = out.steps.len()
+        let stay: Vec<Step> = []
+        for s in out.steps {
+            let names: Vec<str> = []
+            if !s.path.is_empty() && s.path != s.from {
+                names = above(s.path)
+                names.push(s.path.clone())
+            }
+            if names.find(|n| (disk_at.contains_str(n) && !leaving.contains_str(n)) || (n == s.path && full.contains_str(n))) is .Some(n) { out.kept.push(n) } else { stay.push(s.clone()) }
+        }
+        out.steps = stay
+        if out.steps.len() == before { break }
+    }
+    for s in out.steps {
+        if s.path.is_empty() { out.removed.push(s.from.clone()) } else if s.from.is_empty() { out.added.push(s.path.clone()) }
+    }
+    out.added.sort()
+    out.removed.sort()
+    out.kept.sort()
+    out.kept.dedup()
+    out
+}
+
+/// The names of the directories a path lies in.
+priv fn above(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = path.clone()
+    while at.contains("/") {
+        at = std.path.parent(at) ?? ""
+        out.push(at.clone())
+    }
+    out
+}

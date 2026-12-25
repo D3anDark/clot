@@ -1,0 +1,1107 @@
+namespace clot.screens
+
+// The Mods tab: mods, resource packs and shaders of the open instance, their updates, and its pack.
+
+/// How long an instance is not checked for updates again by itself.
+const CHECK_EVERY: u64 = 3600000
+/// Instances whose updates and news are remembered. The oldest one goes first.
+const CHECKS_HELD: u64 = 16
+
+/// What the last look for updates found. It outlives the visit, or a second visit within the hour would show none.
+struct Check {
+    id: str
+    /// The version of the game it looked for.
+    game: str
+    at_ms: u64
+    waits: bool = true
+    /// The site answered. Until then `list` is what the look before it found.
+    answered: bool = false
+    /// The player asked, so a failure is told.
+    by_hand: bool
+    list: Vec<clot.Update> = []
+}
+
+/// What the player has yet to read about an instance that is not open.
+struct Told { id: str, stayed: Vec<str> = [], report: Option<clot.PackReport> = .None, saved: Option<(str, Vec<str>)> = .None }
+
+/// A lever or a removal on its way. `on` is what the lever shows meanwhile.
+struct Moving { kind: clot.Kind, file: str, on: bool }
+
+/// A directory or a file of the pack to be saved: `files[from..to]`. Tops are the first names of the paths,
+/// the others lie in the top at `above`.
+struct Part { path: str, from: u64, to: u64, top: bool, above: u64, out: bool = false }
+
+@derive(Copy, Eq, Show) enum Leaf { List, Versions, Save }
+
+struct Mods {
+    of: str = ""
+    load: Ready = .Loading
+    fault: Option<clot.Fault> = .None
+    /// Lists asked for, by the page or by a quick change.
+    due: u64 = 0
+    list: Vec<clot.Addon> = []
+    troubles: Vec<clot.Trouble> = []
+    /// One line per file in trouble, and the place of the trouble in `troubles`.
+    hurt: Vec<(str, u64)> = []
+    /// Mods that will not work. Copies of one mod count once.
+    broken: u64 = 0
+    all_hurt: bool = false
+    pack: Option<clot.Pack> = .None
+    unfinished: bool = false
+    /// Updates of what is in `list`.
+    news: Vec<clot.Update> = []
+    checks: Vec<Check> = []
+    moving: Vec<Moving> = []
+    /// What the last update says: files that came along, files that stayed, and what it could not find.
+    stayed: Vec<str> = []
+    report: Option<clot.PackReport> = .None
+    /// Where the last pack was written, and what could not go into it.
+    saved: Option<(str, Vec<str>)> = .None
+    told: Vec<Told> = []
+
+    kind: clot.Kind = .Mod
+    filter: str = ""
+    /// The file whose details show.
+    open: str = ""
+    leaf: Leaf = .List
+
+    /// The state of the list of the open leaf.
+    leaf_load: Ready = .Loading
+    leaf_fault: Option<clot.Fault> = .None
+    releases: Vec<clot.Release> = []
+    files: Vec<str> = []
+    parts: Vec<Part> = []
+    /// The directory that shows what is in it.
+    unfolded: str = ""
+    to: str = ""
+}
+
+/// The boxes the player closes after reading.
+@derive(Copy, Eq, Show) enum Notice { Report, Stayed, Saved, ByHand }
+
+enum ModsMsg {
+    /// Shows the page of a file that only the player may download.
+    OpenPage(str)
+    Again
+    /// "" opens Find as it was, a name looks for that mod.
+    Find(str)
+    Check
+    UpdateAll
+    /// `file` of the open kind, or of a mod in trouble.
+    Update { kind: clot.Kind, file: str }
+    Switch { kind: clot.Kind, file: str, on: bool }
+    Drop { kind: clot.Kind, file: str }
+    Install(str)
+    AllHurt
+    Kind(clot.Kind)
+    Filter(str)
+    Open(str)
+    /// The player has read it.
+    Heard(Notice)
+    Finish
+    Abandon
+    Back
+    Versions
+    Change(str)
+    Saving
+    Unfold(str)
+    /// The part at this place goes in or stays out.
+    Leave(u64)
+    To(str)
+    Save
+}
+
+/// The tab opened, or shows another instance.
+fn State.mods_enter(mut s: State) {
+    let id = s.selected.clone()
+    if s.mods.of != id { s.mods_swap(id) }
+    if s.mods.leaf == .Versions { s.mods.leaf = .List }
+    s.mods_list()
+}
+
+/// Another instance opens. What was not read of this one waits until the player is back.
+priv fn State.mods_swap(mut s: State, move id: str) {
+    let old = std.mem.replace(mut s.mods, Mods { of: id.clone() })
+    s.mods.checks = old.checks
+    s.mods.told = old.told
+    if !old.stayed.is_empty() || old.report is .Some(_) || old.saved is .Some(_) {
+        let at = s.mods_aside(old.of)
+        s.mods.told[at] = Told { id: old.of, stayed: old.stayed, report: old.report, saved: old.saved }
+    }
+    if s.mods.told.find_index(|t| t.id == id) is .Some(at) && s.mods.told.try_remove(at) is .Some(t) {
+        s.mods.stayed = t.stayed
+        s.mods.report = t.report
+        s.mods.saved = t.saved
+    }
+}
+
+/// The place of what is kept for the instance `id`.
+priv fn State.mods_aside(mut s: State, id: str) -> u64 {
+    if s.mods.told.find_index(|t| t.id == id) is .Some(at) { return at }
+    if s.mods.told.len() >= CHECKS_HELD { let _ = s.mods.told.try_remove(0) }
+    s.mods.told.push(Told { id: id.clone() })
+    s.mods.told.len() - 1
+}
+
+priv fn State.mods_list(mut s: State) {
+    if s.mods.load == .Failed { s.mods.load = .Loading }
+    s.mods.due += 1
+    s.ask(.Addons(s.mods.of.clone()))
+}
+
+priv fn State.mods_game(s: State) -> str { if s.find(s.mods.of) is .Some(i) { s.instances[i].version.clone() } else { "" } }
+
+/// Asks for the updates. By itself at most once an hour, unless the version of the game is another one.
+priv fn State.mods_check(mut s: State, by_hand: bool) {
+    let id = s.mods.of.clone()
+    let game = s.mods_game()
+    // Shown on while the site is asked, and when it does not answer.
+    let list: Vec<clot.Update> = []
+    if s.mods.checks.find_index(|c| c.id == id) is .Some(at) {
+        let old = s.mods.checks[at]
+        if old.waits {
+            if by_hand { s.mods.checks[at].by_hand = true }
+            return
+        }
+        if !by_hand && old.game == game && s.now_ms < old.at_ms + CHECK_EVERY { return }
+        if old.game == game { list = old.list.clone() }
+        let _ = s.mods.checks.try_remove(at)
+    }
+    if s.mods.checks.len() >= CHECKS_HELD { let _ = s.mods.checks.try_remove(0) }
+    s.mods.checks.push(Check { id: id.clone(), game, at_ms: s.now_ms, by_hand, list })
+    s.ask(.Updates(id))
+}
+
+/// Leaves the updates that still are one: the file is there, in another version.
+priv fn State.mods_sift(mut s: State) {
+    let news: Vec<clot.Update> = []
+    for c in s.mods.checks {
+        if c.id != s.mods.of { continue }
+        for u in c.list {
+            if s.mods.list.any(|a| a.kind == u.kind && a.file == u.file && a.version_id != u.version_id) { news.push(u.clone()) }
+        }
+    }
+    s.mods.news = news
+}
+
+fn State.mods_did(mut s: State, move a: clot.Answer) {
+    let here = s.mods.of.clone()
+    match move a {
+        .Addons { id, list, troubles, pack, unfinished } => {
+            if id != here { return }
+            if s.mods.due > 0 { s.mods.due -= 1 }
+            if s.mods.due == 0 { s.mods.moving.clear() }
+            let hurt: Vec<(str, u64)> = []
+            let broken: u64 = 0
+            for n in 0..troubles.len() {
+                match troubles[n] {
+                    .Duplicate { files } => {
+                        if !files.any(|f| hurt.any(|h| h.0 == f)) { broken += 1 }
+                        for f in files { hurt.push((f.clone(), n)) }
+                    }
+                    .WrongVersion { file } | .WrongLoader { file } | .Missing { file, .. } | .Incompatible { file, .. } | .Unmet { file, .. } => {
+                        if !hurt.any(|h| h.0 == file) { broken += 1 }
+                        hurt.push((file.clone(), n))
+                    }
+                }
+            }
+            // Neither page has a sense now: what it asked about is gone, or its question would finish the change.
+            let same = if s.mods.pack is .Some(was) && pack is .Some(now) { was.project == now.project } else { false }
+            if unfinished || (s.mods.leaf == .Versions && !same) { s.mods.leaf = .List }
+            s.mods.hurt = hurt
+            s.mods.broken = broken
+            s.mods.list = list
+            s.mods.troubles = troubles
+            s.mods.pack = pack
+            s.mods.unfinished = unfinished
+            s.mods.load = .Ready
+            s.mods.fault = .None
+            if !s.mods.list.is_empty() { s.mods_check(false) }
+            s.mods_sift()
+        }
+        .Updates { id, list } => {
+            if s.mods.checks.find_index(|c| c.id == id) is .Some(at) {
+                s.mods.checks[at].waits = false
+                if id == here && s.mods.checks[at].game != s.mods_game() {
+                    // The game got another version meanwhile.
+                    let by_hand = s.mods.checks[at].by_hand
+                    s.mods_check(by_hand)
+                    return
+                }
+                s.mods.checks[at].answered = true
+                s.mods.checks[at].list = list
+            }
+            if id == here { s.mods_sift() }
+        }
+        .Updated { id, stayed } => if id == here { s.mods.stayed = stayed } else {
+            let at = s.mods_aside(id)
+            s.mods.told[at].stayed = stayed
+        }
+        .PackUpdated { id, report } => if id == here { s.mods.report = .Some(report) } else {
+            let at = s.mods_aside(id)
+            s.mods.told[at].report = .Some(report)
+        }
+        .Releases { list, .. } => {
+            s.mods.releases = list
+            s.mods.leaf_load = .Ready
+        }
+        .PackFiles { id, list } => {
+            if id != here || s.mods.leaf != .Save || s.mods.leaf_load != .Loading { return }
+            let out = std.Set.new<str>()
+            for x in s.mods.parts { if x.out { let _ = out.insert(x.path.clone()) } }
+            s.mods.parts = pack_parts(list)
+            for x in mut s.mods.parts { x.out = out.contains(x.path) }
+            s.mods.files = list
+            s.mods.leaf_load = .Ready
+        }
+        .Saved { id, to, notes } => if id == here { s.mods.saved = .Some((to, notes)) } else {
+            let at = s.mods_aside(id)
+            s.mods.told[at].saved = .Some((to, notes))
+        }
+        _ => {}
+    }
+}
+
+/// Whether the page waits for the versions of `project`. Find may have asked for the same, so it gets the answer too.
+fn State.mods_asked(s: State, project: str, instance: str) -> bool {
+    s.mods_packs(project, instance) && s.mods.leaf == .Versions && s.mods.leaf_load == .Loading
+}
+
+/// Whether the question is about the pack of this instance.
+priv fn State.mods_packs(s: State, project: str, instance: str) -> bool {
+    if s.mods.pack is .Some(k) { k.project == project && instance.is_empty() } else { false }
+}
+
+/// Sorted paths as their first names, each followed by what lies right in it.
+priv fn pack_parts(files: Vec<str>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let top: u64 = 0
+    for n in 0..files.len() {
+        let names = files[n].splitn("/", 3)
+        if out.is_empty() || out[top].path != names[0] {
+            top = out.len()
+            out.push(Part { path: names[0].clone(), from: n, to: n, top: true, above: top })
+        }
+        out[top].to = n + 1
+        if names.len() < 2 { continue }
+        let sub = "${names[0]}/${names[1]}"
+        let last = out.len() - 1
+        if out[last].top || out[last].path != sub { out.push(Part { path: sub, from: n, to: n, top: false, above: top }) }
+        out[out.len() - 1].to = n + 1
+    }
+    out
+}
+
+/// The places of the files that go into the pack, as pieces of `files`.
+priv fn State.mods_chosen(s: State) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let parts = s.mods.parts
+    for n in 0..parts.len() {
+        // What lies in a directory is counted by its parts.
+        if parts[n].top && n + 1 < parts.len() && !parts[n + 1].top { continue }
+        if !parts[n].out && !parts[parts[n].above].out { out.push((parts[n].from, parts[n].to)) }
+    }
+    out
+}
+
+/// Ends the waiting for `what`. `f` is why it failed, none when it was never sent. True when the page itself tells it.
+fn State.mods_undid(mut s: State, what: clot.Errand, f: Option<clot.Fault>) -> bool {
+    let here = s.mods.of.clone()
+    match what {
+        .Addons(id) => {
+            if id == here {
+                s.mods_settle()
+                s.mods.load = .Failed
+                s.mods.fault = f.clone()
+            }
+            true
+        }
+        .Updates(id) => {
+            let Option.Some(at) = s.mods.checks.find_index(|c| c.id == id) else { return true }
+            let told = s.mods.checks[at].by_hand && id == here
+            s.mods.checks[at].waits = false
+            if f is .Some(e) { return !told && (e.kind == .Offline || id != here) }
+            // Nobody looked, so the hour does not count.
+            let _ = s.mods.checks.try_remove(at)
+            !told
+        }
+        .Releases { project, instance, .. } => {
+            if s.mods_asked(project, instance) {
+                s.mods.leaf_load = .Failed
+                s.mods.leaf_fault = f.clone()
+            }
+            s.mods_packs(project, instance)
+        }
+        .PackFiles(id) => {
+            if id == here && s.mods.leaf == .Save && s.mods.leaf_load == .Loading {
+                s.mods.leaf_load = .Failed
+                s.mods.leaf_fault = f.clone()
+            }
+            true
+        }
+        .Switch { id, .. } | .Drop { id, .. } => {
+            if id == here { s.mods_settle() }
+            s.mods_repeat(id, f)
+        }
+        .Add { id, .. } | .Update { id, .. } | .UpdatePack { id, .. } | .FinishPack(id) | .AbandonPack(id) => s.mods_repeat(id, f)
+        _ => false
+    }
+}
+
+/// A quick errand came back without a list.
+priv fn State.mods_settle(mut s: State) {
+    if s.mods.due > 0 { s.mods.due -= 1 }
+    if s.mods.due == 0 { s.mods.moving.clear() }
+}
+
+/// A change that failed may have done a part of its work.
+priv fn State.mods_repeat(mut s: State, id: str, f: Option<clot.Fault>) -> bool {
+    if f is .Some(_) && id == s.mods.of { s.mods_list() }
+    false
+}
+
+fn State.mods_wait(s: State) -> bool {
+    s.mods.due > 0 || s.mods.checks.any(|c| c.waits) || (s.mods.leaf != .List && s.mods.leaf_load == .Loading)
+}
+
+/// The pictures that show, from top to bottom, and their longer side in points. The files name none.
+fn State.mods_pictures(_s: State) -> (Vec<clot.Picture>, f32) { ([], 0.0) }
+
+/// Why nothing in this instance can change now.
+fn State.mods_lock(s: State) -> Option<str> {
+    if s.is_live(s.mods.of) { return .Some(both(s.lang, "The game is running. Stop it to change what is in it.", "Gra działa. Zatrzymaj ją, aby zmienić jej zawartość.")) }
+    if s.trash_problem(s.mods.of) is .Some(t) { return .Some(word(s.lang, t)) }
+    if s.working() { return .Some(word(s.lang, .WaitJob)) }
+    .None
+}
+
+/// Whether the files can change now. Every change finishes a cut off one of the pack on its way, and then the
+/// player could not go back any more, so that choice comes first.
+priv fn State.mods_free(s: State) -> bool { s.mods_lock() is .None && !s.mods.unfinished }
+
+/// Whether nothing is happening to this file yet, so the lever or the trash can take it.
+priv fn State.mods_loose(s: State, kind: clot.Kind, file: str) -> bool {
+    s.mods_free() && !s.mods.moving.any(|g| g.kind == kind && g.file == file)
+}
+
+/// The file is there both on and off. It cannot be switched then, and the trash takes the one that is off.
+fn has_twin(m: Mods, kind: clot.Kind, file: str) -> bool { m.list.count(|a| a.kind == kind && a.file == file) > 1 }
+
+/// The updates one press installs.
+fn State.mods_due(s: State) -> Vec<clot.Update> { s.mods.news.filter(|u| !u.locked) }
+
+/// The game without a loader: it reads no mods and no shaders.
+fn State.bare(s: State) -> bool { s.sheet_of == s.mods.of && s.sheet_state == .Ready && !s.sheet.parts.any(|x| x.on && LOADERS.any(|l| l.uid() == x.uid)) }
+
+/// Why the pack cannot be saved like this.
+priv fn State.save_problem(s: State) -> Option<str> {
+    let to = s.mods.to
+    if s.mods_lock() is .Some(t) { return .Some(t) }
+    if !to.starts_with("/") { return .Some(both(s.lang, "Write the whole path. It starts with /.", "Podaj całą ścieżkę. Zaczyna się od /.")) }
+    if to.ends_with("/") { return .Some(both(s.lang, "Write the name of the file too.", "Dopisz nazwę pliku.")) }
+    if !std.text.lower(to).ends_with(".mrpack") { return .Some(both(s.lang, "The name has to end with .mrpack.", "Nazwa musi kończyć się na .mrpack.")) }
+    if s.mods_chosen().is_empty() { return .Some(both(s.lang, "Leave at least one file in.", "Zostaw przynajmniej jeden plik.")) }
+    .None
+}
+
+/// A name a file can have: no separators, no leading dot, and short enough with its ending.
+priv fn pack_file_name(name: str) -> str {
+    let out = ""
+    for c in std.text.chars(name) {
+        if out.len() > 200 { break }
+        if c < 32 || c == 47 || (c == 46 && out.is_empty()) { continue }
+        out.push_scalar(c)
+    }
+    if out.trim().is_empty() { "pack" } else { out.trim().clone() }
+}
+
+fn State.mods_act(mut s: State, move m: ModsMsg) {
+    let id = s.mods.of.clone()
+    let still = s.mods_lock() is .None && s.mods.moving.is_empty()
+    let free = still && !s.mods.unfinished
+    match move m {
+        .Again => match s.mods.leaf {
+            .List => s.mods_list(),
+            .Versions => s.ask_versions(),
+            .Save => s.ask_files(),
+        }
+        .Find(name) => {
+            s.finder_enter(id)
+            s.finder_act(.Kind(s.mods.kind))
+            if !name.is_empty() {
+                s.finder_act(.Kind(.Mod))
+                s.finder_act(.Text(name))
+                s.finder_act(.Ask)
+            }
+        }
+        .Check => s.mods_check(true)
+        .UpdateAll => {
+            let what = s.mods_due()
+            if free && !what.is_empty() { s.mods_update(what) }
+        }
+        .Update { kind, file } => {
+            let what = s.mods_due().filter(|u| u.kind == kind && u.file == file)
+            if free && !what.is_empty() { s.mods_update(what) }
+        }
+        .Switch { kind, file, on } => {
+            if !s.mods_loose(kind, file) || has_twin(s.mods, kind, file) { return }
+            s.calm()
+            s.mods.moving.push(Moving { kind, file: file.clone(), on })
+            s.mods.due += 1
+            s.ask(.Switch { id, kind, file, on })
+        }
+        .Drop { kind, file } => {
+            if !s.mods_loose(kind, file) { return }
+            s.calm()
+            s.mods.moving.push(Moving { kind, file: file.clone(), on: false })
+            s.mods.due += 1
+            s.ask(.Drop { id, kind, file })
+        }
+        .Install(project) => if free {
+            s.calm()
+            s.ask(.Add { id, site: .Modrinth, project, version_id: "" })
+        }
+        .AllHurt => s.mods.all_hurt = !s.mods.all_hurt
+        .OpenPage(url) => s.ask(.OpenPage(url))
+        .Kind(k) => {
+            s.open_tab(.Mods)
+            s.mods.leaf = .List
+            s.mods.kind = k
+            s.mods.open = ""
+        }
+        .Filter(t) => s.mods.filter = t
+        .Open(file) => s.mods.open = if s.mods.open == file { "" } else { file }
+        .Heard(what) => match what {
+            .Report => s.mods.report = .None,
+            .Stayed => s.mods.stayed.clear(),
+            .Saved => s.mods.saved = .None,
+            .ByHand => s.by_hand = .None,
+        }
+        .Finish => if still {
+            s.calm()
+            s.ask(.FinishPack(id))
+        }
+        .Abandon => if still {
+            s.calm()
+            s.ask(.AbandonPack(id))
+        }
+        .Back => s.mods_turn(.List)
+        .Versions => if !s.mods.unfinished {
+            s.mods_turn(.Versions)
+            s.ask_versions()
+        }
+        .Change(version_id) => if free {
+            s.calm()
+            s.mods.report = .None
+            s.mods_turn(.List)
+            s.ask(.UpdatePack { id, version_id })
+        }
+        .Saving => if !s.mods.unfinished {
+            s.mods_turn(.Save)
+            if s.mods.to.is_empty() && !s.downloads.is_empty() && s.find(id) is .Some(i) { s.mods.to = "${s.downloads}/${pack_file_name(s.instances[i].name)}.mrpack" }
+            s.ask_files()
+        }
+        .Unfold(path) => s.mods.unfolded = if s.mods.unfolded == path { "" } else { path }
+        .Leave(at) => if at < s.mods.parts.len() { s.mods.parts[at].out = !s.mods.parts[at].out }
+        .To(t) => s.mods.to = t
+        .Save => {
+            if s.mods.leaf_load != .Ready || s.save_problem() is .Some(_) { return }
+            let files: Vec<str> = []
+            for (from, to) in s.mods_chosen() {
+                for n in from..to { files.push(s.mods.files[n].clone()) }
+            }
+            s.calm()
+            s.mods.saved = .None
+            s.ask(.SavePack { id, files, to: s.mods.to.clone() })
+        }
+    }
+}
+
+priv fn State.mods_update(mut s: State, move what: Vec<clot.Update>) {
+    s.calm()
+    s.mods.stayed.clear()
+    s.ask(.Update { id: s.mods.of.clone(), what })
+}
+
+priv fn State.mods_turn(mut s: State, to: Leaf) {
+    s.mods.leaf = to
+    s.page = 0.0
+}
+
+priv fn State.ask_versions(mut s: State) {
+    let Option.Some(k) = s.mods.pack else { return }
+    s.mods.leaf_load = .Loading
+    s.ask(.Releases { site: .Modrinth, project: k.project.clone(), kind: .Pack, instance: "" })
+}
+
+priv fn State.ask_files(mut s: State) {
+    s.mods.leaf_load = .Loading
+    s.ask(.PackFiles(s.mods.of.clone()))
+}
+
+// Drawing.
+
+/// Rows of one height, so the ones out of sight can be left out.
+const ADDON_H: f32 = 56.0
+const PART_H: f32 = 44.0
+/// Files in trouble and lines of a report that show before the player asks for more.
+const FEW_HURT: u64 = 3
+const FEW_LINES: u64 = 12
+/// Files of the player an update left alone. All matter, but a page has an end.
+const KEPT_LINES: u64 = 200
+/// A list this long has a filter.
+const LONG_LIST: u64 = 12
+
+fn mods_page(s: State, p: Paint, i: clot.Instance, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let room = w - PAGE_BAR
+    page_box(s, p, h, mut v) { mut v =>
+        if s.mods.of != i.id || s.mods.load == .Loading {
+            para(mut v, "wait", both(s.lang, "Reading the files...", "Czytanie plików..."), 14.0, p.ink, room)
+        } else if s.mods.load == .Failed {
+            mods_sorry(s, p, both(s.lang, "Clot could not list the files of this instance.", "Clot nie mógł odczytać plików tej instancji."), s.mods.fault, room, mut v)
+        } else {
+            match s.mods.leaf {
+                .List => addon_page(s, p, room, mut v),
+                .Versions => pack_versions(s, p, room, mut v),
+                .Save => save_page(s, p, room, mut v),
+            }
+        }
+    }
+}
+
+priv fn mods_sorry(s: State, p: Paint, t: str, f: Option<clot.Fault>, w: f32, mut v: ui.View<Msg>) {
+    let why = if f is .Some(e) { "$t ${fault_text(s.lang, e.kind)}" } else { t.clone() }
+    mishap(mut v, p, why, if f is .Some(e) { e.detail } else { "" }, w, .Some((word(s.lang, .Retry), .Mods(.Again))))
+}
+
+fn kind_name(lang: clot.Lang, k: clot.Kind) -> str {
+    match k {
+        .Mod => both(lang, "Mods", "Mody"), .Resources => both(lang, "Resource packs", "Paczki zasobów"), .Shader => both(lang, "Shaders", "Shadery")
+        .Pack => both(lang, "Packs", "Paczki")
+    }
+}
+
+/// "1.4 MB".
+fn addon_size(lang: clot.Lang, bytes: u64) -> str {
+    if bytes < 1000000 { return "${(bytes + 999) / 1000} kB" }
+    let tenth = (bytes + 50000) / 100000
+    "${tenth / 10}${if lang == .En { "." } else { "," }}${tenth % 10} MB"
+}
+
+/// What is wrong with the file, told after its name.
+priv fn hurt_why(lang: clot.Lang, t: clot.Trouble) -> str {
+    let en = lang == .En
+    match t {
+        .WrongVersion { .. } => both(lang, "Made for another version of Minecraft.", "Zrobiony dla innej wersji Minecrafta.")
+        .WrongLoader { .. } => both(lang, "Made for another mod loader.", "Zrobiony dla innego loadera modów.")
+        .Missing { needs, .. } => if en { "Needs $needs, which is not here." } else { "Wymaga $needs, którego tu nie ma." }
+        .Duplicate { .. } => both(lang, "The same mod is here more than once.", "Ten sam mod jest tu więcej niż raz.")
+        .Incompatible { other, .. } => if en { "Does not work together with $other." } else { "Nie działa razem z $other." }
+        .Unmet { needs, range, have, .. } => if en { "Needs $needs $range, but $have is here." } else { "Wymaga $needs $range, a jest $have." }
+    }
+}
+
+priv fn broken_text(lang: clot.Lang, n: u64) -> str {
+    if lang == .En { return "${english(n, "mod")} will not work" }
+    let t = plural(n, "mod", "mody", "modów")
+    if t.ends_with("mody") { "$t nie zadziałają" } else { "$t nie zadziała" }
+}
+
+/// One line: the first thing that holds the page back, or its actions.
+priv fn top_row(s: State, p: Paint, lock: Option<str>, w: f32, mut v: ui.View<Msg>) {
+    let m = s.mods
+    v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+        if lock is .Some(t) {
+            v.col("warn", ui.Box { style: plain(mut v, p.warn), w: .Fixed(12.0), h: .Fixed(12.0) }) { mut _v => }
+            v.text_box("why", t, .Fixed(w - 20.0), .Fixed(LINE_H), ink(mut v, ONEST, 14.0, p.ink))
+        } else {
+            if s.bare() && m.kind != .Resources {
+                push_button(mut v, p, "loader", both(s.lang, "Add a loader", "Dodaj loader"), 36.0, .Main, .Add, .Tab(.Version))
+            } else {
+                push_button(mut v, p, "find", match m.kind { .Mod | .Pack => both(s.lang, "Add mods", "Dodaj mody"), .Shader => both(s.lang, "Add shaders", "Dodaj shadery"), .Resources => both(s.lang, "Add resource packs", "Dodaj paczki zasobów") }, 36.0, .Main, .Add, .Mods(.Find("")))
+            }
+            let due = s.mods_due().len()
+            let state = m.checks.find_index(|c| c.id == m.of)
+            let waits = if state is .Some(at) { m.checks[at].waits } else { false }
+            if due > 0 {
+                button(mut v, p, "all", both(s.lang, "Update all ($due)", "Zaktualizuj wszystko ($due)"), 36.0, .Raised, .Mods(.UpdateAll))
+            } else if !m.list.is_empty() {
+                let label = if waits { both(s.lang, "Checking...", "Sprawdzanie...") } else { both(s.lang, "Check for updates", "Sprawdź aktualizacje") }
+                button(mut v, p, "check", label, 36.0, if waits { .Off } else { .Raised }, .Mods(.Check))
+                // Files from elsewhere are not looked up, so this says no more than that.
+                if m.news.is_empty() && state is .Some(at) && m.checks[at].answered && !waits { text(mut v, "none", both(s.lang, "No new versions", "Brak nowych wersji"), 14.0, p.dim) }
+            }
+            v.space()
+            if !m.list.is_empty() || m.pack is .Some(_) { button(mut v, p, "save", both(s.lang, "Save as a pack", "Zapisz jako paczkę"), 36.0, .Raised, .Mods(.Saving)) }
+        }
+    }
+}
+
+/// Sunken place for something to read. The caller knows its height.
+priv fn read_box(mut v: ui.View<Msg>, p: Paint, w: f32, h: f32) -> ui.Box {
+    ui.Box { style: block(mut v, p, ui.Id.none(), p.panel, p.panel), w: .Fixed(w), h: .Fixed(h), pad: pads(15.0, 12.0, 15.0, 12.0) }
+}
+
+/// Lists under their headings, with a button that puts them away. Returns its height.
+priv fn mods_told(s: State, p: Paint, key: str, title: str, lists: Vec<(str, Vec<str>, u64)>, w: f32, what: Notice, mut v: ui.View<Msg>) -> f32 {
+    let h: f32 = 24.0 + 32.0
+    for (_, lines, most) in lists {
+        if !lines.is_empty() { h += (std.num.min(lines.len(), most) + 1 + if lines.len() > most { 1 } else { 0 }).to_f32() * LINE_H + 8.0 }
+    }
+    v.col(key, read_box(mut v, p, w, h)) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(32.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("t", title, .Fixed(w - 150.0), .Fixed(LINE_H), ink(mut v, ONEST_BOLD, 14.0, p.ink))
+            v.space()
+            small_button(mut v, p, "ok", both(s.lang, "Close", "Zamknij"), 28.0, 0.0, .Mods(.Heard(what)))
+            v.describe(0, "${both(s.lang, "Close", "Zamknij")}, $title")
+        }
+        for n in 0..lists.len() {
+            let (name, lines, most) = lists[n]
+            if lines.is_empty() { continue }
+            v.spacer("g$n", .Fill, .Fixed(8.0))
+            v.text_box("h$n", name, .Fixed(w - 30.0), .Fixed(LINE_H), ink(mut v, ONEST, 14.0, p.dim))
+            for k in 0..std.num.min(lines.len(), most) { name_box(mut v, "l$n-$k", lines[k], ONEST, 14.0, w - 30.0, LINE_H, p.ink) }
+            if lines.len() > most { v.text_box("m$n", both(s.lang, "and ${lines.len() - most} more", "i jeszcze ${lines.len() - most}"), .Fixed(w - 30.0), .Fixed(LINE_H), ink(mut v, ONEST, 14.0, p.dim)) }
+        }
+    }
+    v.spacer("g-$key", .Fill, .Fixed(12.0))
+    h + 12.0
+}
+
+/// A bare file name is something the new versions needed. Every other line is a sentence about what did not work.
+fn came_along(line: str) -> bool { !line.contains(" stays: ") && (line.ends_with(".jar") || line.ends_with(".zip")) }
+
+/// Where the pack was written. Returns its height.
+priv fn saved_told(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) -> f32 {
+    let .Some(done) = s.mods.saved else { return 0.0 }
+    let lists: Vec<(str, Vec<str>, u64)> = [
+        (both(s.lang, "File:", "Plik:"), [done.0.clone()], 1)
+        (both(s.lang, "Left out, because a pack cannot hold these:", "Pominięto, bo paczka nie może tego zawierać:"), done.1.clone(), FEW_LINES)
+    ]
+    mods_told(s, p, "saved", both(s.lang, "The pack is saved", "Paczka zapisana"), lists, w, .Saved, mut v)
+}
+
+/// Files whose authors let only the player download them. Returns its height.
+priv fn hand_told(s: State, p: Paint, list: Vec<clot.Manual>, above: f32, w: f32, mut v: ui.View<Msg>) -> f32 {
+    let head: f32 = 84.0
+    v.col("hand", ui.Box { w: .Fixed(w), h: .Fixed(head) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(32.0), align: .Center, gap: 12.0 }) { mut v =>
+            alarm_sign(mut v, p, 18.0)
+            bold(mut v, "t", both(s.lang, "Download these files yourself (${list.len()})", "Pobierz te pliki samodzielnie (${list.len()})"), 14.0, p.ink)
+            v.space()
+            small_button(mut v, p, "ok", both(s.lang, "Close", "Zamknij"), 28.0, 0.0, .Mods(.Heard(.ByHand)))
+        }
+        para(mut v, "how", both(s.lang, "Their authors do not allow launchers to download them. Put each file in the named folder of this instance.", "Autorzy nie pozwalają launcherom ich pobierać. Włóż każdy plik do podanego folderu tej instancji."), 14.0, p.dim, w)
+    }
+    let (first, end) = near(s, above + head, list.len(), ADDON_H)
+    room(mut v, "hand-over", first, ADDON_H)
+    for n in first..end {
+        let f = list[n]
+        v.col("hand-$n", ui.Box { h: .Fixed(ADDON_H), w: .Fixed(w) }) { mut v =>
+            v.row("in", ui.Box { style: block(mut v, p, ui.Id.none(), p.panel, p.panel), h: .Fixed(52.0), w: .Fixed(w), gap: 12.0, align: .Center, pad: pads(12.0, 0.0, 8.0, 0.0) }) { mut v =>
+                let label = both(s.lang, "Open the page", "Otwórz stronę")
+                let side = if f.page.is_empty() { 0.0 } else { button_w(mut v, label) + 12.0 }
+                row_words(mut v, p, f.name, "", "Folder: ${f.folder}", true, w - 20.0 - side)
+                if !f.page.is_empty() { addon_button(mut v, p, "page", label, "$label, ${f.name}", .OpenPage(f.page.clone())) }
+            }
+        }
+    }
+    room(mut v, "hand-under", list.len() - end, ADDON_H)
+    v.spacer("g-hand", .Fill, .Fixed(12.0))
+    head + list.len().to_f32() * ADDON_H + 12.0
+}
+
+priv fn addon_page(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let m = s.mods
+    let lock = s.mods_lock()
+    let free = s.mods_free()
+    // How far down the page the next thing starts.
+    let y: f32 = 8.0
+    if m.unfinished {
+        v.col("cut", read_box(mut v, p, w, 112.0)) { mut v =>
+            v.row("t", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                alarm_sign(mut v, p, 18.0)
+                text(mut v, "t", both(s.lang, "The change of the pack was cut off", "Zmiana paczki została przerwana"), 14.0, p.ink)
+            }
+            para(mut v, "how", both(s.lang, "Some files are new and some are old. Finish it, or go back to the version you had.", "Część plików jest nowa, a część stara. Dokończ albo wróć do poprzedniej wersji."), 14.0, p.ink, w - 30.0)
+            v.space()
+            if lock is .None {
+                v.row("do", ui.Box { h: .Fixed(36.0), gap: 8.0 }) { mut v =>
+                    button(mut v, p, "finish", both(s.lang, "Finish", "Dokończ"), 36.0, .Main, .Mods(.Finish))
+                    button(mut v, p, "abandon", both(s.lang, "Restore the old version", "Przywróć poprzednią wersję"), 36.0, .Raised, .Mods(.Abandon))
+                }
+            }
+        }
+        v.spacer("g-cut", .Fill, .Fixed(12.0))
+        y += 124.0
+    }
+    if !m.unfinished || lock is .Some(_) {
+        top_row(s, p, lock, w, mut v)
+        v.spacer("g-top", .Fill, .Fixed(12.0))
+        y += 48.0
+    }
+    y += saved_told(s, p, w, mut v)
+    if s.by_hand is .Some(left) && left.0 == m.of && !left.1.is_empty() { y += hand_told(s, p, left.1, y, w, mut v) }
+    if m.report is .Some(r) {
+        let name = if m.pack is .Some(k) { "${k.name} ${k.version}" } else { "" }
+        let did = if s.lang == .En { "$name: ${english(r.added.len(), "file")} added, ${r.removed.len()} removed" } else { "$name: dodane pliki: ${r.added.len()}, usunięte: ${r.removed.len()}" }
+        let lists: Vec<(str, Vec<str>, u64)> = [
+            (both(s.lang, "You changed these, so yours stayed:", "Te pliki zmieniono ręcznie, więc zostały:"), r.kept.clone(), KEPT_LINES)
+            (both(s.lang, "The pack leaves these to you:", "Te pliki paczka zostawia do wyboru:"), r.optional.clone(), FEW_LINES)
+            (both(s.lang, "Added:", "Dodane:"), r.added.clone(), FEW_LINES)
+            (both(s.lang, "Removed:", "Usunięte:"), r.removed.clone(), FEW_LINES)
+        ]
+        y += mods_told(s, p, "report", did, lists, w, .Report, mut v)
+    }
+    if !m.stayed.is_empty() {
+        let came = m.stayed.filter(|t| came_along(t))
+        let rest = m.stayed.filter(|t| !came_along(t))
+        let title = if rest.is_empty() { both(s.lang, "The update is done", "Aktualizacja gotowa") } else { both(s.lang, "Not everything could be updated", "Nie wszystko udało się zaktualizować") }
+        let lists: Vec<(str, Vec<str>, u64)> = [
+            (both(s.lang, "This needs your attention:", "To wymaga uwagi:"), rest, KEPT_LINES)
+            (both(s.lang, "Added, because the new versions need it:", "Dodano, bo wymagają tego nowe wersje:"), came, KEPT_LINES)
+        ]
+        y += mods_told(s, p, "stayed", title, lists, w, .Stayed, mut v)
+    }
+    if m.pack is .Some(k) {
+        pack_strip(s, p, k, free, w, mut v)
+        v.spacer("g-pack", .Fill, .Fixed(12.0))
+        y += 56.0
+    }
+    if m.broken > 0 {
+        v.row("bad", ui.Box { w: .Fixed(w), h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+            alarm_sign(mut v, p, 18.0)
+            bold(mut v, "t", broken_text(s.lang, m.broken), 14.0, p.ink)
+            v.space()
+            if m.hurt.len() > FEW_HURT { small_button(mut v, p, "more", if m.all_hurt { both(s.lang, "Show fewer", "Pokaż mniej") } else { both(s.lang, "Show all (${m.hurt.len()})", "Pokaż wszystkie (${m.hurt.len()})") }, 28.0, 0.0, .Mods(.AllHurt)) }
+        }
+        y += 36.0
+        let count = if m.all_hurt { m.hurt.len() } else { std.num.min(m.hurt.len(), FEW_HURT) }
+        let (first, end) = near(s, y, count, ADDON_H)
+        room(mut v, "bad-over", first, ADDON_H)
+        for n in first..end { hurt_row(s, p, n, free, w, mut v) }
+        room(mut v, "bad-under", count - end, ADDON_H)
+        v.spacer("g-bad", .Fill, .Fixed(12.0))
+        y += count.to_f32() * ADDON_H + 12.0
+    }
+    addon_list(s, p, free, y, w, mut v)
+}
+
+priv fn pack_strip(s: State, p: Paint, k: clot.Pack, free: bool, w: f32, mut v: ui.View<Msg>) {
+    let st = block(mut v, p, ui.Id.none(), p.panel, p.panel)
+    v.row("pack", ui.Box { style: st, w: .Fixed(w), h: .Fixed(44.0), gap: 12.0, align: .Center, pad: pads(12.0, 0.0, 6.0, 0.0) }) { mut v =>
+        let change = both(s.lang, "Change version", "Zmień wersję")
+        let works = free && !k.project.is_empty()
+        let line = w - 18.0 - if works { button_w(mut v, change) + 12.0 } else { 0.0 }
+        name_box(mut v, "name", both(s.lang, "Pack: ${k.name} ${k.version}", "Paczka: ${k.name} ${k.version}"), ONEST_BOLD, 14.0, line, LINE_H, p.ink)
+        if works { small_button(mut v, p, "change", change, 28.0, 0.0, .Mods(.Versions)) }
+    }
+}
+
+/// A button of a row. `about` is read aloud, because many rows have the same one.
+priv fn addon_button(mut v: ui.View<Msg>, p: Paint, key: str, label: str, about: str, move msg: ModsMsg) {
+    small_button(mut v, p, key, label, 28.0, 0.0, .Mods(msg))
+    v.describe(0, about)
+}
+
+/// Two lines about a file, cut where its buttons start.
+priv fn row_words(mut v: ui.View<Msg>, p: Paint, name: str, bad: str, note: str, bright: bool, w: f32) {
+    v.col("words", ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+        name_box(mut v, "name", name, ONEST_BOLD, 14.0, w, LINE_H, if bright { p.ink } else { p.dim })
+        v.row("note", ui.Box { w: .Fixed(w), h: .Fixed(18.0) }) { mut v =>
+            let used = if bad.is_empty() { 0.0 } else { std.num.min(v.measure_text(bad, ui.Font.sized(13.0, ONEST)) + 6.0, w) }
+            if used > 0.0 { name_box(mut v, "bad", bad, ONEST, 13.0, used, 18.0, p.alarm) }
+            if w - used > 40.0 { name_box(mut v, "rest", note, ONEST, 13.0, w - used, 18.0, p.dim) }
+        }
+    }
+}
+
+/// Which trouble of its file the one at `at` is.
+priv fn count_hurt(m: Mods, file: str, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..at { if m.hurt[i].0 == file { n += 1 } }
+    n
+}
+
+/// A file in trouble and what solves it.
+priv fn hurt_row(s: State, p: Paint, at: u64, free: bool, w: f32, mut v: ui.View<Msg>) {
+    let m = s.mods
+    let (file, t) = m.hurt[at]
+    let trouble = m.troubles[t]
+    let name = if m.list.find_index(|a| a.kind == .Mod && a.file == file) is .Some(i) { m.list[i].name.clone() } else { file.clone() }
+    let title = if trouble is .Duplicate { .. } { file.clone() } else { name.clone() }
+    let en = s.lang == .En
+    let off = both(s.lang, "Turn off", "Wyłącz")
+    let newer = m.news.any(|u| u.kind == .Mod && u.file == file && !u.locked)
+    let act: (str, str, ModsMsg) = match trouble {
+        .Missing { needs, project, .. } => if project.is_empty() { (both(s.lang, "Find mods", "Znajdź mody"), if en { "Find $needs" } else { "Znajdź $needs" }, .Find(needs.clone())) } else {
+            (both(s.lang, "Install", "Zainstaluj"), if en { "Install $needs" } else { "Zainstaluj $needs" }, .Install(project.clone()))
+        }
+        .WrongVersion { .. } | .WrongLoader { .. } | .Unmet { .. } | .Incompatible { .. } if newer => (both(s.lang, "Update", "Zaktualizuj"), both(s.lang, "Update $name", "Zaktualizuj $name"), .Update { kind: .Mod, file: file.clone() })
+        _ => (off, "${both(s.lang, "Turn off", "Wyłącz")} $title", .Switch { kind: .Mod, file: file.clone(), on: false })
+    }
+    // The key goes with the file, or a second Enter after a removal would reach the button of the next one.
+    let nth = count_hurt(m, file, at)
+    v.col("bad-$file-$nth", ui.Box { h: .Fixed(ADDON_H), w: .Fixed(w) }) { mut v =>
+        v.row("in", ui.Box { style: block(mut v, p, ui.Id.none(), p.panel, p.panel), h: .Fixed(52.0), w: .Fixed(w), gap: 12.0, align: .Center, pad: pads(12.0, 0.0, 8.0, 0.0) }) { mut v =>
+            let works = free && !(act.2 is .Switch { .. } && has_twin(m, .Mod, file))
+            let side = if works { button_w(mut v, act.0) + 12.0 } else { 0.0 }
+            row_words(mut v, p, title, hurt_why(s.lang, trouble), "", true, w - 20.0 - side)
+            if works { addon_button(mut v, p, "do", act.0, act.1, act.2.clone()) }
+        }
+    }
+}
+
+/// The filter and the files of the open kind.
+priv fn addon_list(s: State, p: Paint, free: bool, above: f32, w: f32, mut v: ui.View<Msg>) {
+    let m = s.mods
+    let kind = m.kind
+    let count = m.list.count(|a| a.kind == kind)
+    let y = above
+    if count > LONG_LIST || !m.filter.is_empty() {
+        v.row("sift", ui.Box { w: .Fixed(w), h: .Fixed(36.0) }) { mut v =>
+            v.col("filter", ui.Box { w: .Fixed(std.num.min(w, 320.0)) }) { mut v =>
+                entry(mut v, p, "in", both(s.lang, "Filter", "Filtruj"), m.filter, 36.0, .Mods(.Filter(m.filter.clone()))) { move t => .Mods(.Filter(t)) }
+            }
+        }
+        v.spacer("g-sift", .Fill, .Fixed(8.0))
+        y += 44.0
+    }
+    if count == 0 {
+        para(mut v, "none", if s.bare() && kind != .Resources { both(s.lang, "This is the bare game. Mods and shaders need a loader, for example Fabric.", "To czysta gra. Mody i shadery wymagają loadera, na przykład Fabrica.") } else { match kind {
+            .Mod => both(s.lang, "No mods here yet.", "Nie ma tu jeszcze modów."),
+            .Resources => both(s.lang, "No resource packs here yet.", "Nie ma tu jeszcze paczek zasobów."),
+            .Shader | .Pack => both(s.lang, "No shaders here yet.", "Nie ma tu jeszcze shaderów."),
+        } }, 14.0, p.dim, w)
+        return
+    }
+    let want = std.text.lower(m.filter.trim())
+    let shown: Vec<u64> = []
+    // The open file takes the places of more rows, so every place stays equally high.
+    let open: Option<u64> = .None
+    for n in 0..m.list.len() {
+        let a = m.list[n]
+        if a.kind != kind || !(want.is_empty() || std.text.lower(a.name).contains(want) || std.text.lower(a.file).contains(want)) { continue }
+        if open is .None && m.open.ends_with(a.file) && m.open == row_key(m, a) { open = .Some(shown.len()) }
+        shown.push(n)
+    }
+    if shown.is_empty() {
+        para(mut v, "none", both(s.lang, "Nothing matches the filter.", "Nic nie pasuje do filtra."), 14.0, p.dim, w)
+        return
+    }
+    let more: u64 = if open is .Some(at) { detail_places(m, m.list[shown[at]]) } else { 0 }
+    let places = shown.len() + more
+    let (first, end) = near(s, y, places, ADDON_H)
+    room(mut v, "over", first, ADDON_H)
+    let n = first
+    while n < end {
+        if open is .Some(at) && n > at && n <= at + more {
+            // A page that starts inside the details shows what is left of their place empty.
+            if n == at + 1 { addon_detail(s, p, m.list[shown[at]], more, free, w, mut v) } else { room(mut v, "cut$n", at + more + 1 - n, ADDON_H) }
+            n = at + more + 1
+            continue
+        }
+        let at = if open is .Some(o) && n > o { n - more } else { n }
+        addon_row(s, p, m.list[shown[at]], open is .Some(o) && o == at, free, w, mut v)
+        n += 1
+    }
+    room(mut v, "under", if places > n { places - n } else { 0 }, ADDON_H)
+}
+
+priv fn news_of(m: Mods, a: clot.Addon) -> Option<clot.Update> {
+    if m.news.find_index(|u| u.kind == a.kind && u.file == a.file) is .Some(i) { .Some(m.news[i].clone()) } else { .None }
+}
+
+/// A file can be there twice, on and off.
+fn row_key(m: Mods, a: clot.Addon) -> str {
+    if !a.on && m.list.any(|b| b.on && b.kind == a.kind && b.file == a.file) { "off-${a.file}" } else { "a-${a.file}" }
+}
+
+priv fn addon_row(s: State, p: Paint, a: clot.Addon, open: bool, free: bool, w: f32, mut v: ui.View<Msg>) {
+    let m = s.mods
+    let en = s.lang == .En
+    let news = news_of(m, a)
+    let hurt = if a.kind == .Mod && a.on { m.hurt.find_index(|h| h.0 == a.file) } else { Option<u64>.None }
+    let facts: Vec<str> = []
+    let bad = if hurt is .Some(h) { hurt_why(s.lang, m.troubles[m.hurt[h].1]) } else { "" }
+    if !a.version.is_empty() { facts.push(a.version.clone()) }
+    if m.pack is .Some(_) { facts.push(if a.pack { both(s.lang, "from the pack", "z paczki") } else { both(s.lang, "not from the pack", "spoza paczki") }) }
+    if news is .Some(u) { facts.push(if u.locked { if en { "kept, although ${u.to} is out" } else { "zostaje, choć jest już ${u.to}" } } else { if en { "${u.to} is out" } else { "jest już ${u.to}" } }) }
+    let on = if m.moving.find_index(|g| g.kind == a.kind && g.file == a.file) is .Some(g) && !has_twin(m, a.kind, a.file) { m.moving[g].on } else { a.on }
+    let id = row_key(m, a)
+    v.col(id, ui.Box { h: .Fixed(ADDON_H), w: .Fixed(w) }) { mut v =>
+        v.row("in", ui.Box { style: block(mut v, p, ui.Id.none(), p.panel, p.panel), h: .Fixed(52.0), w: .Fixed(w), gap: 12.0, align: .Center, pad: pads(12.0, 0.0, 8.0, 0.0) }) { mut v =>
+            let more = if open { both(s.lang, "Less", "Mniej") } else { both(s.lang, "More", "Więcej") }
+            let fresh = both(s.lang, "Update", "Zaktualizuj")
+            let can = free && news is .Some(u) && !u.locked
+            let side = LEVER_W + 12.0 + button_w(mut v, more) + 12.0 + if can { button_w(mut v, fresh) + 12.0 } else { 0.0 }
+            row_words(mut v, p, a.name, bad, std.text.join(facts, ", "), on, w - 20.0 - side)
+            if can { addon_button(mut v, p, "up", fresh, "$fresh ${a.name}", .Update { kind: a.kind, file: a.file.clone() }) }
+            addon_button(mut v, p, "more", more, "$more, ${a.name}", .Open(id.clone()))
+            lever(mut v, p, "on", if on { both(s.lang, "Turn off ${a.name}", "Wyłącz ${a.name}") } else { both(s.lang, "Turn on ${a.name}", "Włącz ${a.name}") }, on, free && !has_twin(m, a.kind, a.file), .Mods(.Switch { kind: a.kind, file: a.file.clone(), on: !a.on }))
+        }
+    }
+}
+
+/// Two rows for the facts and the button, one more for the sentences.
+priv fn detail_places(m: Mods, a: clot.Addon) -> u64 {
+    let locked = if news_of(m, a) is .Some(u) { u.locked } else { false }
+    if locked || (a.pack && m.pack is .Some(_) && !(a.on && has_twin(m, a.kind, a.file))) { 3 } else { 2 }
+}
+
+/// The open row goes on: everything else about the file, over `places` rows.
+priv fn addon_detail(s: State, p: Paint, a: clot.Addon, places: u64, free: bool, w: f32, mut v: ui.View<Msg>) {
+    let tall = places.to_f32() * ADDON_H
+    v.col("detail", ui.Box { h: .Fixed(tall), w: .Fixed(w) }) { mut v =>
+        v.col("in", ui.Box { style: block(mut v, p, ui.Id.none(), p.panel, p.panel), h: .Fixed(tall - 4.0), w: .Fixed(w), pad: pads(40.0, 6.0, 8.0, 6.0) }) { mut v =>
+            let label: f32 = 96.0
+            let lines: Vec<(str, str)> = [
+                (both(s.lang, "File", "Plik"), if a.on { a.file.clone() } else { "${a.file}.disabled" })
+                (both(s.lang, "Size", "Rozmiar"), addon_size(s.lang, a.size))
+                (both(s.lang, "Comes from", "Pochodzi z"), match a.site { .Modrinth => "Modrinth", .CurseForge => "CurseForge", .None | .Ftb | .AtLauncher | .Technic => both(s.lang, "a file put in by hand", "pliku włożonego ręcznie") })
+            ]
+            for n in 0..lines.len() {
+                v.row("l$n", ui.Box { h: .Fixed(22.0), gap: 0.0 }) { mut v =>
+                    v.text_box("k", lines[n].0, .Fixed(label), .Fixed(LINE_H), ink(mut v, ONEST, 14.0, p.dim))
+                    name_box(mut v, "v", lines[n].1, ONEST, 14.0, w - 48.0 - label, LINE_H, p.ink)
+                }
+            }
+            if news_of(s.mods, a) is .Some(u) && u.locked {
+                name_box(mut v, "kept", both(s.lang, "${u.to} is out. This file keeps its version, as set in Prism or by its pack.", "Jest już ${u.to}. Ten plik zostaje w swojej wersji: tak ustawiono w Prismie lub w paczce."), ONEST, 14.0, w - 48.0, LINE_H, p.ink)
+            }
+            let twin = a.on && has_twin(s.mods, a.kind, a.file)
+            if twin {
+                // The trash would take the other one.
+                name_box(mut v, "twin", both(s.lang, "The same file is here turned off too. Move that one to the trash first.", "Ten sam plik jest tu też wyłączony. Najpierw przenieś tamten do kosza."), ONEST, 14.0, w - 48.0, LINE_H, p.ink)
+            } else if a.pack && s.mods.pack is .Some(_) {
+                name_box(mut v, "back", both(s.lang, "The pack may bring it back from the trash. Turned off, it stays off.", "Paczka może przywrócić go z kosza. Wyłączony pozostanie wyłączony."), ONEST, 14.0, w - 48.0, LINE_H, p.ink)
+            }
+            v.space()
+            if free && !twin { addon_button(mut v, p, "drop", word(s.lang, .MoveToTrash), trash_it(s.lang, a.name), .Drop { kind: a.kind, file: a.file.clone() }) }
+        }
+    }
+}
+
+/// The way back and the name of a page inside the tab.
+priv fn leaf_head(s: State, p: Paint, t: str, w: f32, mut v: ui.View<Msg>) {
+    v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(36.0), gap: 12.0, align: .Center }) { mut v =>
+        let back = both(s.lang, "Back to the list", "Wróć do listy")
+        let side = button_w(mut v, back) + 16.0
+        button(mut v, p, "back", back, 36.0, .Raised, .Mods(.Back))
+        name_box(mut v, "t", t, ONEST_BOLD, 16.0, w - side, 22.0, p.ink)
+    }
+    v.spacer("g-top", .Fill, .Fixed(12.0))
+}
+
+priv fn pack_versions(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let m = s.mods
+    let .Some(k) = m.pack else { return }
+    leaf_head(s, p, k.name, w, mut v)
+    if m.leaf_load == .Loading {
+        para(mut v, "wait", both(s.lang, "Asking Modrinth for the versions...", "Pobieranie listy wersji z Modrinth..."), 14.0, p.ink, w)
+        return
+    }
+    if m.leaf_load == .Failed {
+        mods_sorry(s, p, both(s.lang, "The versions of this pack did not come.", "Nie udało się pobrać wersji tej paczki."), m.leaf_fault, w, mut v)
+        return
+    }
+    if m.releases.is_empty() {
+        para(mut v, "none", both(s.lang, "Modrinth has no version of this pack.", "Modrinth nie ma żadnej wersji tej paczki."), 14.0, p.ink, w)
+        return
+    }
+    let lock = s.mods_lock()
+    v.text_box("how", if lock is .Some(t) { t } else { both(s.lang, "Files you changed or added stay.", "Pliki zmienione lub dodane przez ciebie zostają.") }, .Fixed(w), .Fixed(LINE_H), ink(mut v, ONEST, 14.0, p.ink))
+    v.spacer("g-how", .Fill, .Fixed(12.0))
+    let count = m.releases.len()
+    let (first, end) = near(s, 88.0, count, ADDON_H)
+    room(mut v, "over", first, ADDON_H)
+    for n in first..end {
+        let r = m.releases[n]
+        let here = r.id == k.version_id
+        let facts: Vec<str> = [r.released.splitn("T", 2)[0].clone()]
+        if !r.games.is_empty() { facts.push("Minecraft ${std.text.join(r.games, ", ")}") }
+        if r.channel != "release" { facts.push(r.channel.clone()) }
+        v.col("r-${r.id}", ui.Box { h: .Fixed(ADDON_H), w: .Fixed(w) }) { mut v =>
+            v.row("in", ui.Box { style: block(mut v, p, ui.Id.none(), p.panel, p.panel), h: .Fixed(52.0), w: .Fixed(w), gap: 12.0, align: .Center, pad: pads(12.0, 0.0, 8.0, 0.0) }) { mut v =>
+                let label = if here { both(s.lang, "Installed", "Zainstalowana") } else { both(s.lang, "Change to this", "Zmień na tę") }
+                let side = button_w(mut v, label) + 12.0
+                row_words(mut v, p, r.number, "", std.text.join(facts, ", "), true, w - 20.0 - side)
+                if here {
+                    v.space()
+                    v.row("now", ui.Box { w: .Hug, pad: pads(0.0, 0.0, 8.0, 0.0) }) { mut v => text(mut v, "t", label, 14.0, p.dim) }
+                } else if lock is .None { addon_button(mut v, p, "take", label, "$label, ${r.number}", .Change(r.id.clone())) }
+            }
+        }
+    }
+    room(mut v, "under", count - end, ADDON_H)
+}
+
+priv fn pack_files_text(lang: clot.Lang, n: u64) -> str { if lang == .En { english(n, "file") } else { plural(n, "plik", "pliki", "plików") } }
+
+priv fn save_page(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
+    let m = s.mods
+    leaf_head(s, p, both(s.lang, "Save as a pack", "Zapisz jako paczkę"), w, mut v)
+    if m.leaf_load == .Loading {
+        para(mut v, "wait", both(s.lang, "Reading the files...", "Czytanie plików..."), 14.0, p.ink, w)
+        return
+    }
+    if m.leaf_load == .Failed {
+        mods_sorry(s, p, both(s.lang, "Clot could not list the files for the pack.", "Clot nie mógł odczytać plików do paczki."), m.leaf_fault, w, mut v)
+        return
+    }
+    if m.files.is_empty() {
+        para(mut v, "none", both(s.lang, "There is nothing here that a pack could hold.", "Nie ma tu niczego, co mogłoby wejść do paczki."), 14.0, p.ink, w)
+        return
+    }
+    let y: f32 = 56.0
+    y += saved_told(s, p, w, mut v)
+    text(mut v, "to-l", both(s.lang, "Where to save it. A file that is already there is replaced.", "Gdzie zapisać. Jeśli plik już istnieje, zostanie zastąpiony."), 14.0, p.ink)
+    v.spacer("g-l", .Fill, .Fixed(4.0))
+    v.col("to", ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+        entry(mut v, p, "in", both(s.lang, "Path of the pack file", "Ścieżka pliku paczki"), m.to, 36.0, .Mods(.Save)) { move t => .Mods(.To(t)) }
+    }
+    v.spacer("g-to", .Fill, .Fixed(12.0))
+    let problem = s.save_problem()
+    let count: u64 = 0
+    for (from, to) in s.mods_chosen() { count += to - from }
+    v.row("do", ui.Box { w: .Fixed(w), h: .Fixed(36.0), gap: 12.0, align: .Center }) { mut v =>
+        let label = both(s.lang, "Save the pack", "Zapisz paczkę")
+        let side = button_w(mut v, label) + 16.0
+        button(mut v, p, "go", label, 36.0, if problem is .None { .Main } else { .Off }, .Mods(.Save))
+        v.text_box("t", problem ?? if s.lang == .En { "${pack_files_text(s.lang, count)} in the pack" } else { "W paczce: ${pack_files_text(s.lang, count)}" }, .Fixed(w - side), .Fixed(LINE_H), ink(mut v, ONEST, 14.0, p.ink))
+    }
+    v.spacer("g-do", .Fill, .Fixed(16.0))
+    text(mut v, "hint", both(s.lang, "What the pack holds. Worlds and screenshots never go in.", "Zawartość paczki. Światów i zrzutów ekranu nigdy w niej nie ma."), 14.0, p.ink)
+    v.spacer("g-hint", .Fill, .Fixed(8.0))
+    y += 160.0
+    let shown: Vec<u64> = []
+    for n in 0..m.parts.len() { if m.parts[n].top || (m.parts[m.parts[n].above].path == m.unfolded) { shown.push(n) } }
+    let (first, end) = near(s, y, shown.len(), PART_H)
+    room(mut v, "over", first, PART_H)
+    for n in first..end { part_line(s, p, shown[n], w, mut v) }
+    room(mut v, "under", shown.len() - end, PART_H)
+}
+
+priv fn part_line(s: State, p: Paint, at: u64, w: f32, mut v: ui.View<Msg>) {
+    let m = s.mods
+    let one = m.parts[at]
+    let deep: f32 = if one.top { 0.0 } else { 24.0 }
+    // A directory left out takes everything in it along.
+    let works = one.top || !m.parts[one.above].out
+    let on = works && !one.out
+    let folds = one.top && at + 1 < m.parts.len() && !m.parts[at + 1].top
+    let room = w - deep
+    v.row("p-${one.path}", ui.Box { h: .Fixed(PART_H), w: .Fixed(w), pad: pads(deep, 0.0, 0.0, 4.0) }) { mut v =>
+        v.row("in", ui.Box { style: block(mut v, p, ui.Id.none(), p.panel, p.panel), h: .Fixed(40.0), w: .Fixed(room), gap: 12.0, align: .Center, pad: pads(12.0, 0.0, 8.0, 0.0) }) { mut v =>
+            let more = if m.unfolded == one.path { both(s.lang, "Less", "Mniej") } else { both(s.lang, "More", "Więcej") }
+            let whole = m.files[one.from] == one.path
+            let note = if whole { "" } else { pack_files_text(s.lang, one.to - one.from) }
+            let note_w: f32 = if whole { 0.0 } else { v.measure_text(note, ui.Font.sized(14.0, ONEST)) + 12.0 }
+            let name = if one.top { one.path.clone() } else { one.path[m.parts[one.above].path.len() + 1..].clone() }
+            name_box(mut v, "name", name, ONEST, 15.0, room - 20.0 - LEVER_W - 12.0 - note_w - if folds { button_w(mut v, more) + 12.0 } else { 0.0 }, LINE_H, if on { p.ink } else { p.dim })
+            if !whole { text(mut v, "n", note, 14.0, p.dim) }
+            if folds { addon_button(mut v, p, "more", more, "$more, ${one.path}", .Unfold(one.path.clone())) }
+            lever(mut v, p, "on", if on { both(s.lang, "Leave out ${one.path}", "Pomiń ${one.path}") } else { both(s.lang, "Put in ${one.path}", "Dołącz ${one.path}") }, on, works, .Mods(.Leave(at)))
+        }
+    }
+}

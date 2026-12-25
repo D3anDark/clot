@@ -1,0 +1,76 @@
+namespace clot.app
+
+/// A gray picture, 24 bits per pixel. `w` is divisible by 4, so rows need no filling.
+fn a_bitmap(w: u32, h: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("BM")
+    b.push_u32_le(54 + w * h * 3)
+    b.push_u32_le(0)
+    b.push_u32_le(54)
+    b.push_u32_le(40)
+    b.push_u32_le(w)
+    b.push_u32_le(h)
+    b.push_u16_le(1)
+    b.push_u16_le(24)
+    for _i in 0..6u64 { b.push_u32_le(0) }
+    for _i in 0..(w * h * 3).to_u64() { b.push_byte(200) }
+    b.into_vec()
+}
+
+test "a large picture shrinks to its edge, a small one stays, a huge or broken one is refused" {
+    let raw = a_bitmap(40, 20)
+    let got = small(raw, 1000, 10)?
+    assert got.w == 10 && got.h == 5 && got.pixels.len() == 200
+    assert small(raw, 1000, 64)?.w == 40
+    assert (small(raw, 700, 10) catch { clot.Fault { .. } => image.Image { w: 0, h: 0, pixels: [] } }).w == 0
+    assert (small([1, 2, 3], 700, 10) catch { clot.Fault { .. } => image.Image { w: 0, h: 0, pixels: [] } }).w == 0
+}
+
+priv fn refusal(r: Result<(), clot.Fault>) -> str { match r { .Ok(_) => "", .Err(f) => if f.kind == .Refused { "Refused" } else if f.kind == .Missing { "Missing" } else { f.detail.clone() } } }
+
+test "a screenshot opens in another program, and nothing outside the instance does" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let dir = "${dirs.data}/instances/mill/minecraft/screenshots"
+        let odd = "it's \"a\" $$HOME; `x`.png"
+        for f in [odd.clone(), "a.desktop"] { clot.store.write("$dir/$f", "x")? }
+        clot.store.write("${t.path()}/other/o.png", "x")?
+        std.sys.Fs.symlink("$dir/$odd", "$dir/link.png")?
+        // Says what it got and stays, as a viewer does.
+        let opener = "${t.path()}/opener"
+        let said = "${t.path()}/said"
+        clot.store.write(opener, "#!/bin/sh\n[ \"$$1\" = --version ] && exit 0\nls -l /proc/$$$$/fd > '$said.fds'\nprintf '%s\\n' \"$$1\" \"$$#\" $$PPID $$$$ > '$said.part'\nmv '$said.part' '$said'\nexec sleep 20\n")?
+        let _ = std.sys.Process.run(std.sys.Command { args: ["700", opener.clone()], ..std.sys.command("chmod") })?
+        let lock = clot.library.hold(dirs, "mill")?
+        defer std.sys.Fs.close_quiet(move lock)
+        let from = std.sys.Clock.now()
+        open_shot(dirs, "mill", odd, opener)?
+        while !std.sys.Fs.exists(said)? { assert std.sys.Clock.now() - from < 10_000_000_000 }
+        let lines = std.sys.Fs.read_text(said)?.lines()
+        assert lines.len() == 4 && lines[0] == "$dir/$odd" && lines[1] == "1"
+        // Its parent is not this process, which returned while the program still runs.
+        let pid = std.num.parse_u64(lines[3])?
+        assert lines[2] != "${std.sys.Process.pid()}" && std.sys.Fs.exists("/proc/$pid")?
+        std.sys.Process.kill(pid, 15)?
+        // Only the three streams, and the script the shell itself reads.
+        for l in std.sys.Fs.read_text("$said.fds")?.lines() { assert !l.contains(" -> ") || l.ends_with("/dev/null") || l.ends_with("/opener") || l.ends_with("/said.fds") }
+
+        for bad in ["..", "../options.txt", "/etc/passwd", "a.desktop", "link.png"] { assert refusal(try open_shot(dirs, "mill", bad, opener)) == "Refused" }
+        assert refusal(try open_shot(dirs, "mill", "gone.png", opener)) == "Missing"
+        assert refusal(try open_shot(dirs, "mill", "", "${t.path()}/none")) == "Refused"
+        std.sys.Fs.remove_tree(dir)?
+        assert refusal(try open_shot(dirs, "mill", "", opener)) == "Missing"
+        std.sys.Fs.symlink("${t.path()}/other", dir)?
+        for name in ["", "o.png"] { assert refusal(try open_shot(dirs, "mill", name, opener)) == "Refused" }
+    }
+}
+
+test "only a plain web page goes to the desktop" {
+    provide { std.sys.SystemProcess } {
+        for bad in ["", "http://a.b/", "file:///etc/passwd", "javascript:x", "HTTPS://a.b/", " https://a.b/", "https://a.b/ c", "https://a.b/\n", "https://a.b/\u{17c}", "https://a.b/${"x".repeat(2048)}"] {
+            assert refusal(try open_page(bad, "/bin/false")) == "Refused"
+        }
+    }
+}

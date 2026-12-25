@@ -1,0 +1,27 @@
+namespace clot.app
+
+/// Two days ahead.
+priv layer Ahead: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + 172_800_000_000_000 } }
+    ..
+}
+
+test "the first look at the instances clears old remains" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), clot.net.ViaHttp, Ahead } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dirs = clot.Dirs { data: "${t.path()}/data", share: "" }
+        let job = clot.Job.new(64)
+        defer clot.Job.close(move job)
+        let left = "${dirs.data}/instances/.clot-0123456789abcdef"
+        for loads in [0u64, 1, 2] {
+            clot.store.write("$left/a", "x")?
+            let cmds = std.sync.Channel.new<clot.Cmd>(4)
+            for _ in 0..loads { assert cmds.send(.Load).is_ok() }
+            std.sync.Channel.close(cmds)
+            drain(dirs, "", cmds, job)
+            std.sync.Channel.release(move cmds)
+            assert std.sys.Fs.exists(left)? == (loads == 0)
+        }
+    }
+}

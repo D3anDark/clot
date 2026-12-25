@@ -1,0 +1,261 @@
+namespace clot.flame
+
+priv const PAGE: u64 = 20
+priv const PACKS: u64 = 4471
+/// How deep requirements of requirements go, and how many files one mod may bring.
+priv const DEPTH: u64 = 20
+priv const FILES_MAX: u64 = 200
+
+/// One file of a project as the site offers it.
+@derive(Eq, Show)
+priv struct Offer { release: clot.Release, project: u64, item: Item, needs: Vec<u64> }
+
+priv struct About { title: str, class: u64, page: str }
+
+pub struct Added { pub files: Vec<str>, pub manual: Vec<clot.Manual> }
+
+priv fn class_of(kind: clot.Kind) -> u64 {
+    match kind {
+        .Mod => 6
+        .Resources => 12
+        .Shader => 6552
+        .Pack => PACKS
+    }
+}
+
+priv fn loader_number(name: str) -> u64 {
+    match name {
+        "forge" => 1
+        "fabric" => 4
+        "quilt" => 5
+        "neoforge" => 6
+        _ => 0
+    }
+}
+
+priv fn number(id: str) -> u64 fails { clot.Fault } {
+    let n = std.num.parse_u64(id) catch { _ => 0 }
+    if n == 0 { fail refused("not a number on CurseForge: ${clot.mrpack.line(id)}") }
+    n
+}
+
+pub fn search(dirs: clot.Dirs, q: clot.Query, key: str, job: clot.Job) -> clot.modrinth.Page needs { std.sys.Fs, std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let pass = checked(key)?
+    if q.text.len() > 256 { fail refused("a search has at most 256 bytes") }
+    let url = "$API/mods/search?gameId=432&classId=${class_of(q.kind)}&index=${q.from}&pageSize=$PAGE&sortField=2&sortOrder=desc&searchFilter=${clot.modrinth.escaped(q.text.trim())}"
+    if !q.instance.is_empty() {
+        let fit = clot.modrinth.fit_of(dirs, q.instance)?
+        url.push("&gameVersion=${clot.modrinth.escaped(fit.game)}")
+        let numbers = clot.modrinth.loaders_for(fit, q.kind)?.map(|l| "${loader_number(l)}")
+        if !numbers.is_empty() { url.push("&modLoaderTypes=${clot.modrinth.escaped("[${std.text.join(numbers, ",")}]")}") }
+    }
+    let doc = answer(try clot.net.get_as(url, pass, ANSWER_MAX, job))?
+    let page = clot.modrinth.Page { hits: [], total: 0 }
+    // The site shows no more than its first 10,000.
+    if doc.root().get("pagination") is .Some(p) { page.total = std.num.min<u64>(count(p, "totalCount"), 10_000) }
+    let .Some(list) = doc.root().get("data") else { fail bad("the answer of CurseForge has no data") }
+    let it = list.elems()
+    while page.hits.len() < PAGE && it.next(list) is .Some(x) { if hit(x, q.kind) is .Some(h) { page.hits.push(h) } }
+    page
+}
+
+priv fn first(n: std.json.DocNode, key: str, field: str) -> str {
+    let .Some(list) = n.get(key) else { return "" }
+    let it = list.elems()
+    if it.next(list) is .Some(x) { text(x, field) } else { "" }
+}
+
+priv fn hit(n: std.json.DocNode, kind: clot.Kind) -> Option<clot.Hit> {
+    let id = count(n, "id")
+    let title = clot.mrpack.line(text(n, "name"))
+    if id == 0 || title.is_empty() { return .None }
+    let icon = if n.get("logo") is .Some(l) { text(l, "thumbnailUrl") } else { "" }
+    .Some(clot.Hit { project: "$id", slug: text(n, "slug"), kind, title, author: clot.mrpack.line(first(n, "authors", "name")), summary: clot.mrpack.line(text(n, "summary")), icon, downloads: count(n, "downloadCount"), material: .None, picture: first(n, "screenshots", "url"), page: page_of(n) })
+}
+
+priv fn offer(n: std.json.DocNode) -> Option<Offer> {
+    let file = text(n, "fileName")
+    let id = count(n, "id")
+    if id == 0 || file.is_empty() || file.len() > 1024 { return .None }
+    let games: Vec<str> = []
+    let loaders: Vec<str> = []
+    if n.get("gameVersions") is .Some(list) {
+        let it = list.elems()
+        while games.len() + loaders.len() < 200 && it.next(list) is .Some(v) {
+            let s = v.as_str() ?? ""
+            if loader_number(s.lower()) > 0 { loaders.push(s.lower()) } else if s.contains(".") { games.push(s.clone()) }
+        }
+    }
+    let needs: Vec<u64> = []
+    if n.get("dependencies") is .Some(list) {
+        let it = list.elems()
+        while needs.len() < FILES_MAX && it.next(list) is .Some(d) { if count(d, "relationType") == 3 && count(d, "modId") > 0 { needs.push(count(d, "modId")) } }
+    }
+    let channel = match count(n, "releaseType") {
+        2 => "beta"
+        3 => "alpha"
+        _ => "release"
+    }
+    let shown = clot.mrpack.line(text(n, "displayName"))
+    let release = clot.Release { id: "$id", number: if shown.is_empty() { file.clone() } else { shown }, channel, released: text(n, "fileDate"), games, loaders }
+    let project = count(n, "modId")
+    .Some(Offer { release, project, item: Item { project, file, url: address(text(n, "downloadUrl")), sha1: sha1_of(n), size: count(n, "fileLength") }, needs })
+}
+
+/// The files of a project, newest first. Several loaders are asked about one by one, the site takes only one.
+priv fn offers(project: u64, game: str, loaders: Vec<str>, key: str, job: clot.Job) -> Vec<Offer> needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let out: Vec<Offer> = []
+    let all: Vec<str> = if loaders.is_empty() { [""] } else { loaders.clone() }
+    for l in all {
+        let url = "$API/mods/$project/files?pageSize=50"
+        if !game.is_empty() { url.push("&gameVersion=${clot.modrinth.escaped(game)}") }
+        if !l.is_empty() { url.push("&modLoaderType=${loader_number(l)}") }
+        let doc = answer(try clot.net.get_as(url, key, ANSWER_MAX, job))?
+        let .Some(list) = doc.root().get("data") else { fail bad("the answer of CurseForge has no data") }
+        let it = list.elems()
+        let n: u64 = 0
+        while n < 50 && it.next(list) is .Some(x) {
+            n += 1
+            let .Some(o) = offer(x) else { continue }
+            if o.project == project && !out.any(|p| p.release.id == o.release.id) { out.push(o) }
+        }
+    }
+    out.sort_by { a, b => b.release.released.cmp(a.release.released) }
+    out
+}
+
+pub fn releases(dirs: clot.Dirs, project: str, kind: clot.Kind, instance: str, key: str, job: clot.Job) -> Vec<clot.Release> needs { std.sys.Fs, std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let pass = checked(key)?
+    let game = ""
+    let loaders: Vec<str> = []
+    if !instance.is_empty() {
+        let fit = clot.modrinth.fit_of(dirs, instance)?
+        loaders = clot.modrinth.loaders_for(fit, kind)?
+        game = fit.game.clone()
+    }
+    offers(number(project)?, game, loaders, pass, job)?.map(|o| o.release.clone())
+}
+
+priv fn about(ids: Vec<u64>, key: str, job: clot.Job) -> std.SecureMap<u64, About> needs { std.sys.Clock, std.sys.Random, clot.net.Web } fails { clot.Fault } {
+    let out = numbers<About>()?
+    batches("mods", "modIds", ids, key, job) { n => out.insert(count(n, "id"), About { title: clot.mrpack.line(text(n, "name")), class: count(n, "classId"), page: page_of(n) }) }?
+    out
+}
+
+/// The one asked for, or the newest finished one, or the newest.
+priv fn chosen(all: Vec<Offer>, version_id: str) -> Option<Offer> {
+    if !version_id.is_empty() { return all.find(|o| o.release.id == version_id) }
+    if all.find(|o| o.release.channel == "release") is .Some(o) { return .Some(o.clone()) }
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+priv fn exact(project: u64, version_id: str, key: str, job: clot.Job) -> Vec<Offer> needs { std.sys.Clock, clot.net.Web } fails { clot.Fault } {
+    let out: Vec<Offer> = []
+    batches("mods/files", "fileIds", [number(version_id)?], key, job) { n => if offer(n) is .Some(o) && o.project == project { out.push(o) } }?
+    out
+}
+
+/// ponytail: two sites share no ids, so the same mod from the other one is told by its title. A list of known pairs
+/// would be needed for those that go by two names.
+priv fn bare_name(s: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(s.lower()) { if std.text.is_ascii_alpha(c) || (c >= '0' && c <= '9') || c >= 0x80 { std.text.push_char(mut out, std.text.Char(c.to_u32())) } }
+    out
+}
+
+/// Installs a project with everything it requires, or nothing at all. What only a browser may download is in `manual`.
+/// An empty `version_id` takes the newest that fits. Holds the instance.
+pub fn add(dirs: clot.Dirs, id: str, project: str, version_id: str, key: str, job: clot.Job) -> Added needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let pass = checked(key)?
+    let seed = number(project)?
+    clot.mrpack.recover(dirs, id)?
+    let lock = clot.library.hold(dirs, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    clot.content.mend(dirs, id)?
+    let fit = clot.modrinth.fit_of(dirs, id)?
+    let there = clot.content.addons(dirs, id)?
+
+    let picked: Vec<(Offer, clot.Kind, About)> = []
+    let seen: Vec<u64> = [seed]
+    let round: Vec<u64> = [seed]
+    for depth in 0..DEPTH {
+        if round.is_empty() { break }
+        let facts = about(round, pass, job)?
+        let next: Vec<u64> = []
+        for p in round {
+            job.check()?
+            let .Some(a) = facts.get_view(p) else { fail clot.Fault { kind: .Missing, detail: "project $p on CurseForge" } }
+            let kind = match a.class {
+                6 => clot.Kind.Mod
+                12 => clot.Kind.Resources
+                6552 => clot.Kind.Shader
+                _ => fail refused("${a.title} is no mod, resource pack or shader")
+            }
+            let same = bare_name(a.title)
+            if there.any(|x| x.kind == kind && ((x.site == .CurseForge && x.project == "$p") || (!same.is_empty() && bare_name(x.name) == same))) {
+                if depth == 0 { fail refused("${a.title}: the instance already has it") }
+                continue
+            }
+            let all = if depth == 0 && !version_id.is_empty() { exact(p, version_id, pass, job)? } else { offers(p, fit.game, clot.modrinth.loaders_for(fit, kind)?, pass, job)? }
+            let .Some(o) = chosen(all, if depth == 0 { version_id } else { "" }) else { fail clot.Fault { kind: .Missing, detail: "${a.title} has no file for this instance" } }
+            for n in o.needs {
+                if seen.contains(n) { continue }
+                if seen.len() == FILES_MAX { fail refused("${a.title} requires too much") }
+                seen.push(n)
+                next.push(n)
+            }
+            picked.push((o, kind, About { title: a.title.clone(), class: a.class, page: a.page.clone() }))
+        }
+        round = next
+    }
+    if !round.is_empty() { fail refused("the requirements go too deep") }
+
+    let files: Vec<clot.mrpack.Want> = []
+    let spare: Vec<clot.mrpack.Loose> = []
+    let out = Added { files: [], manual: [] }
+    for (o, kind, a) in picked {
+        let folder = clot.content.folder(kind)?
+        let path = clot.mrpack.inside("$folder/${o.item.file}")?
+        if clot.mrpack.kind_of(path) != .Some(kind) { fail refused("not an addon: ${clot.mrpack.line(o.item.file)}") }
+        let away = if a.page.is_empty() { "https://www.curseforge.com/projects/${o.project}" } else { "${a.page}/download/${o.release.id}" }
+        let row = clot.Manual { name: o.item.file.clone(), sha1: o.item.sha1.clone(), page: away, folder }
+        if o.item.url.is_empty() || o.item.sha1.is_empty() || o.item.size == 0 { out.manual.push(row); continue }
+        files.push(clot.mrpack.Want { path, sha512: "", size: o.item.size, off: false, urls: [o.item.url.clone()] })
+        spare.push(clot.mrpack.Loose { sum: .Sha1(o.item.sha1.clone()), any: false, by_hand: row })
+    }
+    let short = clot.mrpack.stage_name()?
+    defer { std.sys.Fs.remove_tree("${dirs.data}/$short") ?? () }
+    clot.mrpack.loose(dirs, short, mut files, spare, mut out.manual, job)?
+
+    let found: Vec<clot.modrinth.Found> = []
+    let instead: Vec<str> = []
+    for (o, kind, a) in picked {
+        let path = "${clot.content.folder(kind)?}/${o.item.file}"
+        let .Some(w) = files.find(|f| f.path == path) else { continue }
+        let r = o.release
+        found.push(clot.modrinth.Found { note: clot.content.Note { kind, file: o.item.file.clone(), name: a.title.clone(), side: "", url: o.item.url.clone(), sha512: w.sha512.clone(), size: o.item.size, site: .CurseForge, project: "${o.project}", version_id: r.id.clone(), number: r.number.clone(), channel: r.channel.clone(), loaders: r.loaders.clone(), games: r.games.clone() }, material: .None })
+        instead.push("")
+        out.files.push(o.item.file.clone())
+    }
+    if found.is_empty() { return out }
+    clot.modrinth.vacant(found, clot.modrinth.foreign(clot.content.root(dirs, id)?, found, there.map(|x| "${clot.modrinth.kind_name(x.kind)}/${x.file}"))?)?
+    clot.modrinth.bring(dirs, id, found, instead, job)?
+    out
+}
+
+/// Makes a new instance from a pack on the site. An empty `version_id` takes the newest.
+pub fn get_pack(dirs: clot.Dirs, project: str, version_id: str, name: str, key: str, job: clot.Job) -> Installed needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, clot.net.Web, std.tasks.Tasks } fails { clot.Fault } {
+    let pass = checked(key)?
+    let id = number(project)?
+    let all = if version_id.is_empty() { offers(id, "", [], pass, job)? } else { exact(id, version_id, pass, job)? }
+    let .Some(o) = chosen(all, version_id) else { fail clot.Fault { kind: .Missing, detail: "this pack on CurseForge" } }
+    if o.item.url.is_empty() || o.item.sha1.is_empty() {
+        let page = if about([id], pass, job)?.get_view(id) is .Some(a) { a.page.clone() } else { "" }
+        fail refused("only a browser may download this pack, then it can be imported from the file: $page/download/${o.release.id}")
+    }
+    let short = clot.mrpack.stage_name()?
+    defer { std.sys.Fs.remove_tree("${dirs.data}/$short") ?? () }
+    let zip = "$short/pack.zip"
+    clot.net.fetch(dirs, [clot.Download { url: o.item.url.clone(), path: zip.clone(), sum: .Sha1(o.item.sha1.clone()), size: o.item.size }], .Mods, job)?
+    install_zip(dirs, "${dirs.data}/$zip", name, pass, job)?
+}
