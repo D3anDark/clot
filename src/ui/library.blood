@@ -218,7 +218,7 @@ priv fn add_card(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
     let id = v.scope_id().child("add")
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.panel), border: .Some(if id == p.focus { p.ink } else { p.hi }), border_w: 2.0, corners: .Rounded, radius: 14.0, focus_for: id, transition: .Snap })
     v.col("add", ui.Box { w: .Fixed(w), h: .Fixed(w * 9.0 / 16.0), style: st, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
-        v.on_click(.Go(.New))
+        v.on_click(.Go(.Add))
         v.describe(0, word(s.lang, .NewInstance))
         glyph(mut v, "g", .Add, 22.0, p.dim)
         text(mut v, "l", word(s.lang, .NewInstance), 14.0, p.dim)
@@ -250,7 +250,7 @@ priv fn welcome(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
         v.spacer("b", .Fill, .Fixed(20.0))
         match s.load {
             .Loading => {}
-            .Ready => push_button(mut v, p, "new", word(s.lang, .NewInstance), 46.0, .Main, .Add, .Go(.New))
+            .Ready => push_button(mut v, p, "new", word(s.lang, .NewInstance), 46.0, .Main, .Add, .Go(.Add))
             .Failed => button(mut v, p, "retry", word(s.lang, .Retry), 46.0, .Main, .Retry)
         }
     }

@@ -405,6 +405,22 @@ test "escape closes the error first" {
     s.update(.Back)
     assert s.screen == .New && s.trouble is .None
     s.update(.Back)
+    assert s.screen == .Add
+    s.update(.Back)
+    assert s.screen == .Home
+}
+
+test "every way to a new instance goes back to the ways" {
+    let s = loaded()
+    let to: Vec<Msg> = [.Go(.New), .Finder(.Packs), .Go(.Import)]
+    for m in to {
+        s.update(.Go(.Add))
+        s.update(m.clone())
+        assert s.screen != .Add
+        s.update(.Back)
+        assert s.screen == .Add
+    }
+    s.update(.Back)
     assert s.screen == .Home
 }
 

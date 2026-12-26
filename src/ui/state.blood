@@ -14,7 +14,7 @@ const LOST_MS: u64 = 10000
 const STOP_AGAIN_MS: u64 = 11000
 const NAME_LIMIT: u64 = 64
 
-@derive(Copy, Eq, Show) enum Screen { Home, Instance, New, Import, Find, Account, Settings }
+@derive(Copy, Eq, Show) enum Screen { Home, Instance, Add, New, Import, Find, Account, Settings }
 /// The pages of an open instance.
 @derive(Copy, Eq, Show) enum Tab { Mods, Worlds, Servers, Shots, Log, Version, Options }
 @derive(Copy, Eq, Show) enum Ready { Loading, Ready, Failed }
@@ -627,7 +627,7 @@ priv fn State.act(mut s: State, move m: Msg) {
     match m {
         .Go(to) => s.go(to)
         .Back => {
-            if !s.menu.id.is_empty() { s.close_menu() } else if s.trouble is .Some(_) { s.calm() } else if s.screen == .Instance && s.tab == .Mods && s.mods.leaf != .List { s.mods_act(.Back) } else if s.shot_open() { s.shots_close() } else if s.screen != .Find || !s.finder_back() { s.go(match s.screen { .Account | .Settings => s.before, .Import => .New, .Find => if s.finder.instance.is_empty() { .New } else { .Instance }, _ => .Home }) }
+            if !s.menu.id.is_empty() { s.close_menu() } else if s.trouble is .Some(_) { s.calm() } else if s.screen == .Instance && s.tab == .Mods && s.mods.leaf != .List { s.mods_act(.Back) } else if s.shot_open() { s.shots_close() } else if s.screen != .Find || !s.finder_back() { s.go(match s.screen { .Account | .Settings => s.before, .New | .Import => .Add, .Find => if s.finder.instance.is_empty() { .Add } else { .Instance }, _ => .Home }) }
         }
         .Show(id) => {
             s.selected = id
@@ -852,7 +852,7 @@ fn State.go(mut s: State, to: Screen) {
     if to == .Import { s.bring_enter() }
     if s.screen == .Instance && to != .Account { s.log_due = NEVER }
     s.screen = to
-    s.focus_due = to == .New || to == .Account || to == .Find || (to == .Instance && !s.focus.is_none())
+    s.focus_due = to == .New || to == .Account || to == .Find || ((to == .Instance || to == .Add) && !s.focus.is_none())
     s.wheel = 0.0
     if to == .New { s.open_picker() }
     if to == .Instance && s.tab != .Log && s.sheet_of != s.selected { s.open_sheet() }

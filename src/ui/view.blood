@@ -34,6 +34,7 @@ priv fn screen(s: State, p: Paint, mut v: ui.View<Msg>) {
     match s.screen {
         .Home => library(s, p, mut v),
         .Instance => if s.find(s.selected) is .Some(n) { open_chamber(s, p, s.instances[n], s.body_h(), mut v) },
+        .Add => ways(s, p, mut v),
         .New => new_form(s, p, mut v),
         .Import => import_page(s, p, mut v),
         .Find => finder_page(s, p, mut v),
@@ -61,7 +62,7 @@ priv fn nav(s: State, p: Paint, mut v: ui.View<Msg>) {
         let library = s.screen == .Home || s.screen == .Instance || (s.screen == .Find && !packs)
         nav_item(mut v, p, "home", both(s.lang, "Library", "Biblioteka"), .Library, library, .Go(.Home))
         nav_item(mut v, p, "find", both(s.lang, "Browse", "Przeglądaj"), .Find, packs, .Finder(.Packs))
-        nav_item(mut v, p, "new", word(s.lang, .NewInstance), .Add, s.screen == .New || s.screen == .Import, .Go(.New))
+        nav_item(mut v, p, "new", word(s.lang, .NewInstance), .Add, s.screen == .Add || s.screen == .New || s.screen == .Import, .Go(.Add))
         nav_item(mut v, p, "common", word(s.lang, .CommonSettings), .Settings, s.screen == .Settings, .Go(.Settings))
         v.space()
         nav_item(mut v, p, "theme", word(s.lang, if s.night { .ToDay } else { .ToNight }), if s.night { .Sun } else { .Moon }, false, .Theme)
@@ -354,6 +355,43 @@ priv fn heading(mut v: ui.View<Msg>, p: Paint, t: str) {
     v.row("h", ui.Box { h: .Fixed(44.0) }) { mut v => bold(mut v, "t", t, 24.0, p.ink) }
 }
 
+const WAY_H: f32 = 178.0
+const WAY_GAP: f32 = 16.0
+
+/// The ways to a new instance.
+priv fn ways(s: State, p: Paint, mut v: ui.View<Msg>) {
+    let w = (s.dug(s.body_h()).w - 48.0 - WAY_GAP) / 2.0
+    v.col("in", ui.Box { h: .Fill, pad: pads(24.0, 0.0, 24.0, 20.0) }) { mut v =>
+        heading(mut v, p, word(s.lang, .NewInstance))
+        v.row("a", ui.Box { h: .Fixed(WAY_H), gap: WAY_GAP }) { mut v =>
+            way(mut v, p, "game", .Add, both(s.lang, "Plain game", "Czysta gra"), both(s.lang, "You choose the version, Clot does the rest. Add mods whenever you like.", "Wybierasz wersję, resztę robi Clot. Mody dodasz, kiedy chcesz."), w, .Some(.Go(.New)))
+            way(mut v, p, "pack", .Pack, both(s.lang, "Modpack", "Paczka modów"), both(s.lang, "A ready set of mods from Modrinth and other sites, or from a .mrpack file.", "Gotowy zestaw modów z Modrinth i innych stron albo z pliku .mrpack."), w, .Some(.Finder(.Packs)))
+        }
+        v.spacer("b", .Fill, .Fixed(WAY_GAP))
+        v.row("c", ui.Box { h: .Fixed(WAY_H), gap: WAY_GAP }) { mut v =>
+            way(mut v, p, "import", .Import, both(s.lang, "Import from Prism", "Import z Prisma"), both(s.lang, "Choose instances you already have there. Clot makes its own copies.", "Wybierasz instancje, które już tam masz. Clot zrobi własne kopie."), w, .Some(.Go(.Import)))
+            // ponytail: no public server for codes yet, so this opens nothing. Give it a message with the screen for codes.
+            way(mut v, p, "code", .Code, both(s.lang, "Code from a friend", "Kod od znajomego"), both(s.lang, "Not available yet. A code like AS2-6BF will give you both the same mods.", "Jeszcze niedostępne. Kod taki jak AS2-6BF da wam te same mody."), w, .None)
+        }
+    }
+}
+
+/// One way. Without `msg` it is not there yet.
+priv fn way(mut v: ui.View<Msg>, p: Paint, key: str, g: Glyph, name: str, about: str, w: f32, move msg: Option<Msg>) {
+    let id = v.scope_id().child(key)
+    let works = msg is .Some(_)
+    let st = v.style(ui.Style { bg: .Some(p.panel), hover_bg: .Some(if works { p.up } else { p.panel }), border: .Some(if id == p.focus { p.ink } else { ui.Color.clear() }), border_w: 2.0, corners: .Rounded, radius: 18.0, focus_for: id, transition: .Snap })
+    v.col(key, ui.Box { style: st, w: .Fixed(w), h: .Fill, gap: 4.0, pad: pads(22.0, 22.0, 22.0, 20.0) }) { mut v =>
+        if msg is .Some(m) { v.on_click(m) }
+        v.describe(if works { 0 } else { ui.DISABLED }, "$name. $about")
+        glyph(mut v, "g", g, 28.0, if works { p.ink } else { p.dim })
+        v.space()
+        bold(mut v, "n", name, 18.0, if works { p.ink } else { p.dim })
+        para(mut v, "t", about, 14.0, p.dim, w - 44.0)
+    }
+    if works { ring(mut v) }
+}
+
 priv fn new_form(s: State, p: Paint, mut v: ui.View<Msg>) {
     let half = s.dug(s.body_h()).w / 2.0
     let inner = s.form_w()
@@ -370,13 +408,6 @@ priv fn new_form(s: State, p: Paint, mut v: ui.View<Msg>) {
                 let ready = s.create_problem() is .None && !s.creating
                 button(mut v, p, "create", word(s.lang, if s.creating { .Creating } else { .Create }), 40.0, if ready { .Main } else { .Off }, .Create)
                 button(mut v, p, "back", word(s.lang, .Back), 40.0, .Raised, .Back)
-            }
-            v.space()
-            caption(mut v, p, "other_l", both(s.lang, "Or bring a ready one", "Albo weź gotową"))
-            v.spacer("e", .Fill, .Fixed(4.0))
-            v.col("top", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
-                push_button(mut v, p, "packs", both(s.lang, "Find a modpack", "Znajdź paczkę modów"), 40.0, .Raised, .Pack, .Finder(.Packs))
-                push_button(mut v, p, "prism", word(s.lang, .FromPrism), 40.0, .Raised, .Import, .Go(.Import))
             }
         }
         divide(mut v, p)
@@ -486,5 +517,6 @@ fn State.first_field(s: State) -> ui.Id {
     let chamber = ui.Id.root().child("root").child("page").child("body").child("place").child("chamber")
     if s.screen == .Instance { return chamber.child("open").child("bar").child("tabs").child(if s.tab == .Mods { kind_name(.En, s.mods.kind) } else { word(.En, tab_word(s.tab)) }) }
     if s.screen == .Find { return s.finder_field(chamber.child("in")) }
+    if s.screen == .Add { return chamber.child("in").child("a").child("game") }
     chamber.child("in").child("left").child("name").child("in").child("f")
 }

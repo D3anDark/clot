@@ -225,6 +225,7 @@ fn scene(name: str, lang: clot.Lang) -> State {
         }
         "glyphs" => s.instances[0].name = "Zażółć 日本 Привет",
         "newwait" => s.update(.Go(.New)),
+        "ways" => s.update(.Go(.Add)),
         "options" | "optionsend" | "optionsbad" | "optionswait" | "optionsfailed" | "optionsnone" => {
             s.update(.Go(.Instance))
             s.update(.Tab(.Options))
@@ -440,14 +441,14 @@ test "large and dense windows draw too" {
 }
 
 test "the version picker draws in both themes, languages and sizes" {
-    let names = ["newloader", "newloaderlist", "newloaderwait", "newloadernone", "newloaderfailed", "base", "baseloader"]
+    let names = ["ways", "newloader", "newloaderlist", "newloaderwait", "newloadernone", "newloaderfailed", "base", "baseloader"]
     provide { ui.WindowHost, std.sys.SystemFs } {
         std.sys.Fs.make_dir_all("build/tmp")?
         for name in names {
             assert shoot(name, .Pl, true, 1280.0, 800.0, false)
             assert shoot(name, .En, false, 960.0, 640.0, false)
         }
-        for name in ["newloader", "newloaderlist", "newloadernone", "basechanged", "basedrop"] { assert shoot(name, .Pl, true, 960.0, 640.0, false) }
+        for name in ["ways", "newloader", "newloaderlist", "newloadernone", "basechanged", "basedrop"] { assert shoot(name, .Pl, true, 960.0, 640.0, false) }
     }
 }
 
@@ -630,7 +631,7 @@ test "the top bar moves the window and its buttons do not" {
             assert !s.effects.any(|e| e is .Frame(1))
         }
         assert s.effects.any(|e| e is .Frame(3)) && s.effects.any(|e| e is .Quit)
-        assert s.screen == .New
+        assert s.screen == .Add
     }
 }
 
@@ -936,6 +937,32 @@ test "a group folds and the trash asks from the keyboard" {
     }
 }
 
+test "every way to a new instance is reached with Tab and opened with Enter" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        r.set_fonts(fonts("share/clot"))
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        let s = scene("ways", .En)
+        s.update(.Window(ui.WindowInfo { w: 960.0, h: 640.0, scale: 1.0, focused: true }))
+        for _i in 0..3u64 { poke(mut r, mut s, 0, 0, 0) }
+        let form = ui.Id.root().child("root").child("page").child("body").child("place").child("chamber").child("in")
+        let ways: Vec<(ui.Id, Screen)> = [(form.child("a").child("game"), .New), (form.child("a").child("pack"), .Find), (form.child("c").child("import"), .Import)]
+        for (id, to) in ways {
+            tab_to(mut r, mut s, id)
+            poke(mut r, mut s, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER, 0)
+            assert s.screen == to
+            s.update(.Go(.Add))
+            r.invalidate(ui.app.MAIN)
+            poke(mut r, mut s, 0, 0, 0)
+        }
+        // The code opens nothing yet.
+        click_on(mut r, mut s, form.child("c").child("code"))
+        assert s.screen == .Add
+    }
+}
+
 test "every control of the new form is reached with Tab" {
     provide { ui.WindowHost, std.sys.SystemFs } {
         let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
@@ -949,7 +976,7 @@ test "every control of the new form is reached with Tab" {
         let form = ui.Id.root().child("root").child("page").child("body").child("place").child("chamber").child("in")
         let left = form.child("left")
         let pick = form.child("right")
-        for id in [left.child("top").child("prism"), left.child("name").child("in").child("f"), left.child("do").child("create"), left.child("do").child("back"), pick.child("sides").child("game"), pick.child("sides").child("loader"), pick.child("loaders2").child(clot.Loader.NeoForge.uid()), pick.child("list")] {
+        for id in [left.child("name").child("in").child("f"), left.child("do").child("create"), left.child("do").child("back"), pick.child("sides").child("game"), pick.child("sides").child("loader"), pick.child("loaders2").child(clot.Loader.NeoForge.uid()), pick.child("list")] {
             tab_to(mut r, mut s, id)
         }
     }
