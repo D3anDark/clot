@@ -82,6 +82,14 @@ priv fn find_scene(name: str, lang: clot.Lang, sharp: bool) -> State {
         s.tick(2, 1000000000)
         if name == "packsbad" { s.apply(.Failed { cmd: .Do(.OpenPack { file: "/home/player/Downloads/Better Minecraft [FABRIC] 26.4.1.mrpack", name: "" }), fault: clot.Fault { kind: .BadData, detail: "/home/player/Downloads/Better Minecraft [FABRIC] 26.4.1.mrpack has no modrinth.index.json" } }) }
     }
+    if name == "filebad" || name == "fileadded" {
+        let file = "/home/player/Downloads/entity-model-features-3.0.12+build.with.a.very.long.name-fabric-26.4.1.jar"
+        s.update(.Finder(.File(file.clone())))
+        s.update(.Finder(.OpenFile))
+        s.tick(2, 1000000000)
+        let what: clot.Errand = .AddFile { id: "a", file: file.clone() }
+        s.apply(if name == "fileadded" { .Did(.Done(what)) } else { .Failed { cmd: .Do(what), fault: clot.Fault { kind: .Refused, detail: "$file is not a mod, a resource pack or a shader pack" } } })
+    }
     let shown = if name == "there" { 4u64 } else if name == "longname" { 4 } else { 0 }
     let opened: Vec<str> = ["project", "there", "longname", "nofit", "adding", "added", "addbad", "relfail", "relwait", "packsone", "packsname"]
     if opened.contains(name) {
@@ -118,7 +126,7 @@ priv fn shoot_find(names: Vec<str>) needs { ui.WindowHost, std.sys.Fs } fails { 
     }
 }
 
-test "find draws its results" { provide { ui.WindowHost, std.sys.SystemFs } { shoot_find(["list", "one", "end", "kept"])? } }
+test "find draws its results" { provide { ui.WindowHost, std.sys.SystemFs } { shoot_find(["list", "one", "end", "kept", "filebad", "fileadded"])? } }
 test "find draws without results" { provide { ui.WindowHost, std.sys.SystemFs } { shoot_find(["wait", "nothing", "nowords", "offline", "refused", "noloader"])? } }
 test "find draws packs and a file" { provide { ui.WindowHost, std.sys.SystemFs } { shoot_find(["packs", "packsbad", "packsbusy", "packsone", "packsname"])? } }
 test "find draws a project" { provide { ui.WindowHost, std.sys.SystemFs } { shoot_find(["project", "longname", "nofit", "relwait", "relfail"])? } }

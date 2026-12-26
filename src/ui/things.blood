@@ -39,8 +39,10 @@ fn State.did(mut s: State, move a: clot.Answer) {
         .Done(what) => {
             s.end_slow(.Work(what.clone()))
             s.progress = .None
+            if what is .AddFile { id, file } && id == s.finder.instance { s.finder.landed = last_part(file) }
             // A path typed meanwhile stays.
             if what is .OpenPack { file, .. } && pasted_path(s.finder.file) == file { s.finder.file = "" }
+            if what is .AddFile { file, .. } && pasted_path(s.finder.file) == file { s.finder.file = "" }
         }
         .Addons { .. } | .Updates { .. } | .Updated { .. } | .PackUpdated { .. } | .PackFiles { .. } | .Saved { .. } => s.mods_did(a)
         .Found { .. } | .Releases { .. } | .Added { .. } => s.finder_did(a)
@@ -84,7 +86,7 @@ fn State.undid(mut s: State, what: clot.Errand, f: Option<clot.Fault>) -> bool {
             let told = s.mods_undid(what, f)
             s.finder_undid(what, f) || told
         }
-        .Search(_) | .GetPack { .. } | .OpenPack { .. } | .FlameKey(_) => s.finder_undid(what, f)
+        .Search(_) | .GetPack { .. } | .OpenPack { .. } | .AddFile { .. } | .FlameKey(_) => s.finder_undid(what, f)
         .Worlds(_) | .DropWorld { .. } | .Servers(_) | .SaveServers { .. } => s.places_undid(what, f)
         .Shots(_) | .DropShot { .. } | .OpenShot { .. } | .SetCover { .. } => s.shots_undid(what, f)
         // The strip tells it on any page.
@@ -182,16 +184,18 @@ fn State.icon(s: State, of: clot.Picture, points: f32) -> ui.ImageId {
     if s.icons.find_index(|c| c.state == .Ready && c.edge == edge && c.of == of) is .Some(i) { s.icons[i].image } else { ui.ImageId.none() }
 }
 
+priv fn last_part(path: str) -> str {
+    let steps = path.split("/")
+    steps.pop() ?? ""
+}
+
 /// Whose bar a long errand has: its instance, or the pack on its way.
 fn State.work_name(s: State, what: clot.Errand) -> str {
     match what {
-        .Add { id, .. } | .Update { id, .. } | .UpdatePack { id, .. } | .SavePack { id, .. } | .FinishPack(id) | .AbandonPack(id) => if s.find(id) is .Some(i) { s.instances[i].name.clone() } else { id.clone() }
+        .Add { id, .. } | .AddFile { id, .. } | .Update { id, .. } | .UpdatePack { id, .. } | .SavePack { id, .. } | .FinishPack(id) | .AbandonPack(id) => if s.find(id) is .Some(i) { s.instances[i].name.clone() } else { id.clone() }
         .GetPack { name, .. } => name.clone()
         // The pack names itself once it is read.
-        .OpenPack { file, name } => if name.is_empty() {
-            let steps = file.split("/")
-            steps.pop() ?? ""
-        } else { name.clone() }
+        .OpenPack { file, name } => if name.is_empty() { last_part(file) } else { name.clone() }
         _ => ""
     }
 }

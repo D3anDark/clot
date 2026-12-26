@@ -323,7 +323,7 @@ priv fn contents(d: Dirs, a: Vec<str>, job: Job) -> u8 needs { std.sys.Host, htt
             for line in got.files { row([line.clone()])? }
             by_hand(got.manual)?
         }
-        "mod-file" if a.len() == 3 => clot.content.add_file(d, a[1], clot.worlds.pack_kind(a[2]) ?? .Mod, a[2])?
+        "mod-file" if a.len() == 3 => clot.worlds.add_own(d, a[1], a[2])?
         "search" if a.len() == 3 || a.len() == 4 => {
             let (site, kind) = sited(a[1])?
             let q = Query { site, kind: kind_word(kind)?, text: a[2].clone(), instance: if a.len() == 4 { a[3].clone() } else { "" }, from: 0 }

@@ -477,6 +477,8 @@ pub enum Errand {
     Updates(str)
     /// `version_id` "" takes the newest that fits.
     Add { id: str, site: Site, project: str, version_id: str }
+    /// A mod, a resource pack or a shader pack of the player, copied from this disk.
+    AddFile { id: str, file: str }
     Update { id: str, what: Vec<Update> }
     Switch { id: str, kind: Kind, file: str, on: bool }
     /// Moves an add-on to the trash.
@@ -550,7 +552,7 @@ pub enum Answer {
 /// Whether `e` is a job with the bar and its Cancel.
 pub fn Errand.lasts(e: Errand) -> bool {
     match e {
-        .Add { .. } | .Update { .. } | .GetPack { .. } | .OpenPack { .. } | .UpdatePack { .. } | .FinishPack(_) | .AbandonPack(_) | .SavePack { .. } => true
+        .Add { .. } | .AddFile { .. } | .Update { .. } | .GetPack { .. } | .OpenPack { .. } | .UpdatePack { .. } | .FinishPack(_) | .AbandonPack(_) | .SavePack { .. } => true
         .Addons(_) | .Search(_) | .Releases { .. } | .Updates(_) | .Switch { .. } | .Drop { .. } | .PackFiles(_) => false
         .Worlds(_) | .DropWorld { .. } | .Servers(_) | .SaveServers { .. } | .Shots(_) | .DropShot { .. } | .OpenShot { .. } | .SetCover { .. } | .Pin(_) | .OpenFolder(_) | .OpenPage(_) | .FlameKey(_) | .Pictures { .. } => false
     }

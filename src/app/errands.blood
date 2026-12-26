@@ -32,6 +32,10 @@ priv fn errand(dirs: clot.Dirs, exe: str, what: clot.Errand, job: clot.Job) need
             did(job, .Added { id: id.clone(), files: got.files.clone() })
             after(dirs, id, job)
         }
+        .AddFile { id, file } => {
+            clot.worlds.add_own(dirs, id, file)?
+            after(dirs, id, job)
+        }
         .Update { id, what: list } => {
             let stayed = clot.modrinth.update(dirs, id, list, job)?
             did(job, .Updated { id: id.clone(), stayed })

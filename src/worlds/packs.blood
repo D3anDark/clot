@@ -14,6 +14,14 @@ priv const META_MAX: u64 = 1u64 << 20
 /// Files that make an archive a mod. A mod may carry assets and data, so they count before both.
 priv const MOD_FILES: str = "META-INF/mods.toml META-INF/neoforge.mods.toml mcmod.info quilt.mod.json fabric.mod.json litemod.json META-INF/nil/mappings.json"
 
+/// Copies a mod, a resource pack or a shader pack of the player into the directory for its kind.
+pub fn add_own(dirs: clot.Dirs, id: str, path: str) needs { std.sys.Fs, std.sys.Random } fails { clot.Fault } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail clot.Fault { kind: .Missing, detail: path.clone() } }
+    // An old mod may have nothing inside that names it.
+    let kind = pack_kind(path) ?? if path.ends_with(".jar") { clot.Kind.Mod } else { fail clot.Fault { kind: .Refused, detail: "$path is not a mod, a resource pack or a shader pack" } }
+    clot.content.add_file(dirs, id, kind, path)?
+}
+
 /// What a dropped archive or directory is: a mod, a resource pack (texture packs included) or a
 /// shader pack. A data pack, a world, anything else and what cannot be read give nothing.
 /// The rules follow Prism Launcher (LocalResourceParse and its parsers, GPL-3.0-only), which takes

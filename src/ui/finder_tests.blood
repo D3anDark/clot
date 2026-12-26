@@ -295,7 +295,7 @@ test "a pasted path loses its quotes and its address" {
     assert pasted_path("\"").len() == 1 && pasted_path("  ").is_empty()
 }
 
-test "a file opens as a pack, in packs only, and its failure stands beside the field" {
+test "a file opens as a pack, in an instance as an add-on, and its failure stands beside the field" {
     let s = finding_packs()
     s.update(.Finder(.OpenFile))
     assert find_at(mut s, 2).is_empty()
@@ -313,7 +313,17 @@ test "a file opens as a pack, in packs only, and its failure stands beside the f
     let i = finding()
     i.update(.Finder(.File("/a.mrpack")))
     i.update(.Finder(.OpenFile))
-    assert find_at(mut i, 3).is_empty()
+    let add: clot.Errand = .AddFile { id: "b", file: "/a.mrpack" }
+    assert find_at(mut i, 3) == [add.clone()]
+    i.apply(fault(.Do(add.clone()), .Refused))
+    assert i.finder.add_why is .Some(_) && i.trouble is .None && !i.finder.file.is_empty()
+    i.update(.Finder(.File("/x/Fancy Mod.jar")))
+    i.update(.Finder(.OpenFile))
+    assert i.finder.add_why is .None
+    let _ = find_at(mut i, 4)
+    i.apply(.Did(.Done(.AddFile { id: "b", file: "/x/Fancy Mod.jar" })))
+    let _ = find_at(mut i, 5)
+    assert i.finder.file.is_empty() && i.finder.landed == "Fancy Mod.jar" && i.finder_problem() is .None
 }
 
 test "without a mod loader no mod is asked for, other kinds are" {

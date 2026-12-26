@@ -65,6 +65,8 @@ struct Finder {
     /// The project last added and the files that came with it.
     added: Option<(str, Vec<str>)> = .None
     file: str = ""
+    /// The file last added to the instance.
+    landed: str = ""
 
     /// The key for CurseForge as it is typed. It leaves with the errand that keeps it.
     key: str = ""
@@ -304,6 +306,7 @@ fn State.finder_undid(mut s: State, what: clot.Errand, f: Option<clot.Fault>) ->
             let here = match what {
                 .Add { id, project, .. } => id == s.finder.instance && s.finder_shows(project),
                 .GetPack { project, .. } => s.finder_shows(project),
+                .AddFile { id, .. } => id == s.finder.instance && s.finder.open is .None,
                 _ => s.finder.instance.is_empty() && s.finder.open is .None,
             }
             // The strip tells it to a player who went elsewhere.
@@ -424,7 +427,9 @@ fn State.finder_act(mut s: State, move m: FinderMsg) {
         .File(t) => s.finder.file = t[0..t.floor_char_boundary(PATH_MOST)].clone()
         .OpenFile => {
             let file = pasted_path(s.finder.file)
-            if !file.is_empty() && s.finder.instance.is_empty() && s.finder_problem() is .None { s.finder_send(.OpenPack { file, name: "" }) }
+            if file.is_empty() || s.finder_problem() is .Some(_) { return }
+            let id = s.finder.instance.clone()
+            s.finder_send(if id.is_empty() { .OpenPack { file, name: "" } } else { .AddFile { id, file } })
         }
     }
 }
@@ -451,6 +456,7 @@ priv fn State.new_pack_name(s: State, h: clot.Hit) -> str {
 priv fn State.finder_send(mut s: State, move what: clot.Errand) {
     s.calm()
     s.finder.add_why = .None
+    s.finder.landed = ""
     s.finder.adding = .Some(what.clone())
     s.ask(what)
 }
@@ -599,14 +605,12 @@ priv fn list_view(s: State, p: Paint, w: f32, h: f32, mut v: ui.View<Msg>) {
         if !f.hits.is_empty() && counts(f.site) { text(mut v, "d", both(s.lang, "Downloads", "Pobrania"), 14.0, p.dim) }
     }
     // A failed file stands between the list and its field.
-    let bad = if packs { f.add_why.clone() } else { Option<clot.Fault>.None }
+    let bad = f.add_why.clone()
     let bad_h = if bad is .Some(b) { 40.0 + std.num.min(detail_lines(b.detail, w - 26.0).len(), 3).to_f32() * DETAIL_H } else { 0.0 }
-    let under = if packs { FILE_ROW + bad_h } else { 0.0 }
+    let under = FILE_ROW + bad_h
     page_box(s, p, std.num.max(h - COMMON_HEAD - UNDER_HEAD - TAB_H - 8.0 - ASK_ROW - TOTAL_ROW - under, HIT_H), mut v) { mut v => hits_part(s, p, w - PAGE_BAR, mut v) }
-    if packs {
-        if bad is .Some(b) { v.col("bad", ui.Box { h: .Fixed(bad_h), pad: pads(0.0, 10.0, 0.0, 0.0) }) { mut v => mishap(mut v, p, pack_fault(s.lang, b), b.detail, w, .None) } }
-        file_part(s, p, mut v)
-    }
+    if bad is .Some(b) { v.col("bad", ui.Box { h: .Fixed(bad_h), pad: pads(0.0, 10.0, 0.0, 0.0) }) { mut v => mishap(mut v, p, if packs || b.kind == .Missing { pack_fault(s.lang, b) } else { fault_text(s.lang, b.kind) }, b.detail, w, .None) } }
+    file_part(s, p, w, mut v)
 }
 
 /// Why a pack or a file did not become a part of anything.
@@ -618,17 +622,18 @@ priv fn pack_fault(lang: clot.Lang, f: clot.Fault) -> str {
     }
 }
 
-priv fn file_part(s: State, p: Paint, mut v: ui.View<Msg>) {
+priv fn file_part(s: State, p: Paint, w: f32, mut v: ui.View<Msg>) {
     v.col("file", ui.Box { h: .Fixed(FILE_ROW), justify: .End, gap: 6.0 }) { mut v =>
         let why = s.finder_problem()
+        let packs = s.finder.instance.is_empty()
         v.row("words", ui.Box { h: .Fixed(20.0), gap: 12.0 }) { mut v =>
-            text(mut v, "l", both(s.lang, "Open a .mrpack file", "Otwórz plik .mrpack"), 15.0, p.ink)
+            text(mut v, "l", if packs { both(s.lang, "Open a .mrpack file", "Otwórz plik .mrpack") } else { both(s.lang, "Add a file from this computer (.jar or .zip)", "Dodaj plik z tego komputera (.jar lub .zip)") }, 15.0, p.ink)
             v.space()
-            if why is .Some(t) { text(mut v, "why", t, 14.0, p.dim) }
+            if why is .Some(t) { text(mut v, "why", t, 14.0, p.dim) } else if !s.finder.landed.is_empty() { name_box(mut v, "landed", both(s.lang, "Added ${s.finder.landed}", "Dodano ${s.finder.landed}"), ONEST, 14.0, std.num.max(w - 360.0, 80.0), 20.0, p.ink) }
         }
         v.row("row", ui.Box { h: .Fixed(36.0), gap: 8.0 }) { mut v =>
             entry(mut v, p, "path", both(s.lang, "Path of the file", "Ścieżka pliku"), s.finder.file, 36.0, .Finder(.OpenFile)) { move t => Msg.Finder(.File(t)) }
-            button(mut v, p, "open", both(s.lang, "Open", "Otwórz"), 36.0, if why is .Some(_) || pasted_path(s.finder.file).is_empty() { .Off } else { .Raised }, .Finder(.OpenFile))
+            button(mut v, p, "open", if packs { both(s.lang, "Open", "Otwórz") } else { both(s.lang, "Add", "Dodaj") }, 36.0, if why is .Some(_) || pasted_path(s.finder.file).is_empty() { .Off } else { .Raised }, .Finder(.OpenFile))
         }
     }
 }

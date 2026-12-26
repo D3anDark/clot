@@ -422,6 +422,27 @@ priv fn both(dir: str, files: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sy
 
 priv fn named(k: Option<clot.Kind>) -> str { if k is .Some(x) { std.text.replace("$x", "Kind.", "") } else { "-" } }
 
+test "a file of the player goes to the directory for its kind" {
+    provide { std.sys.Host } {
+        let m = made()?
+        defer std.r#test.TempDir.close_quiet(move m.tmp)
+        let from = "${m.tmp.path()}/from"
+        let a = zip.Archive.new()
+        a.put("pack.mcmeta", META, .Deflated)?
+        a.put("assets/a.txt", "a", .Deflated)?
+        clot.store.write("$from/look.zip", a.to_bytes())?
+        clot.store.write("$from/old.jar", "no metadata inside")?
+        clot.store.write("$from/notes.zip", "not an archive")?
+        add_own(m.dirs, "mill", "$from/look.zip")?
+        add_own(m.dirs, "mill", "$from/old.jar")?
+        assert std.sys.Fs.exists("${m.root}/resourcepacks/look.zip")? && std.sys.Fs.exists("${m.root}/mods/old.jar")?
+        assert fault_of(try add_own(m.dirs, "mill", "$from/notes.zip")) == "Refused"
+        assert fault_of(try add_own(m.dirs, "mill", "$from/old.jar")) == "Refused"
+        assert fault_of(try add_own(m.dirs, "mill", "$from/none.jar")) == "Missing"
+        assert std.sys.Fs.exists("$from/look.zip")?
+    }
+}
+
 test "a dropped file or directory is told apart" {
     provide { std.sys.Host } {
         let m = made()?
